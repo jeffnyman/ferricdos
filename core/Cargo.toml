@@ -1,0 +1,12 @@
+[package]
+name = "ferricdos"
+description = "A headless, frontend-agnostic MS-DOS / x86 emulation core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["emulator", "dos", "x86"]
+categories = ["emulators"]
+readme = "../README.md"
+
+[dependencies]

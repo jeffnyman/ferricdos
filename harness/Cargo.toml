@@ -1,0 +1,10 @@
+[package]
+name = "ferricdos-harness"
+description = "Headless test harness for the FerricDOS emulation core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]

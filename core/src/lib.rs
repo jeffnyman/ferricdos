@@ -1,0 +1,5 @@
+//! FerricDOS: a headless, frontend-agnostic MS-DOS / x86 emulation core.
+//!
+//! The core only emulates. It opens no window, plays no audio, and runs no
+//! main loop of its own. A frontend drives it one step at a time and reads
+//! back the video and audio it produces.
