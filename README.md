@@ -17,10 +17,12 @@ can sit on top of it.
 
 ## Status
 
-This is the very beginning. The processor can execute exactly one
-instruction, `NOP`. What is in place is the means of checking it: a runner
-that compares the processor against tests recorded from a real 8088. The
-work from here is implementing instructions until those tests pass.
+The processor is about half built. It can move data, do arithmetic and
+logic, use the stack, jump, call, return, and handle interrupts. Every
+instruction is checked by a runner that compares the processor against
+tests recorded from a real 8088, and a little over half of those tests
+pass. The rest are for instructions that are not written yet. The work
+from here is implementing those until all of the tests pass.
 
 ## A clean-room implementation
 

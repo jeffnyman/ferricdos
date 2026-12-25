@@ -6,6 +6,7 @@
 use std::fmt;
 
 use super::alu::AluOp;
+use super::interrupt;
 use super::modrm::{Operand, Width};
 use super::{Cpu, CpuModel, Flags, Reg8, Reg16, SegReg};
 use crate::memory::{Memory, physical_address};
@@ -33,17 +34,57 @@ impl std::error::Error for StepError {}
 impl Cpu {
     /// Executes the instruction at `CS:IP`.
     ///
+    /// Before the instruction, the processor looks for an interrupt request
+    /// from outside. If it accepts one, entering the interrupt routine is
+    /// the whole step, and the instruction waits for the next one. A halted
+    /// processor does nothing at all unless that happens.
+    ///
+    /// After the instruction, if the trap flag was set when it began, the
+    /// processor raises the single-step interrupt.
+    ///
     /// If the instruction cannot be executed, the processor is left as it
     /// was, with `IP` back at the start of the instruction.
     pub(crate) fn step(&mut self, mem: &mut Memory) -> Result<(), StepError> {
-        let start_ip = self.ip;
-        let result = self.execute(mem);
-        if result.is_err() {
-            // An instruction is only refused while it is being decoded, and
-            // decoding changes nothing but IP.
-            self.ip = start_ip;
+        // A hold-off covers exactly one instruction: the one about to run.
+        let held_off = std::mem::take(&mut self.hold_off);
+
+        if !held_off && self.accept_interrupt_request(mem) {
+            return Ok(());
         }
-        result
+        if self.halted {
+            return Ok(());
+        }
+
+        // The trap flag counts as it stood before the instruction. That is
+        // what lets a debugger set it with IRET and get control back after
+        // exactly one instruction of the program it is stepping.
+        let trap = self.flags.contains(Flags::TF);
+        let start_ip = self.ip;
+
+        match self.execute(mem) {
+            Ok(()) => {
+                if trap && !self.hold_off {
+                    self.interrupt(mem, interrupt::SINGLE_STEP);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                // An instruction is only refused while it is being decoded,
+                // and decoding changes nothing but IP.
+                self.ip = start_ip;
+                self.hold_off = held_off;
+                Err(error)
+            }
+        }
+    }
+
+    /// Keeps interrupts out until the instruction after this one has run.
+    ///
+    /// Loading a segment register does this so that a program can load SS
+    /// and then SP without an interrupt arriving in between, when the two
+    /// do not yet describe a usable stack.
+    fn hold_off_interrupts(&mut self) {
+        self.hold_off = true;
     }
 
     fn execute(&mut self, mem: &mut Memory) -> Result<(), StepError> {
@@ -117,12 +158,14 @@ impl Cpu {
             0x07 | 0x17 | 0x1F => {
                 let value = self.pop16(mem);
                 self.regs.set_seg(SegReg::from_encoding(opcode >> 3), value);
+                self.hold_off_interrupts();
             }
             // POP CS fits the pattern, and the 8088 performs it. Later
             // processors reuse this opcode for other things.
             0x0F if self.model == CpuModel::Intel8088 => {
                 let value = self.pop16(mem);
                 self.regs.set_seg(SegReg::CS, value);
+                self.hold_off_interrupts();
             }
 
             // INC and DEC on a 16-bit register, named by the low three bits.
@@ -224,6 +267,7 @@ impl Cpu {
                 let modrm = self.fetch_modrm(mem, segment_override);
                 let value = self.read_operand16(mem, modrm.operand);
                 self.regs.set_seg(SegReg::from_encoding(modrm.reg), value);
+                self.hold_off_interrupts();
             }
 
             // POP into a register or memory operand. Only reg 0 is defined.
@@ -253,6 +297,16 @@ impl Cpu {
                 let image = self.pop16(mem);
                 self.flags = Flags::from_image(image);
             }
+
+            // SAHF copies AH into the low byte of the flags, which holds SF,
+            // ZF, AF, PF, and CF. LAHF copies that byte into AH. The pair
+            // exists to make translated 8080 programs work.
+            0x9E => {
+                let low = u16::from(self.regs.get8(Reg8::AH));
+                let high = self.flags.image() & 0xFF00;
+                self.flags = Flags::from_image(high | low);
+            }
+            0x9F => self.regs.set8(Reg8::AH, self.flags.image() as u8),
 
             // MOV AL, [offset] and MOV AX, [offset].
             0xA0 => {
@@ -311,6 +365,25 @@ impl Cpu {
                 self.ret(mem, opcode);
             }
 
+            // INT 3, the breakpoint. It does what INT with a 3 after it
+            // would, but fits in one byte, so a debugger can put it over
+            // the start of any instruction.
+            0xCC => self.interrupt(mem, interrupt::BREAKPOINT),
+            // INT with the interrupt number in the next byte.
+            0xCD => {
+                let vector = self.fetch_u8(mem);
+                self.interrupt(mem, vector);
+            }
+            // INTO raises the overflow interrupt, but only if the overflow
+            // flag is set. Otherwise it does nothing.
+            0xCE => {
+                if self.flags.contains(Flags::OF) {
+                    self.interrupt(mem, interrupt::OVERFLOW);
+                }
+            }
+            // IRET returns from an interrupt routine.
+            0xCF => self.interrupt_return(mem),
+
             // LOOPNE, LOOPE, and LOOP count CX down and jump while it is not
             // zero. The first two also require the zero flag to be clear or
             // set. Counting down does not affect the flags.
@@ -349,6 +422,29 @@ impl Cpu {
             }
             // JMP to an 8-bit displacement.
             0xEB => self.jump_short_if(mem, true),
+
+            // HLT stops the processor until an interrupt arrives. The
+            // interrupt returns to the instruction after the HLT.
+            0xF4 => self.halted = true,
+
+            // Instructions that change a single flag. CMC flips the carry
+            // flag. The rest come in pairs that clear and then set the
+            // carry, interrupt, and direction flags.
+            0xF5 => self.flags.toggle(Flags::CF),
+            0xF8 => self.flags.remove(Flags::CF),
+            0xF9 => self.flags.insert(Flags::CF),
+            0xFA => self.flags.remove(Flags::IF),
+            // STI does not let an interrupt in until the instruction after
+            // it has run. A routine can end with STI and then a return, and
+            // the return gets to finish before the next interrupt begins.
+            0xFB => {
+                if !self.flags.contains(Flags::IF) {
+                    self.hold_off_interrupts();
+                }
+                self.flags.insert(Flags::IF);
+            }
+            0xFC => self.flags.remove(Flags::DF),
+            0xFD => self.flags.insert(Flags::DF),
 
             // INC and DEC on a byte register or memory operand. The other
             // values of the ModR/M reg field are undefined for bytes.
@@ -536,6 +632,12 @@ mod tests {
         (cpu, mem)
     }
 
+    /// Every flag set except the trap flag, which would turn a test of one
+    /// instruction into a test of the single-step interrupt.
+    fn every_flag_but_trap() -> Flags {
+        Flags::all() - Flags::TF
+    }
+
     #[test]
     fn nop_only_moves_the_instruction_pointer() {
         let (mut cpu, mut mem) = machine_with(&[0x90]);
@@ -585,10 +687,10 @@ mod tests {
     #[test]
     fn mov_does_not_change_the_flags() {
         let (mut cpu, mut mem) = machine_with(&[0xB8, 0x00, 0x00]);
-        cpu.flags = Flags::all();
+        cpu.flags = every_flag_but_trap();
 
         assert_eq!(cpu.step(&mut mem), Ok(()));
-        assert_eq!(cpu.flags, Flags::all());
+        assert_eq!(cpu.flags, every_flag_but_trap());
     }
 
     #[test]
@@ -1029,6 +1131,74 @@ mod tests {
     }
 
     #[test]
+    fn each_flag_instruction_changes_only_its_own_flag() {
+        let cases = [
+            (0xF8, Flags::CF, false),
+            (0xF9, Flags::CF, true),
+            (0xFA, Flags::IF, false),
+            (0xFB, Flags::IF, true),
+            (0xFC, Flags::DF, false),
+            (0xFD, Flags::DF, true),
+        ];
+        for (opcode, flag, set) in cases {
+            // Start from the opposite state, with every other flag set.
+            let (mut cpu, mut mem) = machine_with(&[opcode]);
+            cpu.flags = every_flag_but_trap();
+            cpu.flags.set(flag, !set);
+            let mut expected = every_flag_but_trap();
+            expected.set(flag, set);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.flags, expected, "{opcode:02X}");
+            assert_eq!(cpu.ip, 0x0101);
+        }
+    }
+
+    #[test]
+    fn cmc_flips_the_carry_flag_each_time() {
+        let (mut cpu, mut mem) = machine_with(&[0xF5, 0xF5]);
+        cpu.flags = Flags::ZF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::ZF | Flags::CF);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::ZF);
+    }
+
+    #[test]
+    fn lahf_copies_the_low_byte_of_the_flags_into_ah() {
+        let (mut cpu, mut mem) = machine_with(&[0x9F]);
+        cpu.flags = Flags::SF | Flags::CF | Flags::OF | Flags::DF;
+        cpu.regs.set16(Reg16::AX, 0x00FF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // SF is bit 7 and CF is bit 0. Bit 1 always reads as one. OF and DF
+        // live in the high byte, which LAHF does not see.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x83FF);
+    }
+
+    #[test]
+    fn sahf_replaces_only_the_low_byte_of_the_flags() {
+        let (mut cpu, mut mem) = machine_with(&[0x9E]);
+        cpu.flags = Flags::OF | Flags::IF | Flags::CF;
+        // Every bit set, including the three that are not flags.
+        cpu.regs.set16(Reg16::AX, 0xFF00);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(
+            cpu.flags,
+            Flags::OF | Flags::IF | Flags::SF | Flags::ZF | Flags::AF | Flags::PF | Flags::CF
+        );
+
+        let (mut cpu, mut mem) = machine_with(&[0x9E]);
+        cpu.flags = every_flag_but_trap();
+        cpu.regs.set16(Reg16::AX, 0x00FF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::OF | Flags::DF | Flags::IF);
+    }
+
+    #[test]
     fn a_conditional_jump_is_taken_or_falls_through() {
         // JE +0x10 (74 10).
         let (mut cpu, mut mem) = machine_with(&[0x74, 0x10]);
@@ -1052,15 +1222,15 @@ mod tests {
     #[test]
     fn jumps_do_not_change_the_flags() {
         let (mut cpu, mut mem) = machine_with(&[0x72, 0x10]);
-        cpu.flags = Flags::all();
+        cpu.flags = every_flag_but_trap();
         assert_eq!(cpu.step(&mut mem), Ok(()));
-        assert_eq!(cpu.flags, Flags::all());
+        assert_eq!(cpu.flags, every_flag_but_trap());
     }
 
     #[test]
     fn opcodes_60_to_6f_repeat_the_conditional_jumps_on_the_8088() {
         for low in 0..16u8 {
-            for flags in [Flags::empty(), Flags::all()] {
+            for flags in [Flags::empty(), every_flag_but_trap()] {
                 let (mut alias, mut alias_mem) = machine_with(&[0x60 | low, 0x10]);
                 let (mut real, mut real_mem) = machine_with(&[0x70 | low, 0x10]);
                 alias.flags = flags;
@@ -1387,6 +1557,274 @@ mod tests {
                 Err(StepError::UnimplementedOpcode(opcode))
             );
         }
+    }
+
+    /// Points an interrupt vector at a routine.
+    fn set_vector(mem: &mut Memory, vector: u8, segment: u16, offset: u16) {
+        let entry = u32::from(vector) * 4;
+        mem.write_u16(entry, offset);
+        mem.write_u16(entry + 2, segment);
+    }
+
+    #[test]
+    fn int_calls_the_routine_and_returns_past_itself() {
+        // INT 21h.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCD, 0x21]);
+        set_vector(&mut mem, 0x21, 0xF000, 0x1234);
+        cpu.flags = Flags::IF | Flags::CF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x1234);
+        assert_eq!(cpu.flags, Flags::CF);
+
+        // The return address is the instruction after the INT.
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0102);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp.wrapping_add(2)), 0x1000);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp.wrapping_add(4)), 0xF203);
+    }
+
+    #[test]
+    fn int_3_is_a_single_byte() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCC]);
+        set_vector(&mut mem, 3, 0xF000, 0x0300);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0300);
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0101);
+    }
+
+    #[test]
+    fn into_interrupts_only_when_the_overflow_flag_is_set() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCE]);
+        set_vector(&mut mem, 4, 0xF000, 0x0400);
+        let sp = cpu.regs.get16(Reg16::SP);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(cpu.ip, 0x0101);
+        assert_eq!(cpu.regs.get16(Reg16::SP), sp);
+
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCE]);
+        set_vector(&mut mem, 4, 0xF000, 0x0400);
+        cpu.flags = Flags::OF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0400);
+        // The routine can still see why it was called.
+        assert_eq!(cpu.flags, Flags::OF);
+    }
+
+    #[test]
+    fn iret_resumes_the_interrupted_program() {
+        // INT 21h, with an IRET as the whole routine.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCD, 0x21]);
+        set_vector(&mut mem, 0x21, 0xF000, 0x1234);
+        mem.write_u8(0xF1234, 0xCF);
+        cpu.flags = Flags::IF | Flags::ZF;
+        let mut expected = cpu.clone();
+        expected.ip = 0x0102;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu, expected);
+    }
+
+    #[test]
+    fn hlt_stops_the_processor_until_an_interrupt_arrives() {
+        // HLT, then a NOP that must not run while halted.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xF4, 0x90]);
+        set_vector(&mut mem, 0x08, 0xF000, 0x0800);
+        cpu.flags = Flags::IF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert!(cpu.is_halted());
+        assert_eq!(cpu.ip, 0x0101);
+
+        let halted = cpu.clone();
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu, halted);
+
+        cpu.request_interrupt(0x08);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert!(!cpu.is_halted());
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0800);
+        // The routine returns to the instruction after the HLT.
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0101);
+    }
+
+    #[test]
+    fn a_halted_processor_with_interrupts_off_only_wakes_for_an_nmi() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0xF4]);
+        set_vector(&mut mem, 2, 0xF000, 0x0200);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        cpu.request_interrupt(0x08);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert!(cpu.is_halted());
+
+        cpu.request_nmi();
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert!(!cpu.is_halted());
+        assert_eq!(cpu.ip, 0x0200);
+    }
+
+    #[test]
+    fn an_interrupt_request_is_accepted_between_instructions() {
+        // Two NOPs, with the request arriving after the first.
+        let (mut cpu, mut mem) = machine_with_stack(&[0x90, 0x90]);
+        set_vector(&mut mem, 0x08, 0xF000, 0x0800);
+        mem.write_u8(0xF0800, 0xCF);
+        cpu.flags = Flags::IF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        cpu.request_interrupt(0x08);
+
+        // Entering the routine is a step of its own.
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0800);
+
+        // IRET, then the second NOP.
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(cpu.ip, 0x0101);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn sti_lets_one_more_instruction_run_before_an_interrupt() {
+        // STI, NOP, NOP, with a request already waiting.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xFB, 0x90, 0x90]);
+        set_vector(&mut mem, 0x08, 0xF000, 0x0800);
+        cpu.request_interrupt(0x08);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // The first NOP ran even though interrupts were already enabled.
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(cpu.ip, 0x0102);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0800);
+    }
+
+    #[test]
+    fn sti_with_interrupts_already_on_holds_nothing_off() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0xFB, 0x90]);
+        set_vector(&mut mem, 0x08, 0xF000, 0x0800);
+        cpu.flags = Flags::IF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        cpu.request_interrupt(0x08);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x0800);
+    }
+
+    #[test]
+    fn loading_a_segment_register_holds_interrupts_off_for_one_instruction() {
+        // MOV SS, AX (8E D0) and POP SS (17), each followed by MOV SP, 0200h.
+        for load in [&[0x8E, 0xD0][..], &[0x17][..]] {
+            let mut code = load.to_vec();
+            code.extend([0xBC, 0x00, 0x02, 0x90]);
+            let (mut cpu, mut mem) = machine_with_stack(&code);
+            set_vector(&mut mem, 0x08, 0xF000, 0x0800);
+            cpu.flags = Flags::IF;
+            cpu.regs.set16(Reg16::AX, 0x5000);
+            mem.write_u16(0x40100, 0x5000);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.seg(SegReg::SS), 0x5000);
+
+            // A request that arrives now has to wait while SP is loaded.
+            cpu.request_interrupt(0x08);
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::SP), 0x0200);
+            assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+
+            // Then it lands on the new stack.
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.ip, 0x0800, "{load:02X?}");
+            assert_eq!(cpu.regs.get16(Reg16::SP), 0x01FA);
+            assert_eq!(mem.read_u16(0x501FC), 0x1000);
+        }
+    }
+
+    #[test]
+    fn the_trap_flag_interrupts_after_each_instruction() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0x90]);
+        set_vector(&mut mem, 1, 0xF000, 0x0100);
+        cpu.flags = Flags::TF | Flags::CF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0100);
+        // The routine itself is not single-stepped.
+        assert_eq!(cpu.flags, Flags::CF);
+
+        // It returns past the NOP, with the trap flag in the saved flags.
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0101);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp.wrapping_add(4)), 0xF103);
+    }
+
+    #[test]
+    fn one_instruction_runs_after_the_trap_flag_is_set() {
+        // POPF, NOP, NOP, where POPF turns the trap flag on.
+        let (mut cpu, mut mem) = machine_with_stack(&[0x9D, 0x90, 0x90]);
+        set_vector(&mut mem, 1, 0xF000, 0x0100);
+        mem.write_u16(0x40100, Flags::TF.bits());
+
+        // POPF itself is not followed by a trap.
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(cpu.ip, 0x0101);
+
+        // The NOP after it is.
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0102);
+    }
+
+    #[test]
+    fn the_trap_waits_out_a_segment_register_load() {
+        // MOV SS, AX and MOV SP, 0200h with the trap flag set throughout.
+        let (mut cpu, mut mem) = machine_with_stack(&[0x8E, 0xD0, 0xBC, 0x00, 0x02]);
+        set_vector(&mut mem, 1, 0xF000, 0x0100);
+        cpu.flags = Flags::TF;
+        cpu.regs.set16(Reg16::AX, 0x5000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(cpu.ip, 0x0102);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(mem.read_u16(0x501FA), 0x0105);
+    }
+
+    #[test]
+    fn a_refused_instruction_does_not_use_up_a_hold_off() {
+        // POP SS, then an opcode that is not implemented.
+        let (mut cpu, mut mem) = machine_with_stack(&[0x17, 0xD6]);
+        cpu.flags = Flags::IF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        let before = cpu.clone();
+        assert_eq!(
+            cpu.step(&mut mem),
+            Err(StepError::UnimplementedOpcode(0xD6))
+        );
+        assert_eq!(cpu, before);
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod alu;
 mod control;
 mod exec;
 pub mod flags;
+mod interrupt;
 mod modrm;
 pub mod registers;
 mod stack;
@@ -40,6 +41,13 @@ pub struct Cpu {
     pub flags: Flags,
     model: CpuModel,
     halted: bool,
+    /// The number of a maskable interrupt waiting to be accepted.
+    interrupt_request: Option<u8>,
+    /// Whether a non-maskable interrupt is waiting to be accepted.
+    nmi_request: bool,
+    /// Whether the instruction that just ran keeps interrupts out until
+    /// the next one has run too.
+    hold_off: bool,
 }
 
 impl Cpu {
@@ -54,6 +62,9 @@ impl Cpu {
             flags: Flags::empty(),
             model,
             halted: false,
+            interrupt_request: None,
+            nmi_request: false,
+            hold_off: false,
         };
         cpu.reset();
         cpu
@@ -71,6 +82,9 @@ impl Cpu {
         self.ip = 0;
         self.flags = Flags::empty();
         self.halted = false;
+        self.interrupt_request = None;
+        self.nmi_request = false;
+        self.hold_off = false;
     }
 
     /// Which processor this is.
@@ -108,6 +122,9 @@ mod tests {
         cpu.ip = 0x0100;
         cpu.flags = Flags::CF | Flags::IF;
         cpu.halted = true;
+        cpu.request_interrupt(0x08);
+        cpu.request_nmi();
+        cpu.hold_off = true;
 
         cpu.reset();
 
