@@ -6,3 +6,7 @@
 
 pub mod cpu;
 pub mod memory;
+
+mod emulator;
+
+pub use emulator::{Config, Emulator};
