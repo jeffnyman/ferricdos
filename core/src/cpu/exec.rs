@@ -8,6 +8,7 @@ use std::fmt;
 use super::alu::AluOp;
 use super::interrupt;
 use super::modrm::{Operand, Width};
+use super::shift::ShiftOp;
 use super::{Cpu, CpuModel, Flags, Reg8, Reg16, SegReg};
 use crate::memory::{Memory, physical_address};
 
@@ -406,6 +407,29 @@ impl Cpu {
             }
             // IRET returns from an interrupt routine.
             0xCF => self.interrupt_return(mem),
+
+            // Shifts and rotates. The ModR/M reg field picks which one. Bit
+            // 0 of the opcode chooses bytes or words. Bit 1 chooses how
+            // far: clear means one position, set means the count in CL.
+            0xD0..=0xD3 => {
+                let width = Width::from_opcode(opcode);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let op = ShiftOp::from_encoding(modrm.reg);
+                // The undocumented member of the group is known for the
+                // 8088 only.
+                if op == ShiftOp::Setmo && self.model != CpuModel::Intel8088 {
+                    return Err(StepError::UnimplementedOpcode(opcode));
+                }
+                let count = if opcode & 2 == 0 {
+                    1
+                } else {
+                    self.regs.get8(Reg8::CL)
+                };
+
+                let value = self.read_operand(mem, width, modrm.operand);
+                let result = self.shift(op, width, value, count);
+                self.write_operand(mem, width, modrm.operand, result);
+            }
 
             // LOOPNE, LOOPE, and LOOP count CX down and jump while it is not
             // zero. The first two also require the zero flag to be clear or
@@ -1461,6 +1485,78 @@ mod tests {
             // 7 / 2 = 3 remainder 1. Only IDIV comes out as -3.
             assert_eq!(cpu.regs.get16(Reg16::AX), result, "{opcode:02X}");
         }
+    }
+
+    #[test]
+    fn a_shift_by_one_works_on_a_register_or_memory_operand() {
+        // SHL BL, 1 (D0 E3), then SHR word [0010h], 1 (D1 2E 10 00).
+        let (mut cpu, mut mem) = machine_with(&[0xD0, 0xE3, 0xD1, 0x2E, 0x10, 0x00]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x1281);
+        mem.write_u16(0x20010, 0x8001);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // Only BL moved. BH is not part of a byte shift.
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x1202);
+        assert!(cpu.flags.contains(Flags::CF));
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20010), 0x4000);
+        assert!(cpu.flags.contains(Flags::CF));
+        assert_eq!(cpu.ip, 0x0106);
+    }
+
+    #[test]
+    fn a_shift_by_cl_takes_its_count_from_cl() {
+        // SHL BX, CL (D3 E3), then ROR BL, CL (D2 CB).
+        let (mut cpu, mut mem) = machine_with(&[0xD3, 0xE3, 0xD2, 0xCB]);
+        cpu.regs.set16(Reg16::BX, 0x0012);
+        cpu.regs.set16(Reg16::CX, 0xFF04);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0120);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0102);
+        // CL is not used up.
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0xFF04);
+    }
+
+    #[test]
+    fn a_shift_by_a_cl_of_zero_changes_nothing() {
+        // SAR BX, CL (D3 FB).
+        let (mut cpu, mut mem) = machine_with(&[0xD3, 0xFB]);
+        cpu.regs.set16(Reg16::BX, 0x8001);
+        cpu.flags = Flags::CF | Flags::OF | Flags::ZF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x8001);
+        assert_eq!(cpu.flags, Flags::CF | Flags::OF | Flags::ZF);
+    }
+
+    #[test]
+    fn the_empty_slot_in_the_shift_group_sets_every_bit_on_the_8088() {
+        // D0 F3 and D3 F3: reg field 6 on BL by one, then on BX by CL.
+        let (mut cpu, mut mem) = machine_with(&[0xD0, 0xF3, 0xD3, 0xF3]);
+        cpu.regs.set16(Reg16::BX, 0x1200);
+        cpu.regs.set16(Reg16::CX, 0x0003);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x12FF);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0xFFFF);
+    }
+
+    #[test]
+    fn the_empty_slot_in_the_shift_group_is_refused_on_the_80186() {
+        let (mut cpu, mut mem) = machine_with(&[0xD0, 0xF3]);
+        cpu.model = CpuModel::Intel80186;
+        let before = cpu.clone();
+
+        assert_eq!(
+            cpu.step(&mut mem),
+            Err(StepError::UnimplementedOpcode(0xD0))
+        );
+        assert_eq!(cpu, before);
     }
 
     #[test]
