@@ -39,6 +39,10 @@ impl Emulator {
 
     /// Executes one instruction.
     ///
+    /// If the processor accepts an interrupt request instead, entering the
+    /// interrupt routine is the whole step. If the processor is halted and
+    /// no interrupt wakes it, nothing happens.
+    ///
     /// If the instruction is one the interpreter does not handle yet, this
     /// returns an error and leaves the machine exactly as it was.
     pub fn step_instruction(&mut self) -> Result<(), StepError> {
@@ -69,7 +73,7 @@ impl Emulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::{Reg16, SegReg};
+    use crate::cpu::{Flags, Reg16, SegReg};
 
     #[test]
     fn a_new_machine_is_reset_with_empty_memory() {
@@ -109,6 +113,20 @@ mod tests {
 
         assert_eq!(emu.step_instruction(), Ok(()));
         assert_eq!(emu.cpu().ip, 1);
+    }
+
+    #[test]
+    fn an_interrupt_request_reaches_the_processor() {
+        let mut emu = Emulator::new(Config::default());
+        // Interrupt 8 leads to 2000:0010.
+        emu.mem_mut().write_u16(0x00020, 0x0010);
+        emu.mem_mut().write_u16(0x00022, 0x2000);
+        emu.cpu_mut().flags = Flags::IF;
+        emu.cpu_mut().request_interrupt(0x08);
+
+        assert_eq!(emu.step_instruction(), Ok(()));
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x2000);
+        assert_eq!(emu.cpu().ip, 0x0010);
     }
 
     #[test]
