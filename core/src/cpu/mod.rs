@@ -5,6 +5,7 @@
 
 mod exec;
 pub mod flags;
+mod modrm;
 pub mod registers;
 
 pub use exec::StepError;
