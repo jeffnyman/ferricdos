@@ -32,9 +32,21 @@ impl std::error::Error for StepError {}
 
 impl Cpu {
     /// Executes the instruction at `CS:IP`.
+    ///
+    /// If the instruction cannot be executed, the processor is left as it
+    /// was, with `IP` back at the start of the instruction.
     pub(crate) fn step(&mut self, mem: &mut Memory) -> Result<(), StepError> {
         let start_ip = self.ip;
+        let result = self.execute(mem);
+        if result.is_err() {
+            // An instruction is only refused while it is being decoded, and
+            // decoding changes nothing but IP.
+            self.ip = start_ip;
+        }
+        result
+    }
 
+    fn execute(&mut self, mem: &mut Memory) -> Result<(), StepError> {
         // Prefixes come first, in any number and any order. If more than one
         // segment override is given, the last one is the one that counts.
         let mut segment_override = None;
@@ -95,6 +107,18 @@ impl Cpu {
                         }
                     }
                 }
+            }
+
+            // INC and DEC on a 16-bit register, named by the low three bits.
+            0x40..=0x47 => {
+                let register = Reg16::from_encoding(opcode);
+                let result = self.increment(Width::Word, self.regs.get16(register));
+                self.regs.set16(register, result);
+            }
+            0x48..=0x4F => {
+                let register = Reg16::from_encoding(opcode);
+                let result = self.decrement(Width::Word, self.regs.get16(register));
+                self.regs.set16(register, result);
             }
 
             // The same eight operations with an immediate as the second
@@ -210,10 +234,26 @@ impl Cpu {
                 self.write_operand16(mem, modrm.operand, value);
             }
 
-            _ => {
-                self.ip = start_ip;
-                return Err(StepError::UnimplementedOpcode(opcode));
+            // INC and DEC on a register or memory operand share FE (bytes)
+            // and FF (words) with other instructions, told apart by the
+            // ModR/M reg field. Only INC (0) and DEC (1) are handled here.
+            0xFE | 0xFF => {
+                let width = Width::from_opcode(opcode);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                if modrm.reg > 1 {
+                    return Err(StepError::UnimplementedOpcode(opcode));
+                }
+
+                let value = self.read_operand(mem, width, modrm.operand);
+                let result = if modrm.reg == 0 {
+                    self.increment(width, value)
+                } else {
+                    self.decrement(width, value)
+                };
+                self.write_operand(mem, width, modrm.operand, result);
             }
+
+            _ => return Err(StepError::UnimplementedOpcode(opcode)),
         }
 
         Ok(())
@@ -506,6 +546,104 @@ mod tests {
         assert_eq!(mem.read_u16(0x20010), 0x0004);
         // 4 - 5 borrows.
         assert!(cpu.flags.contains(Flags::CF | Flags::SF));
+    }
+
+    #[test]
+    fn inc_and_dec_work_on_each_word_register() {
+        // INC AX..DI (40-47) then DEC AX..DI (48-4F).
+        let code: Vec<u8> = (0x40..=0x4F).collect();
+        let (mut cpu, mut mem) = machine_with(&code);
+        for n in 0..8u8 {
+            cpu.regs
+                .set16(Reg16::from_encoding(n), 0x1000 + u16::from(n));
+        }
+
+        for _ in 0..8 {
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+        }
+        for n in 0..8u8 {
+            assert_eq!(
+                cpu.regs.get16(Reg16::from_encoding(n)),
+                0x1001 + u16::from(n)
+            );
+        }
+
+        for _ in 0..8 {
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+        }
+        for n in 0..8u8 {
+            assert_eq!(
+                cpu.regs.get16(Reg16::from_encoding(n)),
+                0x1000 + u16::from(n)
+            );
+        }
+    }
+
+    #[test]
+    fn inc_and_dec_work_on_a_memory_operand() {
+        // INC BYTE [BX] (FE 07) then DEC WORD [BX+2] (FF 4F 02).
+        let (mut cpu, mut mem) = machine_with(&[0xFE, 0x07, 0xFF, 0x4F, 0x02]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u8(0x20010, 0xFF);
+        mem.write_u8(0x20011, 0x55);
+        mem.write_u16(0x20012, 0x0100);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20010), 0x00);
+        // The byte form does not carry into the next byte.
+        assert_eq!(mem.read_u8(0x20011), 0x55);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20012), 0x00FF);
+    }
+
+    #[test]
+    fn inc_and_dec_work_on_a_byte_register() {
+        // INC CH (FE C5) then DEC AL (FE C8).
+        let (mut cpu, mut mem) = machine_with(&[0xFE, 0xC5, 0xFE, 0xC8]);
+        cpu.regs.set16(Reg16::CX, 0x12FF);
+        cpu.regs.set16(Reg16::AX, 0x3400);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x13FF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x34FF);
+    }
+
+    #[test]
+    fn inc_through_the_interpreter_keeps_the_carry_flag() {
+        // INC AX (40) wrapping to zero with carry clear, then with it set.
+        for carry in [false, true] {
+            let (mut cpu, mut mem) = machine_with(&[0x40]);
+            cpu.regs.set16(Reg16::AX, 0xFFFF);
+            cpu.flags.set(Flags::CF, carry);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::AX), 0);
+            assert_eq!(cpu.flags.contains(Flags::CF), carry);
+            assert!(cpu.flags.contains(Flags::ZF));
+        }
+    }
+
+    #[test]
+    fn the_other_instructions_sharing_fe_and_ff_are_refused_cleanly() {
+        // FF /2 through /7 are calls, jumps, and a push. With a memory
+        // operand and a displacement, IP has moved three bytes by the time
+        // the reg field is examined.
+        for reg in 2..8u8 {
+            let (mut cpu, mut mem) = machine_with(&[0xFF, 0x80 | (reg << 3) | 7, 0x00, 0x02]);
+            let before = cpu.clone();
+            let memory_before = mem.clone();
+
+            assert_eq!(
+                cpu.step(&mut mem),
+                Err(StepError::UnimplementedOpcode(0xFF))
+            );
+            assert_eq!(cpu, before, "reg {reg}");
+            assert!(mem == memory_before, "reg {reg}");
+        }
     }
 
     #[test]

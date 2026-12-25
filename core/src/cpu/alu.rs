@@ -70,6 +70,23 @@ impl Cpu {
         }
     }
 
+    /// Adds one, as `INC` does. Unlike `ADD`, this leaves the carry flag
+    /// alone, so a loop can count without disturbing a carry it is using.
+    pub(super) fn increment(&mut self, width: Width, value: u16) -> u16 {
+        let carry = self.flags & Flags::CF;
+        let result = self.alu(AluOp::Add, width, value, 1);
+        self.flags.set(Flags::CF, !carry.is_empty());
+        result
+    }
+
+    /// Subtracts one, as `DEC` does, leaving the carry flag alone.
+    pub(super) fn decrement(&mut self, width: Width, value: u16) -> u16 {
+        let carry = self.flags & Flags::CF;
+        let result = self.alu(AluOp::Sub, width, value, 1);
+        self.flags.set(Flags::CF, !carry.is_empty());
+        result
+    }
+
     fn add(&mut self, width: Width, a: u32, b: u32, carry: u32) -> u16 {
         let sum = a + b + carry;
         let result = sum & width.mask();
@@ -326,6 +343,58 @@ mod tests {
             run(Add, Byte, 0xAB01, 0xCD01, false),
             run(Add, Byte, 0x0001, 0x0001, false)
         );
+    }
+
+    /// Runs `INC` or `DEC` and returns the result with the arithmetic flags.
+    fn step(decrement: bool, width: Width, value: u16, carry_in: bool) -> (u16, Flags) {
+        let mut cpu = Cpu::new(CpuModel::Intel8088);
+        cpu.flags.set(Flags::CF, carry_in);
+        let result = if decrement {
+            cpu.decrement(width, value)
+        } else {
+            cpu.increment(width, value)
+        };
+        (result, cpu.flags)
+    }
+
+    #[test]
+    fn increment_and_decrement_change_the_value_by_one() {
+        assert_eq!(step(false, Byte, 0x41, false), (0x42, PF));
+        assert_eq!(step(true, Byte, 0x42, false), (0x41, PF));
+        assert_eq!(step(false, Word, 0x1000, false), (0x1001, Flags::empty()));
+        assert_eq!(step(true, Word, 0x1001, false), (0x1000, PF));
+    }
+
+    #[test]
+    fn increment_wraps_to_zero_without_setting_carry() {
+        assert_eq!(step(false, Byte, 0xFF, false), (0x00, ZF | AF | PF));
+        assert_eq!(step(false, Word, 0xFFFF, false), (0x0000, ZF | AF | PF));
+    }
+
+    #[test]
+    fn decrement_wraps_below_zero_without_setting_carry() {
+        assert_eq!(step(true, Byte, 0x00, false), (0xFF, SF | AF | PF));
+        assert_eq!(step(true, Word, 0x0000, false), (0xFFFF, SF | AF | PF));
+    }
+
+    #[test]
+    fn increment_and_decrement_keep_a_carry_that_was_already_set() {
+        assert_eq!(step(false, Byte, 0x01, true), (0x02, CF));
+        assert_eq!(step(true, Byte, 0x03, true), (0x02, CF));
+        // Even across the wrap, where ADD and SUB would have changed it.
+        assert_eq!(step(false, Byte, 0xFF, true), (0x00, CF | ZF | AF | PF));
+        assert_eq!(step(true, Byte, 0x00, true), (0xFF, CF | SF | AF | PF));
+    }
+
+    #[test]
+    fn increment_and_decrement_still_report_signed_overflow() {
+        assert_eq!(step(false, Byte, 0x7F, false), (0x80, OF | SF | AF));
+        assert_eq!(step(true, Byte, 0x80, false), (0x7F, OF | AF));
+        assert_eq!(
+            step(false, Word, 0x7FFF, false),
+            (0x8000, OF | SF | AF | PF)
+        );
+        assert_eq!(step(true, Word, 0x8000, false), (0x7FFF, OF | AF | PF));
     }
 
     #[test]
