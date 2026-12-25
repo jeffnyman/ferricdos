@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use super::alu::AluOp;
+use super::modrm::Width;
 use super::{Cpu, Reg8, Reg16, SegReg};
 use crate::memory::{Memory, physical_address};
 
@@ -53,6 +55,48 @@ impl Cpu {
         let data_segment = segment_override.unwrap_or(SegReg::DS);
 
         match opcode {
+            // ADD, OR, ADC, SBB, AND, SUB, XOR, and CMP share one layout.
+            // Bits 3-5 of the opcode pick the operation and the low three
+            // bits pick the operands. The low values 6 and 7 are other
+            // instructions entirely, so they are left for the arms below.
+            0x00..=0x3F if opcode & 7 < 6 => {
+                let op = AluOp::from_encoding(opcode >> 3);
+                let width = Width::from_opcode(opcode);
+
+                match opcode & 6 {
+                    // Register or memory operand, then register.
+                    0 => {
+                        let modrm = self.fetch_modrm(mem, segment_override);
+                        let a = self.read_operand(mem, width, modrm.operand);
+                        let b = self.reg(width, modrm.reg);
+                        let result = self.alu(op, width, a, b);
+                        if op.stores_result() {
+                            self.write_operand(mem, width, modrm.operand, result);
+                        }
+                    }
+                    // Register, then register or memory operand.
+                    2 => {
+                        let modrm = self.fetch_modrm(mem, segment_override);
+                        let a = self.reg(width, modrm.reg);
+                        let b = self.read_operand(mem, width, modrm.operand);
+                        let result = self.alu(op, width, a, b);
+                        if op.stores_result() {
+                            self.set_reg(width, modrm.reg, result);
+                        }
+                    }
+                    // AL or AX, then an immediate.
+                    _ => {
+                        let accumulator = Reg16::AX as u8;
+                        let a = self.reg(width, accumulator);
+                        let b = self.fetch_immediate(mem, width);
+                        let result = self.alu(op, width, a, b);
+                        if op.stores_result() {
+                            self.set_reg(width, accumulator, result);
+                        }
+                    }
+                }
+            }
+
             // MOV between a register and a register or memory operand. Bit 0
             // of the opcode chooses bytes or words. Bit 1 chooses the
             // direction: clear moves the register out, set moves it in.
@@ -156,6 +200,14 @@ impl Cpu {
         let low = self.fetch_u8(mem);
         let high = self.fetch_u8(mem);
         u16::from_le_bytes([low, high])
+    }
+
+    /// Reads an immediate of the given width from the instruction.
+    fn fetch_immediate(&mut self, mem: &Memory, width: Width) -> u16 {
+        match width {
+            Width::Byte => u16::from(self.fetch_u8(mem)),
+            Width::Word => self.fetch_u16(mem),
+        }
     }
 
     /// Reads a byte from a segment.
@@ -263,6 +315,116 @@ mod tests {
 
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.flags, Flags::all());
+    }
+
+    #[test]
+    fn add_stores_into_a_memory_operand() {
+        // ADD [BX], CL (00 0F) with a carry out of the byte.
+        let (mut cpu, mut mem) = machine_with(&[0x00, 0x0F]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        cpu.regs.set16(Reg16::CX, 0x0002);
+        mem.write_u8(0x20010, 0xFF);
+        mem.write_u8(0x20011, 0x55);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20010), 0x01);
+        // A byte operation leaves the neighboring byte alone.
+        assert_eq!(mem.read_u8(0x20011), 0x55);
+        assert!(cpu.flags.contains(Flags::CF));
+    }
+
+    #[test]
+    fn sub_stores_into_a_register() {
+        // SUB DX, [SI] (2B 14).
+        let (mut cpu, mut mem) = machine_with(&[0x2B, 0x14]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::SI, 0x0010);
+        cpu.regs.set16(Reg16::DX, 0x1000);
+        mem.write_u16(0x20010, 0x0001);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x0FFF);
+        assert_eq!(mem.read_u16(0x20010), 0x0001);
+    }
+
+    #[test]
+    fn the_operand_order_decides_what_is_subtracted_from_what() {
+        // SUB AX, BX encoded both ways: 29 D8 and 2B C3.
+        for code in [[0x29, 0xD8], [0x2B, 0xC3]] {
+            let (mut cpu, mut mem) = machine_with(&code);
+            cpu.regs.set16(Reg16::AX, 10);
+            cpu.regs.set16(Reg16::BX, 3);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::AX), 7, "{code:02X?}");
+            assert_eq!(cpu.regs.get16(Reg16::BX), 3, "{code:02X?}");
+        }
+    }
+
+    #[test]
+    fn arithmetic_on_the_accumulator_takes_an_immediate() {
+        // XOR AL, 0xFF (34 FF) then ADD AX, 0x1000 (05 00 10).
+        let (mut cpu, mut mem) = machine_with(&[0x34, 0xFF, 0x05, 0x00, 0x10]);
+        cpu.regs.set16(Reg16::AX, 0x120F);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // Only AL changes.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x12F0);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x22F0);
+        assert_eq!(cpu.ip, 0x0105);
+    }
+
+    #[test]
+    fn adc_and_sbb_chain_through_the_carry_flag() {
+        // ADD AX, BX (01 D8) then ADC DX, CX (11 CA): a 32-bit addition of
+        // 0001:FFFF and 0000:0001.
+        let (mut cpu, mut mem) = machine_with(&[0x01, 0xD8, 0x11, 0xCA]);
+        cpu.regs.set16(Reg16::AX, 0xFFFF);
+        cpu.regs.set16(Reg16::DX, 0x0001);
+        cpu.regs.set16(Reg16::BX, 0x0001);
+        cpu.regs.set16(Reg16::CX, 0x0000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0000);
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x0002);
+    }
+
+    #[test]
+    fn cmp_changes_flags_but_not_its_operands() {
+        // CMP [BX], AL (38 07), CMP AL, [BX] (3A 07), CMP AL, 5 (3C 05).
+        let (mut cpu, mut mem) = machine_with(&[0x38, 0x07, 0x3A, 0x07, 0x3C, 0x05]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        cpu.regs.set16(Reg16::AX, 0x0005);
+        mem.write_u8(0x20010, 0x05);
+
+        for _ in 0..3 {
+            cpu.flags = Flags::empty();
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert!(cpu.flags.contains(Flags::ZF));
+            assert_eq!(cpu.regs.get16(Reg16::AX), 0x0005);
+            assert_eq!(mem.read_u8(0x20010), 0x05);
+        }
+    }
+
+    #[test]
+    fn opcodes_between_the_arithmetic_blocks_are_not_arithmetic() {
+        // 06, 07, 0E, 0F, 27, 2F, 37, and 3F sit in the same range but are
+        // stack and adjustment instructions.
+        for opcode in [0x06, 0x07, 0x0E, 0x0F, 0x27, 0x2F, 0x37, 0x3F] {
+            let (mut cpu, mut mem) = machine_with(&[opcode, 0xC0]);
+            let before = cpu.clone();
+
+            assert_eq!(
+                cpu.step(&mut mem),
+                Err(StepError::UnimplementedOpcode(opcode))
+            );
+            assert_eq!(cpu, before);
+        }
     }
 
     #[test]

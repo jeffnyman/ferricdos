@@ -19,6 +19,41 @@
 use super::{Cpu, Reg8, Reg16, SegReg};
 use crate::memory::Memory;
 
+/// Whether an instruction works on bytes or on words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Width {
+    Byte,
+    Word,
+}
+
+impl Width {
+    /// The width chosen by bit 0 of an opcode: clear for bytes, set for
+    /// words. Most opcodes that come in both sizes are paired this way.
+    pub(super) fn from_opcode(opcode: u8) -> Self {
+        if opcode & 1 == 0 {
+            Self::Byte
+        } else {
+            Self::Word
+        }
+    }
+
+    /// A mask that keeps the bits a value of this width has.
+    pub(super) fn mask(self) -> u32 {
+        match self {
+            Self::Byte => 0xFF,
+            Self::Word => 0xFFFF,
+        }
+    }
+
+    /// The top bit of a value of this width, which is its sign.
+    pub(super) fn sign_bit(self) -> u32 {
+        match self {
+            Self::Byte => 0x80,
+            Self::Word => 0x8000,
+        }
+    }
+}
+
 /// The operand named by the `mod` and `r/m` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operand {
@@ -95,6 +130,48 @@ impl Cpu {
         }
     }
 
+    /// Reads a register of the given width, by its encoding.
+    ///
+    /// A byte comes back in the low half of the word.
+    pub(super) fn reg(&self, width: Width, encoding: u8) -> u16 {
+        match width {
+            Width::Byte => u16::from(self.regs.get8(Reg8::from_encoding(encoding))),
+            Width::Word => self.regs.get16(Reg16::from_encoding(encoding)),
+        }
+    }
+
+    /// Writes a register of the given width, by its encoding.
+    ///
+    /// For a byte register, only the low half of `value` is used.
+    pub(super) fn set_reg(&mut self, width: Width, encoding: u8, value: u16) {
+        match width {
+            Width::Byte => self.regs.set8(Reg8::from_encoding(encoding), value as u8),
+            Width::Word => self.regs.set16(Reg16::from_encoding(encoding), value),
+        }
+    }
+
+    /// Reads an operand of the given width.
+    pub(super) fn read_operand(&self, mem: &Memory, width: Width, operand: Operand) -> u16 {
+        match width {
+            Width::Byte => u16::from(self.read_operand8(mem, operand)),
+            Width::Word => self.read_operand16(mem, operand),
+        }
+    }
+
+    /// Writes an operand of the given width.
+    pub(super) fn write_operand(
+        &mut self,
+        mem: &mut Memory,
+        width: Width,
+        operand: Operand,
+        value: u16,
+    ) {
+        match width {
+            Width::Byte => self.write_operand8(mem, operand, value as u8),
+            Width::Word => self.write_operand16(mem, operand, value),
+        }
+    }
+
     /// Reads an operand as a byte.
     pub(super) fn read_operand8(&self, mem: &Memory, operand: Operand) -> u8 {
         match operand {
@@ -154,6 +231,31 @@ mod tests {
 
     fn memory(segment: SegReg, offset: u16) -> Operand {
         Operand::Memory { segment, offset }
+    }
+
+    #[test]
+    fn bit_zero_of_an_opcode_chooses_the_width() {
+        assert_eq!(Width::from_opcode(0x00), Width::Byte);
+        assert_eq!(Width::from_opcode(0x01), Width::Word);
+        assert_eq!(Width::from_opcode(0x3C), Width::Byte);
+        assert_eq!(Width::from_opcode(0x3D), Width::Word);
+    }
+
+    #[test]
+    fn registers_are_read_and_written_at_either_width() {
+        let mut cpu = Cpu::new(CpuModel::Intel8088);
+        cpu.regs.set16(Reg16::BX, 0x1234);
+
+        // Encoding 3 is BL as a byte and BX as a word.
+        assert_eq!(cpu.reg(Width::Byte, 3), 0x0034);
+        assert_eq!(cpu.reg(Width::Word, 3), 0x1234);
+
+        // A byte write uses only the low half of the value given.
+        cpu.set_reg(Width::Byte, 3, 0xFF56);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x1256);
+
+        cpu.set_reg(Width::Word, 3, 0xABCD);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0xABCD);
     }
 
     #[test]
