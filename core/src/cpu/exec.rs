@@ -231,6 +231,16 @@ impl Cpu {
                 }
             }
 
+            // TEST a register against a register or memory operand. TEST is
+            // AND that keeps only the flags, as CMP is to SUB.
+            0x84 | 0x85 => {
+                let width = Width::from_opcode(opcode);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let a = self.read_operand(mem, width, modrm.operand);
+                let b = self.reg(width, modrm.reg);
+                self.alu(AluOp::And, width, a, b);
+            }
+
             // MOV between a register and a register or memory operand. Bit 0
             // of the opcode chooses bytes or words. Bit 1 chooses the
             // direction: clear moves the register out, set moves it in.
@@ -332,6 +342,14 @@ impl Cpu {
                 self.write_mem16(mem, data_segment, offset, value);
             }
 
+            // TEST AL or AX against an immediate.
+            0xA8 | 0xA9 => {
+                let width = Width::from_opcode(opcode);
+                let a = self.reg(width, Reg16::AX as u8);
+                let b = self.fetch_immediate(mem, width);
+                self.alu(AluOp::And, width, a, b);
+            }
+
             // MOV register, immediate. The low three bits name the register.
             0xB0..=0xB7 => {
                 let value = self.fetch_u8(mem);
@@ -426,6 +444,31 @@ impl Cpu {
             // HLT stops the processor until an interrupt arrives. The
             // interrupt returns to the instruction after the HLT.
             0xF4 => self.halted = true,
+
+            // F6 and F7 are a group of one-operand instructions on bytes
+            // and words, chosen by the ModR/M reg field.
+            0xF6 | 0xF7 => {
+                let width = Width::from_opcode(opcode);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let value = self.read_operand(mem, width, modrm.operand);
+
+                match modrm.reg {
+                    // TEST against an immediate. Only 0 is documented; the
+                    // 8088 treats 1 the same.
+                    0 | 1 => {
+                        let immediate = self.fetch_immediate(mem, width);
+                        self.alu(AluOp::And, width, value, immediate);
+                    }
+                    // NOT flips every bit and leaves the flags alone.
+                    2 => self.write_operand(mem, width, modrm.operand, !value),
+                    // NEG subtracts the operand from zero, flags and all.
+                    3 => {
+                        let result = self.alu(AluOp::Sub, width, 0, value);
+                        self.write_operand(mem, width, modrm.operand, result);
+                    }
+                    _ => return Err(StepError::UnimplementedOpcode(opcode)),
+                }
+            }
 
             // Instructions that change a single flag. CMC flips the carry
             // flag. The rest come in pairs that clear and then set the
@@ -1128,6 +1171,127 @@ mod tests {
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.flags, Flags::all());
         assert_eq!(cpu.flags.image(), 0xFFD7);
+    }
+
+    #[test]
+    fn test_sets_flags_from_an_and_without_storing_it() {
+        // TEST [BX], CL (84 0F).
+        let (mut cpu, mut mem) = machine_with(&[0x84, 0x0F]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        cpu.regs.set16(Reg16::CX, 0x000F);
+        mem.write_u8(0x20010, 0xF0);
+        cpu.flags = Flags::CF | Flags::OF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20010), 0xF0);
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x000F);
+        // Nothing in common, so the result is zero. Carry and overflow are
+        // cleared, as they are by AND.
+        assert_eq!(cpu.flags, Flags::ZF | Flags::PF);
+    }
+
+    #[test]
+    fn test_works_on_words() {
+        // TEST DX, AX (85 C2).
+        let (mut cpu, mut mem) = machine_with(&[0x85, 0xC2]);
+        cpu.regs.set16(Reg16::AX, 0x8000);
+        cpu.regs.set16(Reg16::DX, 0xFF00);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x8000);
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0xFF00);
+        assert_eq!(cpu.flags, Flags::SF | Flags::PF);
+    }
+
+    #[test]
+    fn test_takes_an_immediate_against_the_accumulator() {
+        // TEST AL, 01h and TEST AX, 8000h.
+        let (mut cpu, mut mem) = machine_with(&[0xA8, 0x01, 0xA9, 0x00, 0x80]);
+        cpu.regs.set16(Reg16::AX, 0x8001);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::empty());
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::SF | Flags::PF);
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x8001);
+        assert_eq!(cpu.ip, 0x0105);
+    }
+
+    #[test]
+    fn test_takes_an_immediate_through_modrm() {
+        // TEST BL, 80h (F6 C3 80) and TEST BX, 0100h (F7 C3 00 01).
+        let (mut cpu, mut mem) = machine_with(&[0xF6, 0xC3, 0x80, 0xF7, 0xC3, 0x00, 0x01]);
+        cpu.regs.set16(Reg16::BX, 0x0180);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::SF);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::PF);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0180);
+        assert_eq!(cpu.ip, 0x0107);
+    }
+
+    #[test]
+    fn reg_field_1_of_f6_is_test_again() {
+        // F6 CB 80, which has reg 1 where TEST has reg 0.
+        let (mut cpu, mut mem) = machine_with(&[0xF6, 0xCB, 0x80]);
+        cpu.regs.set16(Reg16::BX, 0x0080);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::SF);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0080);
+        assert_eq!(cpu.ip, 0x0103);
+    }
+
+    #[test]
+    fn not_flips_every_bit_and_leaves_the_flags_alone() {
+        // NOT BL (F6 D3) and NOT word [0010h] (F7 16 10 00).
+        let (mut cpu, mut mem) = machine_with(&[0xF6, 0xD3, 0xF7, 0x16, 0x10, 0x00]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x12F0);
+        mem.write_u16(0x20010, 0x00FF);
+        cpu.flags = Flags::CF | Flags::ZF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x120F);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20010), 0xFF00);
+        assert_eq!(cpu.flags, Flags::CF | Flags::ZF);
+    }
+
+    #[test]
+    fn neg_subtracts_from_zero() {
+        // NEG BL (F6 DB).
+        let (mut cpu, mut mem) = machine_with(&[0xF6, 0xDB]);
+        cpu.regs.set16(Reg16::BX, 0x0001);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x00FF);
+        // Anything but zero borrows.
+        assert_eq!(cpu.flags, Flags::CF | Flags::AF | Flags::SF | Flags::PF);
+    }
+
+    #[test]
+    fn neg_of_zero_is_zero_with_no_carry() {
+        // NEG BX (F7 DB).
+        let (mut cpu, mut mem) = machine_with(&[0xF7, 0xDB]);
+        cpu.flags = Flags::CF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0);
+        assert_eq!(cpu.flags, Flags::ZF | Flags::PF);
+    }
+
+    #[test]
+    fn neg_of_the_most_negative_number_overflows() {
+        // NEG BX (F7 DB). There is no +32768 in sixteen bits.
+        let (mut cpu, mut mem) = machine_with(&[0xF7, 0xDB]);
+        cpu.regs.set16(Reg16::BX, 0x8000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x8000);
+        assert_eq!(cpu.flags, Flags::CF | Flags::OF | Flags::SF | Flags::PF);
     }
 
     #[test]
