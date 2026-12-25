@@ -132,7 +132,7 @@ impl Cpu {
     }
 
     /// Sets the three flags that depend only on the result.
-    fn set_result_flags(&mut self, width: Width, result: u32) {
+    pub(super) fn set_result_flags(&mut self, width: Width, result: u32) {
         self.flags.set(Flags::ZF, result == 0);
         self.flags.set(Flags::SF, result & width.sign_bit() != 0);
         // Parity looks at the low byte only, even for a word result, and is
