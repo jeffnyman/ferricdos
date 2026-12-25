@@ -86,14 +86,20 @@ impl Cpu {
     pub(super) fn interrupt(&mut self, mem: &mut Memory, vector: u8) {
         self.halted = false;
 
+        // The processor reads the routine's address before it pushes
+        // anything. The order only shows when the stack sits on top of the
+        // table, so that the pushes overwrite the very entry being used.
+        let entry = u32::from(vector) * 4;
+        let offset = mem.read_u16(entry);
+        let segment = mem.read_u16(entry + 2);
+
         self.push16(mem, self.flags.image());
         self.flags.remove(Flags::IF | Flags::TF);
         self.push16(mem, self.regs.seg(SegReg::CS));
         self.push16(mem, self.ip);
 
-        let entry = u32::from(vector) * 4;
-        self.ip = mem.read_u16(entry);
-        self.regs.set_seg(SegReg::CS, mem.read_u16(entry + 2));
+        self.regs.set_seg(SegReg::CS, segment);
+        self.ip = offset;
     }
 
     /// Returns from an interrupt routine, as `IRET` does.
@@ -168,6 +174,24 @@ mod tests {
         cpu.interrupt(&mut mem, 0x21);
 
         assert_eq!(cpu.flags, Flags::all() - Flags::IF - Flags::TF);
+    }
+
+    #[test]
+    fn the_vector_is_read_before_the_stack_can_overwrite_it() {
+        let mut cpu = running_cpu();
+        let mut mem = Memory::new();
+        set_vector(&mut mem, 0, 0xF000, 0x1234);
+        // Put the stack right on top of the entry for interrupt 0, so the
+        // return address lands where the routine's address was.
+        cpu.regs.set_seg(SegReg::SS, 0x0000);
+        cpu.regs.set16(Reg16::SP, 0x0006);
+
+        cpu.interrupt(&mut mem, 0);
+
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x1234);
+        assert_eq!(mem.read_u16(0x00000), 0x0100);
+        assert_eq!(mem.read_u16(0x00002), 0x1000);
     }
 
     #[test]
