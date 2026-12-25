@@ -11,6 +11,7 @@ mod interrupt;
 mod modrm;
 mod muldiv;
 pub mod registers;
+mod shift;
 mod stack;
 
 pub use exec::StepError;
