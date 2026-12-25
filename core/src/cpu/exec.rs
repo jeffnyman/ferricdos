@@ -9,6 +9,7 @@ use super::alu::AluOp;
 use super::interrupt;
 use super::modrm::{Operand, Width};
 use super::shift::ShiftOp;
+use super::string::{Repeat, StringOp, StringOutcome};
 use super::{Cpu, CpuModel, Flags, Reg8, Reg16, SegReg};
 use crate::memory::{Memory, physical_address};
 
@@ -91,8 +92,9 @@ impl Cpu {
     fn execute(&mut self, mem: &mut Memory) -> Result<(), StepError> {
         // Prefixes come first, in any number and any order. If more than one
         // segment override is given, the last one is the one that counts.
+        let start_ip = self.ip;
         let mut segment_override = None;
-        let mut repeat = false;
+        let mut repeat = None;
         let opcode = loop {
             match self.fetch_u8(mem) {
                 0x26 => segment_override = Some(SegReg::ES),
@@ -105,7 +107,8 @@ impl Cpu {
                 // REPNE and REP make a string instruction repeat. In front
                 // of anything else they do nothing, except that on the 8088
                 // they change the sign of a multiplication or signed division.
-                0xF2 | 0xF3 => repeat = true,
+                0xF2 => repeat = Some(Repeat::WhileNotEqual),
+                0xF3 => repeat = Some(Repeat::WhileEqual),
                 opcode => break opcode,
             }
         };
@@ -348,6 +351,28 @@ impl Cpu {
                 self.write_mem16(mem, data_segment, offset, value);
             }
 
+            // The string instructions: MOVS, CMPS, STOS, LODS, and SCAS.
+            0xA4..=0xA7 | 0xAA..=0xAF => {
+                // The match arm covers exactly the string opcodes.
+                let Some(op) = StringOp::from_opcode(opcode) else {
+                    return Err(StepError::UnimplementedOpcode(opcode));
+                };
+                let width = Width::from_opcode(opcode);
+
+                let outcome = self.string(mem, op, width, data_segment, repeat);
+                if outcome == StringOutcome::Interrupted {
+                    // Point IP back at the instruction, so that it carries
+                    // on when the interrupt routine returns.
+                    self.ip = match self.model {
+                        // The 8088 backs up over one prefix only. If there
+                        // were more, the earlier ones are forgotten, and
+                        // the instruction resumes without them.
+                        CpuModel::Intel8088 => self.ip.wrapping_sub(2),
+                        CpuModel::Intel80186 => start_ip,
+                    };
+                }
+            }
+
             // TEST AL or AX against an immediate.
             0xA8 | 0xA9 => {
                 let width = Width::from_opcode(opcode);
@@ -499,15 +524,15 @@ impl Cpu {
                     // On the 8088, a repeat prefix in front of either one
                     // flips the sign of the product. Nobody designed that;
                     // it is how the chip happens to behave.
-                    4 => self.multiply_unsigned(width, value, repeat),
-                    5 => self.multiply_signed(width, value, repeat),
+                    4 => self.multiply_unsigned(width, value, repeat.is_some()),
+                    5 => self.multiply_signed(width, value, repeat.is_some()),
                     // DIV and IDIV divide the accumulator by the operand.
                     // A division that cannot be done raises an interrupt
                     // instead. On the 8088 the routine is handed the
                     // address of the instruction after the division.
                     _ => {
                         let signed = modrm.reg == 7;
-                        let outcome = self.divide(width, value, signed, repeat);
+                        let outcome = self.divide(width, value, signed, repeat.is_some());
                         if outcome.is_err() {
                             self.interrupt(mem, interrupt::DIVIDE_ERROR);
                         }
@@ -1557,6 +1582,129 @@ mod tests {
             Err(StepError::UnimplementedOpcode(0xD0))
         );
         assert_eq!(cpu, before);
+    }
+
+    /// A processor about to execute `code`, with a stack, DS at `2000`,
+    /// and ES at `3000`.
+    fn machine_with_strings(code: &[u8]) -> (Cpu, Memory) {
+        let (mut cpu, mem) = machine_with_stack(code);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set_seg(SegReg::ES, 0x3000);
+        (cpu, mem)
+    }
+
+    #[test]
+    fn movs_copies_from_ds_si_to_es_di() {
+        // MOVSB (A4), then MOVSW (A5).
+        let (mut cpu, mut mem) = machine_with_strings(&[0xA4, 0xA5]);
+        cpu.regs.set16(Reg16::SI, 0x0010);
+        cpu.regs.set16(Reg16::DI, 0x0020);
+        mem.load(0x20010, &[0x11, 0x22, 0x33]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+
+        assert_eq!(mem.read_u8(0x30020), 0x11);
+        assert_eq!(mem.read_u16(0x30021), 0x3322);
+        assert_eq!(cpu.regs.get16(Reg16::SI), 0x0013);
+        assert_eq!(cpu.regs.get16(Reg16::DI), 0x0023);
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn a_repeated_string_instruction_is_one_step() {
+        // REP MOVSW (F3 A5).
+        let (mut cpu, mut mem) = machine_with_strings(&[0xF3, 0xA5]);
+        cpu.regs.set16(Reg16::SI, 0x0010);
+        cpu.regs.set16(Reg16::DI, 0x0020);
+        cpu.regs.set16(Reg16::CX, 2);
+        mem.load(0x20010, &[0x11, 0x22, 0x33, 0x44]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+
+        assert_eq!(mem.read_u16(0x30020), 0x2211);
+        assert_eq!(mem.read_u16(0x30022), 0x4433);
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0);
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn a_segment_override_moves_the_source_of_a_string_instruction() {
+        // CS: LODSB (2E AC).
+        let (mut cpu, mut mem) = machine_with_strings(&[0x2E, 0xAC]);
+        cpu.regs.set16(Reg16::SI, 0x0200);
+        mem.write_u8(0x10200, 0x5A);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get8(Reg8::AL), 0x5A);
+    }
+
+    #[test]
+    fn repne_scasb_searches_for_a_byte() {
+        // REPNE SCASB (F2 AE).
+        let (mut cpu, mut mem) = machine_with_strings(&[0xF2, 0xAE]);
+        cpu.regs.set16(Reg16::DI, 0x0020);
+        cpu.regs.set16(Reg16::CX, 0x0100);
+        cpu.regs.set8(Reg8::AL, b'$');
+        mem.load(0x30020, b"Hello$");
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert!(cpu.flags.contains(Flags::ZF));
+        // DI is one past the dollar sign.
+        assert_eq!(cpu.regs.get16(Reg16::DI), 0x0026);
+    }
+
+    /// Runs `STI` and then a repeated `MOVSB` behind the given prefixes,
+    /// with an interrupt already waiting, and returns the address the
+    /// interrupt routine was told to come back to.
+    ///
+    /// The `STI` is there to hold the interrupt off for one instruction,
+    /// so that it is waiting when the repeat starts.
+    fn resume_address_after_interrupting(prefixes: &[u8], model: CpuModel) -> (Cpu, u16) {
+        let mut code = vec![0xFB];
+        code.extend(prefixes);
+        code.push(0xA4);
+        let (mut cpu, mut mem) = machine_with_strings(&code);
+        cpu.model = model;
+        set_vector(&mut mem, 0x08, 0xF000, 0x0800);
+        cpu.regs.set16(Reg16::CX, 3);
+        cpu.request_interrupt(0x08);
+
+        // STI, then one element of the repeat, then the interrupt.
+        for _ in 0..3 {
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+        }
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.regs.get16(Reg16::CX), 2);
+
+        let sp = cpu.regs.get16(Reg16::SP);
+        let resume = cpu.read_mem16(&mem, SegReg::SS, sp);
+        (cpu, resume)
+    }
+
+    #[test]
+    fn an_interrupted_repeat_resumes_at_its_prefix() {
+        // REP MOVSB (F3 A4) at 0101, after the STI at 0100.
+        for model in [CpuModel::Intel8088, CpuModel::Intel80186] {
+            let (_, resume) = resume_address_after_interrupting(&[0xF3], model);
+            assert_eq!(resume, 0x0101, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn the_8088_resumes_an_interrupted_repeat_with_only_its_last_prefix() {
+        // CS: REP MOVSB (2E F3 A4). The 8088 comes back to the REP at
+        // 0102 and has forgotten the segment override at 0101.
+        let (_, resume) = resume_address_after_interrupting(&[0x2E, 0xF3], CpuModel::Intel8088);
+        assert_eq!(resume, 0x0102);
+
+        // The other way around, it is the REP that gets forgotten.
+        let (_, resume) = resume_address_after_interrupting(&[0xF3, 0x2E], CpuModel::Intel8088);
+        assert_eq!(resume, 0x0102);
+
+        // The 80186 goes back to the first prefix.
+        let (_, resume) = resume_address_after_interrupting(&[0x2E, 0xF3], CpuModel::Intel80186);
+        assert_eq!(resume, 0x0101);
     }
 
     #[test]
