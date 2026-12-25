@@ -4,3 +4,4 @@
 //! cycles so that the resulting state can be compared against what I expect.
 
 pub mod moo;
+pub mod single_step;
