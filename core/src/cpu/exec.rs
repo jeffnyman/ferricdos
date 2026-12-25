@@ -77,6 +77,20 @@ impl Cpu {
                 self.regs.set16(Reg16::from_encoding(modrm.reg), value);
             }
 
+            // MOV between a segment register and a register or memory
+            // operand. The reg field has three bits but there are only four
+            // segment registers; the 8088 ignores the top bit.
+            0x8C => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let value = self.regs.seg(SegReg::from_encoding(modrm.reg));
+                self.write_operand16(mem, modrm.operand, value);
+            }
+            0x8E => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let value = self.read_operand16(mem, modrm.operand);
+                self.regs.set_seg(SegReg::from_encoding(modrm.reg), value);
+            }
+
             // NOP, which is really XCHG AX, AX.
             0x90 => {}
 
@@ -112,6 +126,20 @@ impl Cpu {
             0xB8..=0xBF => {
                 let value = self.fetch_u16(mem);
                 self.regs.set16(Reg16::from_encoding(opcode), value);
+            }
+
+            // MOV register or memory, immediate. The immediate comes after
+            // any displacement. The reg field is unused, and the 8088 does
+            // not care what it holds.
+            0xC6 => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let value = self.fetch_u8(mem);
+                self.write_operand8(mem, modrm.operand, value);
+            }
+            0xC7 => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let value = self.fetch_u16(mem);
+                self.write_operand16(mem, modrm.operand, value);
             }
 
             _ => {
@@ -296,6 +324,91 @@ mod tests {
 
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.regs.get8(Reg8::AL), 0x22);
+    }
+
+    #[test]
+    fn mov_copies_a_segment_register_out() {
+        // MOV AX, ES (8C C0) then MOV [0x0400], SS (8C 16 00 04).
+        let (mut cpu, mut mem) = machine_with(&[0x8C, 0xC0, 0x8C, 0x16, 0x00, 0x04]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set_seg(SegReg::ES, 0x3000);
+        cpu.regs.set_seg(SegReg::SS, 0x4000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x3000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20400), 0x4000);
+    }
+
+    #[test]
+    fn mov_loads_a_segment_register() {
+        // MOV DS, AX (8E D8) then MOV ES, [0x0400] (8E 06 00 04).
+        let (mut cpu, mut mem) = machine_with(&[0x8E, 0xD8, 0x8E, 0x06, 0x00, 0x04]);
+        cpu.regs.set16(Reg16::AX, 0x2000);
+        mem.write_u16(0x20400, 0x5000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::DS), 0x2000);
+
+        // The second instruction reads through the DS just loaded.
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::ES), 0x5000);
+    }
+
+    #[test]
+    fn mov_to_cs_changes_where_the_next_instruction_comes_from() {
+        // MOV CS, AX (8E C8). The 8088 allows this; IP carries on.
+        let (mut cpu, mut mem) = machine_with(&[0x8E, 0xC8]);
+        cpu.regs.set16(Reg16::AX, 0x3000);
+        mem.load(0x30102, &[0xB0, 0x77]); // MOV AL, 0x77 in the new segment.
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x3000);
+        assert_eq!(cpu.ip, 0x0102);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get8(Reg8::AL), 0x77);
+    }
+
+    #[test]
+    fn the_segment_register_field_ignores_its_top_bit() {
+        // 8C E0 has reg 100, which the 8088 treats as reg 000: ES.
+        let (mut cpu, mut mem) = machine_with(&[0x8C, 0xE0]);
+        cpu.regs.set_seg(SegReg::ES, 0x3000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x3000);
+    }
+
+    #[test]
+    fn mov_stores_an_immediate_to_memory() {
+        // MOV BYTE [BX+1], 0x5A (C6 47 01 5A) then
+        // MOV WORD [0x0400], 0x1234 (C7 06 00 04 34 12).
+        let (mut cpu, mut mem) =
+            machine_with(&[0xC6, 0x47, 0x01, 0x5A, 0xC7, 0x06, 0x00, 0x04, 0x34, 0x12]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0100);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20101), 0x5A);
+        assert_eq!(cpu.ip, 0x0104);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20400), 0x1234);
+        assert_eq!(cpu.ip, 0x010A);
+    }
+
+    #[test]
+    fn mov_stores_an_immediate_to_a_register_through_modrm() {
+        // MOV DL, 0x5A (C6 C2 5A) then MOV SI, 0x1234 (C7 C6 34 12).
+        let (mut cpu, mut mem) = machine_with(&[0xC6, 0xC2, 0x5A, 0xC7, 0xC6, 0x34, 0x12]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get8(Reg8::DL), 0x5A);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::SI), 0x1234);
     }
 
     #[test]
