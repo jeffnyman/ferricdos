@@ -1,6 +1,6 @@
 //! The emulator: one complete machine.
 
-use crate::cpu::{Cpu, CpuModel};
+use crate::cpu::{Cpu, CpuModel, StepError};
 use crate::memory::Memory;
 
 /// How to build an [`Emulator`].
@@ -35,6 +35,14 @@ impl Emulator {
     /// Memory keeps its contents, as it does on real hardware.
     pub fn reset(&mut self) {
         self.cpu.reset();
+    }
+
+    /// Executes one instruction.
+    ///
+    /// If the instruction is one the interpreter does not handle yet, this
+    /// returns an error and leaves the machine exactly as it was.
+    pub fn step_instruction(&mut self) -> Result<(), StepError> {
+        self.cpu.step(&mut self.mem)
     }
 
     /// The processor.
@@ -91,6 +99,16 @@ mod tests {
         assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0);
         assert_eq!(emu.cpu().ip, 0);
         assert_eq!(emu.mem().read_u8(0x00500), 0x99);
+    }
+
+    #[test]
+    fn stepping_executes_the_instruction_at_the_instruction_pointer() {
+        let mut emu = Emulator::new(Config::default());
+        // The processor resets to FFFF:0000, which is address FFFF0.
+        emu.mem_mut().write_u8(0xFFFF0, 0x90);
+
+        assert_eq!(emu.step_instruction(), Ok(()));
+        assert_eq!(emu.cpu().ip, 1);
     }
 
     #[test]
