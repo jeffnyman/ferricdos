@@ -17,8 +17,10 @@ can sit on top of it.
 
 ## Status
 
-This is the very beginning. Nothing is emulated yet. The first goal is a
-real-mode 8086 interpreter that passes tests recorded from real hardware.
+This is the very beginning. The processor can execute exactly one
+instruction, `NOP`. What is in place is the means of checking it: a runner
+that compares the processor against tests recorded from a real 8088. The
+work from here is implementing instructions until those tests pass.
 
 ## A clean-room implementation
 
@@ -32,6 +34,28 @@ and contains no code from one.
 cargo build --workspace
 cargo test --workspace
 ```
+
+## Testing against real hardware
+
+The processor is checked against the
+[SingleStepTests 8088 suite](https://github.com/SingleStepTests/8088), a set
+of tests captured from a physical chip. Each one records the state of the
+machine before an instruction and the state afterward.
+
+The tests are not stored in this repository. Download them once with:
+
+```
+./scripts/fetch-testdata.sh
+```
+
+After that, `cargo test --workspace` includes them. To see the tally of
+passed and not-yet-implemented tests:
+
+```
+cargo test -p ferricdos-harness --test cpu_8088 -- --nocapture
+```
+
+Without the download, that test reports that it was skipped and passes.
 
 ## License
 
