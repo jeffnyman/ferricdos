@@ -3,9 +3,11 @@
 //! The reset state comes from the description of the RESET signal in
 //! Intel's iAPX 86/88, 186/188 User's Manual.
 
+mod exec;
 pub mod flags;
 pub mod registers;
 
+pub use exec::StepError;
 pub use flags::Flags;
 pub use registers::{Reg8, Reg16, Registers, SegReg};
 

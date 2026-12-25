@@ -8,3 +8,5 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+ferricdos = { version = "0.0.0", path = "../core" }
+flate2 = "1.1.11"
