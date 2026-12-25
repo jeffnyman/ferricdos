@@ -6,6 +6,7 @@
 use std::fmt;
 
 use super::alu::AluOp;
+use super::interrupt;
 use super::modrm::{Operand, Width};
 use super::{Cpu, CpuModel, Flags, Reg8, Reg16, SegReg};
 use crate::memory::{Memory, physical_address};
@@ -320,6 +321,25 @@ impl Cpu {
             0xC0 | 0xC1 | 0xC8 | 0xC9 if self.model == CpuModel::Intel8088 => {
                 self.ret(mem, opcode);
             }
+
+            // INT 3, the breakpoint. It does what INT with a 3 after it
+            // would, but fits in one byte, so a debugger can put it over
+            // the start of any instruction.
+            0xCC => self.interrupt(mem, interrupt::BREAKPOINT),
+            // INT with the interrupt number in the next byte.
+            0xCD => {
+                let vector = self.fetch_u8(mem);
+                self.interrupt(mem, vector);
+            }
+            // INTO raises the overflow interrupt, but only if the overflow
+            // flag is set. Otherwise it does nothing.
+            0xCE => {
+                if self.flags.contains(Flags::OF) {
+                    self.interrupt(mem, interrupt::OVERFLOW);
+                }
+            }
+            // IRET returns from an interrupt routine.
+            0xCF => self.interrupt_return(mem),
 
             // LOOPNE, LOOPE, and LOOP count CX down and jump while it is not
             // zero. The first two also require the zero flag to be clear or
@@ -1476,6 +1496,81 @@ mod tests {
                 Err(StepError::UnimplementedOpcode(opcode))
             );
         }
+    }
+
+    /// Points an interrupt vector at a routine.
+    fn set_vector(mem: &mut Memory, vector: u8, segment: u16, offset: u16) {
+        let entry = u32::from(vector) * 4;
+        mem.write_u16(entry, offset);
+        mem.write_u16(entry + 2, segment);
+    }
+
+    #[test]
+    fn int_calls_the_routine_and_returns_past_itself() {
+        // INT 21h.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCD, 0x21]);
+        set_vector(&mut mem, 0x21, 0xF000, 0x1234);
+        cpu.flags = Flags::IF | Flags::CF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x1234);
+        assert_eq!(cpu.flags, Flags::CF);
+
+        // The return address is the instruction after the INT.
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0102);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp.wrapping_add(2)), 0x1000);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp.wrapping_add(4)), 0xF203);
+    }
+
+    #[test]
+    fn int_3_is_a_single_byte() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCC]);
+        set_vector(&mut mem, 3, 0xF000, 0x0300);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0300);
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0101);
+    }
+
+    #[test]
+    fn into_interrupts_only_when_the_overflow_flag_is_set() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCE]);
+        set_vector(&mut mem, 4, 0xF000, 0x0400);
+        let sp = cpu.regs.get16(Reg16::SP);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(cpu.ip, 0x0101);
+        assert_eq!(cpu.regs.get16(Reg16::SP), sp);
+
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCE]);
+        set_vector(&mut mem, 4, 0xF000, 0x0400);
+        cpu.flags = Flags::OF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0400);
+        // The routine can still see why it was called.
+        assert_eq!(cpu.flags, Flags::OF);
+    }
+
+    #[test]
+    fn iret_resumes_the_interrupted_program() {
+        // INT 21h, with an IRET as the whole routine.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xCD, 0x21]);
+        set_vector(&mut mem, 0x21, 0xF000, 0x1234);
+        mem.write_u8(0xF1234, 0xCF);
+        cpu.flags = Flags::IF | Flags::ZF;
+        let mut expected = cpu.clone();
+        expected.ip = 0x0102;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu, expected);
     }
 
     #[test]

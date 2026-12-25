@@ -7,6 +7,7 @@ mod alu;
 mod control;
 mod exec;
 pub mod flags;
+mod interrupt;
 mod modrm;
 pub mod registers;
 mod stack;
