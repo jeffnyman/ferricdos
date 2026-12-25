@@ -477,7 +477,17 @@ impl Cpu {
                     // it is how the chip happens to behave.
                     4 => self.multiply_unsigned(width, value, repeat),
                     5 => self.multiply_signed(width, value, repeat),
-                    _ => return Err(StepError::UnimplementedOpcode(opcode)),
+                    // DIV and IDIV divide the accumulator by the operand.
+                    // A division that cannot be done raises an interrupt
+                    // instead. On the 8088 the routine is handed the
+                    // address of the instruction after the division.
+                    _ => {
+                        let signed = modrm.reg == 7;
+                        let outcome = self.divide(width, value, signed, repeat);
+                        if outcome.is_err() {
+                            self.interrupt(mem, interrupt::DIVIDE_ERROR);
+                        }
+                    }
                 }
             }
 
@@ -1370,6 +1380,87 @@ mod tests {
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.regs.get16(Reg16::AX), 0x1234);
         assert_eq!(cpu.ip, 0x0104);
+    }
+
+    #[test]
+    fn div_divides_the_accumulator_by_a_register_or_memory_operand() {
+        // DIV BL (F6 F3), then DIV word [0010h] (F7 36 10 00).
+        let (mut cpu, mut mem) = machine_with(&[0xF6, 0xF3, 0xF7, 0x36, 0x10, 0x00]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::AX, 100);
+        cpu.regs.set16(Reg16::BX, 7);
+        mem.write_u16(0x20010, 0x0010);
+
+        // 100 / 7 = 14, remainder 2.
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x020E);
+
+        // 0000020Eh / 10h = 20h, remainder Eh.
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0020);
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x000E);
+        assert_eq!(cpu.ip, 0x0106);
+    }
+
+    #[test]
+    fn idiv_reads_the_same_bits_as_signed_numbers() {
+        // IDIV BL (F6 FB). FFFDh is -3, and -3 / 3 = -1 with no remainder.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xF6, 0xFB]);
+        cpu.regs.set16(Reg16::AX, 0xFFFD);
+        cpu.regs.set16(Reg16::BX, 0x0003);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x00FF);
+
+        // DIV BL (F6 F3). To DIV the same bits are 65533, and a third of
+        // that is far too big for a byte.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xF6, 0xF3]);
+        set_vector(&mut mem, 0, 0xF000, 0x0D00);
+        cpu.regs.set16(Reg16::AX, 0xFFFD);
+        cpu.regs.set16(Reg16::BX, 0x0003);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0xFFFD);
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+    }
+
+    #[test]
+    fn a_division_that_cannot_be_done_raises_interrupt_0() {
+        // DIV BL with BL zero, then IDIV BL with a quotient too big.
+        for (code, ax, bx) in [([0xF6, 0xF3], 0x1234, 0), ([0xF6, 0xFB], 0x4000, 1)] {
+            let (mut cpu, mut mem) = machine_with_stack(&code);
+            set_vector(&mut mem, 0, 0xF000, 0x0D00);
+            cpu.regs.set16(Reg16::AX, ax);
+            cpu.regs.set16(Reg16::BX, bx);
+            cpu.flags = Flags::IF;
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+            assert_eq!(cpu.ip, 0x0D00);
+            assert!(!cpu.flags.contains(Flags::IF));
+            // Nothing was divided.
+            assert_eq!(cpu.regs.get16(Reg16::AX), ax);
+
+            // On the 8088 the return address is the instruction after the
+            // division, not the division itself.
+            let sp = cpu.regs.get16(Reg16::SP);
+            assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0102);
+            assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp.wrapping_add(2)), 0x1000);
+        }
+    }
+
+    #[test]
+    fn a_repeat_prefix_flips_the_sign_of_a_signed_quotient_on_the_8088() {
+        // REP IDIV BL (F3 F6 FB) and REP DIV BL (F3 F6 F3).
+        for (opcode, result) in [(0xFB, 0x01FD), (0xF3, 0x0103)] {
+            let (mut cpu, mut mem) = machine_with(&[0xF3, 0xF6, opcode]);
+            cpu.regs.set16(Reg16::AX, 0x0007);
+            cpu.regs.set16(Reg16::BX, 0x0002);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            // 7 / 2 = 3 remainder 1. Only IDIV comes out as -3.
+            assert_eq!(cpu.regs.get16(Reg16::AX), result, "{opcode:02X}");
+        }
     }
 
     #[test]

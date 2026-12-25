@@ -15,6 +15,10 @@
 use super::{Cpu, Flags, SegReg};
 use crate::memory::Memory;
 
+/// The interrupt the processor raises when a division has no answer it
+/// can store.
+pub(super) const DIVIDE_ERROR: u8 = 0;
+
 /// The interrupt that follows each instruction while the trap flag is set.
 pub(super) const SINGLE_STEP: u8 = 1;
 
