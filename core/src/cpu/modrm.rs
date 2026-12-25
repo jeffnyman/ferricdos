@@ -37,6 +37,14 @@ impl Width {
         }
     }
 
+    /// How many bits a value of this width has.
+    pub(super) fn bits(self) -> u32 {
+        match self {
+            Self::Byte => 8,
+            Self::Word => 16,
+        }
+    }
+
     /// A mask that keeps the bits a value of this width has.
     pub(super) fn mask(self) -> u32 {
         match self {

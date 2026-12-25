@@ -91,6 +91,7 @@ impl Cpu {
         // Prefixes come first, in any number and any order. If more than one
         // segment override is given, the last one is the one that counts.
         let mut segment_override = None;
+        let mut repeat = false;
         let opcode = loop {
             match self.fetch_u8(mem) {
                 0x26 => segment_override = Some(SegReg::ES),
@@ -100,6 +101,10 @@ impl Cpu {
                 // LOCK holds the bus for the instruction that follows. With
                 // nothing else on the bus to lock out, it has no effect.
                 0xF0 => {}
+                // REPNE and REP make a string instruction repeat. In front
+                // of anything else they do nothing, except that on the 8088
+                // they change the sign of a multiplication or signed division.
+                0xF2 | 0xF3 => repeat = true,
                 opcode => break opcode,
             }
         };
@@ -467,8 +472,11 @@ impl Cpu {
                         self.write_operand(mem, width, modrm.operand, result);
                     }
                     // MUL and IMUL multiply the accumulator by the operand.
-                    4 => self.multiply_unsigned(width, value),
-                    5 => self.multiply_signed(width, value),
+                    // On the 8088, a repeat prefix in front of either one
+                    // flips the sign of the product. Nobody designed that;
+                    // it is how the chip happens to behave.
+                    4 => self.multiply_unsigned(width, value, repeat),
+                    5 => self.multiply_signed(width, value, repeat),
                     _ => return Err(StepError::UnimplementedOpcode(opcode)),
                 }
             }
@@ -1332,6 +1340,36 @@ mod tests {
             // 255 * 2 = 510 unsigned, but -1 * 2 = -2 signed.
             assert_eq!(cpu.regs.get16(Reg16::AX), product, "{code:02X?}");
         }
+    }
+
+    #[test]
+    fn a_repeat_prefix_flips_the_sign_of_a_product_on_the_8088() {
+        // IMUL BL (F6 EB) and MUL BL (F6 E3), each behind F2 and F3.
+        for prefix in [0xF2, 0xF3] {
+            for opcode in [0xEB, 0xE3] {
+                let (mut cpu, mut mem) = machine_with(&[prefix, 0xF6, opcode]);
+                cpu.regs.set16(Reg16::AX, 0x0002);
+                cpu.regs.set16(Reg16::BX, 0x0003);
+
+                assert_eq!(cpu.step(&mut mem), Ok(()));
+                assert_eq!(
+                    cpu.regs.get16(Reg16::AX),
+                    0xFFFA,
+                    "{prefix:02X} {opcode:02X}"
+                );
+                assert_eq!(cpu.ip, 0x0103);
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeat_prefix_on_an_ordinary_instruction_does_nothing() {
+        // REP MOV AX, 1234h.
+        let (mut cpu, mut mem) = machine_with(&[0xF3, 0xB8, 0x34, 0x12]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1234);
+        assert_eq!(cpu.ip, 0x0104);
     }
 
     #[test]
