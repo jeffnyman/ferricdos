@@ -9,6 +9,7 @@ mod exec;
 pub mod flags;
 mod interrupt;
 mod modrm;
+mod muldiv;
 pub mod registers;
 mod stack;
 

@@ -466,6 +466,9 @@ impl Cpu {
                         let result = self.alu(AluOp::Sub, width, 0, value);
                         self.write_operand(mem, width, modrm.operand, result);
                     }
+                    // MUL and IMUL multiply the accumulator by the operand.
+                    4 => self.multiply_unsigned(width, value),
+                    5 => self.multiply_signed(width, value),
                     _ => return Err(StepError::UnimplementedOpcode(opcode)),
                 }
             }
@@ -1292,6 +1295,43 @@ mod tests {
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.regs.get16(Reg16::BX), 0x8000);
         assert_eq!(cpu.flags, Flags::CF | Flags::OF | Flags::SF | Flags::PF);
+    }
+
+    #[test]
+    fn mul_multiplies_the_accumulator_by_a_register_or_memory_operand() {
+        // MUL BL (F6 E3), then MUL word [0010h] (F7 26 10 00).
+        let (mut cpu, mut mem) = machine_with(&[0xF6, 0xE3, 0xF7, 0x26, 0x10, 0x00]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::AX, 0x0007);
+        cpu.regs.set16(Reg16::BX, 0x0006);
+        mem.write_u16(0x20010, 0x1000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 42);
+        assert!(!cpu.flags.contains(Flags::CF));
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // 42 * 1000h = 2A000h.
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x0002);
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0xA000);
+        assert!(cpu.flags.contains(Flags::CF | Flags::OF));
+        // The operands are left alone.
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0006);
+        assert_eq!(mem.read_u16(0x20010), 0x1000);
+    }
+
+    #[test]
+    fn imul_reads_the_same_bits_as_signed_numbers() {
+        // MUL BL (F6 E3) and IMUL BL (F6 EB) on the same operands.
+        for (code, product) in [([0xF6, 0xE3], 0x01FE), ([0xF6, 0xEB], 0xFFFE)] {
+            let (mut cpu, mut mem) = machine_with(&code);
+            cpu.regs.set16(Reg16::AX, 0x00FF);
+            cpu.regs.set16(Reg16::BX, 0x0002);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            // 255 * 2 = 510 unsigned, but -1 * 2 = -2 signed.
+            assert_eq!(cpu.regs.get16(Reg16::AX), product, "{code:02X?}");
+        }
     }
 
     #[test]
