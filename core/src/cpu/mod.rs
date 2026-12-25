@@ -13,6 +13,7 @@ mod muldiv;
 pub mod registers;
 mod shift;
 mod stack;
+mod string;
 
 pub use exec::StepError;
 pub use flags::Flags;

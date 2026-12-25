@@ -53,6 +53,12 @@ impl Cpu {
         self.nmi_request = true;
     }
 
+    /// Whether there is a waiting interrupt request the processor is
+    /// willing to take.
+    pub(super) fn interrupt_is_waiting(&self) -> bool {
+        self.nmi_request || (self.flags.contains(Flags::IF) && self.interrupt_request.is_some())
+    }
+
     /// Accepts a waiting interrupt request, if there is one the processor
     /// is willing to take. Returns whether it took one.
     ///
