@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use super::alu::AluOp;
+use super::modrm::Width;
 use super::{Cpu, Reg8, Reg16, SegReg};
 use crate::memory::{Memory, physical_address};
 
@@ -30,9 +32,21 @@ impl std::error::Error for StepError {}
 
 impl Cpu {
     /// Executes the instruction at `CS:IP`.
+    ///
+    /// If the instruction cannot be executed, the processor is left as it
+    /// was, with `IP` back at the start of the instruction.
     pub(crate) fn step(&mut self, mem: &mut Memory) -> Result<(), StepError> {
         let start_ip = self.ip;
+        let result = self.execute(mem);
+        if result.is_err() {
+            // An instruction is only refused while it is being decoded, and
+            // decoding changes nothing but IP.
+            self.ip = start_ip;
+        }
+        result
+    }
 
+    fn execute(&mut self, mem: &mut Memory) -> Result<(), StepError> {
         // Prefixes come first, in any number and any order. If more than one
         // segment override is given, the last one is the one that counts.
         let mut segment_override = None;
@@ -53,6 +67,84 @@ impl Cpu {
         let data_segment = segment_override.unwrap_or(SegReg::DS);
 
         match opcode {
+            // ADD, OR, ADC, SBB, AND, SUB, XOR, and CMP share one layout.
+            // Bits 3-5 of the opcode pick the operation and the low three
+            // bits pick the operands. The low values 6 and 7 are other
+            // instructions entirely, so they are left for the arms below.
+            0x00..=0x3F if opcode & 7 < 6 => {
+                let op = AluOp::from_encoding(opcode >> 3);
+                let width = Width::from_opcode(opcode);
+
+                match opcode & 6 {
+                    // Register or memory operand, then register.
+                    0 => {
+                        let modrm = self.fetch_modrm(mem, segment_override);
+                        let a = self.read_operand(mem, width, modrm.operand);
+                        let b = self.reg(width, modrm.reg);
+                        let result = self.alu(op, width, a, b);
+                        if op.stores_result() {
+                            self.write_operand(mem, width, modrm.operand, result);
+                        }
+                    }
+                    // Register, then register or memory operand.
+                    2 => {
+                        let modrm = self.fetch_modrm(mem, segment_override);
+                        let a = self.reg(width, modrm.reg);
+                        let b = self.read_operand(mem, width, modrm.operand);
+                        let result = self.alu(op, width, a, b);
+                        if op.stores_result() {
+                            self.set_reg(width, modrm.reg, result);
+                        }
+                    }
+                    // AL or AX, then an immediate.
+                    _ => {
+                        let accumulator = Reg16::AX as u8;
+                        let a = self.reg(width, accumulator);
+                        let b = self.fetch_immediate(mem, width);
+                        let result = self.alu(op, width, a, b);
+                        if op.stores_result() {
+                            self.set_reg(width, accumulator, result);
+                        }
+                    }
+                }
+            }
+
+            // INC and DEC on a 16-bit register, named by the low three bits.
+            0x40..=0x47 => {
+                let register = Reg16::from_encoding(opcode);
+                let result = self.increment(Width::Word, self.regs.get16(register));
+                self.regs.set16(register, result);
+            }
+            0x48..=0x4F => {
+                let register = Reg16::from_encoding(opcode);
+                let result = self.decrement(Width::Word, self.regs.get16(register));
+                self.regs.set16(register, result);
+            }
+
+            // The same eight operations with an immediate as the second
+            // operand. Here the ModR/M reg field picks the operation.
+            //
+            // 80 takes a byte immediate and 81 a word. 83 works on words but
+            // takes a byte immediate and sign-extends it, which saves a byte
+            // for small constants. 82 is a duplicate of 80.
+            0x80..=0x83 => {
+                let width = Width::from_opcode(opcode);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let op = AluOp::from_encoding(modrm.reg);
+
+                let a = self.read_operand(mem, width, modrm.operand);
+                let b = if opcode == 0x83 {
+                    self.fetch_u8(mem) as i8 as u16
+                } else {
+                    self.fetch_immediate(mem, width)
+                };
+
+                let result = self.alu(op, width, a, b);
+                if op.stores_result() {
+                    self.write_operand(mem, width, modrm.operand, result);
+                }
+            }
+
             // MOV between a register and a register or memory operand. Bit 0
             // of the opcode chooses bytes or words. Bit 1 chooses the
             // direction: clear moves the register out, set moves it in.
@@ -142,10 +234,26 @@ impl Cpu {
                 self.write_operand16(mem, modrm.operand, value);
             }
 
-            _ => {
-                self.ip = start_ip;
-                return Err(StepError::UnimplementedOpcode(opcode));
+            // INC and DEC on a register or memory operand share FE (bytes)
+            // and FF (words) with other instructions, told apart by the
+            // ModR/M reg field. Only INC (0) and DEC (1) are handled here.
+            0xFE | 0xFF => {
+                let width = Width::from_opcode(opcode);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                if modrm.reg > 1 {
+                    return Err(StepError::UnimplementedOpcode(opcode));
+                }
+
+                let value = self.read_operand(mem, width, modrm.operand);
+                let result = if modrm.reg == 0 {
+                    self.increment(width, value)
+                } else {
+                    self.decrement(width, value)
+                };
+                self.write_operand(mem, width, modrm.operand, result);
             }
+
+            _ => return Err(StepError::UnimplementedOpcode(opcode)),
         }
 
         Ok(())
@@ -156,6 +264,14 @@ impl Cpu {
         let low = self.fetch_u8(mem);
         let high = self.fetch_u8(mem);
         u16::from_le_bytes([low, high])
+    }
+
+    /// Reads an immediate of the given width from the instruction.
+    fn fetch_immediate(&mut self, mem: &Memory, width: Width) -> u16 {
+        match width {
+            Width::Byte => u16::from(self.fetch_u8(mem)),
+            Width::Word => self.fetch_u16(mem),
+        }
     }
 
     /// Reads a byte from a segment.
@@ -263,6 +379,287 @@ mod tests {
 
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.flags, Flags::all());
+    }
+
+    #[test]
+    fn add_stores_into_a_memory_operand() {
+        // ADD [BX], CL (00 0F) with a carry out of the byte.
+        let (mut cpu, mut mem) = machine_with(&[0x00, 0x0F]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        cpu.regs.set16(Reg16::CX, 0x0002);
+        mem.write_u8(0x20010, 0xFF);
+        mem.write_u8(0x20011, 0x55);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20010), 0x01);
+        // A byte operation leaves the neighboring byte alone.
+        assert_eq!(mem.read_u8(0x20011), 0x55);
+        assert!(cpu.flags.contains(Flags::CF));
+    }
+
+    #[test]
+    fn sub_stores_into_a_register() {
+        // SUB DX, [SI] (2B 14).
+        let (mut cpu, mut mem) = machine_with(&[0x2B, 0x14]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::SI, 0x0010);
+        cpu.regs.set16(Reg16::DX, 0x1000);
+        mem.write_u16(0x20010, 0x0001);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x0FFF);
+        assert_eq!(mem.read_u16(0x20010), 0x0001);
+    }
+
+    #[test]
+    fn the_operand_order_decides_what_is_subtracted_from_what() {
+        // SUB AX, BX encoded both ways: 29 D8 and 2B C3.
+        for code in [[0x29, 0xD8], [0x2B, 0xC3]] {
+            let (mut cpu, mut mem) = machine_with(&code);
+            cpu.regs.set16(Reg16::AX, 10);
+            cpu.regs.set16(Reg16::BX, 3);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::AX), 7, "{code:02X?}");
+            assert_eq!(cpu.regs.get16(Reg16::BX), 3, "{code:02X?}");
+        }
+    }
+
+    #[test]
+    fn arithmetic_on_the_accumulator_takes_an_immediate() {
+        // XOR AL, 0xFF (34 FF) then ADD AX, 0x1000 (05 00 10).
+        let (mut cpu, mut mem) = machine_with(&[0x34, 0xFF, 0x05, 0x00, 0x10]);
+        cpu.regs.set16(Reg16::AX, 0x120F);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // Only AL changes.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x12F0);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x22F0);
+        assert_eq!(cpu.ip, 0x0105);
+    }
+
+    #[test]
+    fn adc_and_sbb_chain_through_the_carry_flag() {
+        // ADD AX, BX (01 D8) then ADC DX, CX (11 CA): a 32-bit addition of
+        // 0001:FFFF and 0000:0001.
+        let (mut cpu, mut mem) = machine_with(&[0x01, 0xD8, 0x11, 0xCA]);
+        cpu.regs.set16(Reg16::AX, 0xFFFF);
+        cpu.regs.set16(Reg16::DX, 0x0001);
+        cpu.regs.set16(Reg16::BX, 0x0001);
+        cpu.regs.set16(Reg16::CX, 0x0000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0000);
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x0002);
+    }
+
+    #[test]
+    fn cmp_changes_flags_but_not_its_operands() {
+        // CMP [BX], AL (38 07), CMP AL, [BX] (3A 07), CMP AL, 5 (3C 05).
+        let (mut cpu, mut mem) = machine_with(&[0x38, 0x07, 0x3A, 0x07, 0x3C, 0x05]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        cpu.regs.set16(Reg16::AX, 0x0005);
+        mem.write_u8(0x20010, 0x05);
+
+        for _ in 0..3 {
+            cpu.flags = Flags::empty();
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert!(cpu.flags.contains(Flags::ZF));
+            assert_eq!(cpu.regs.get16(Reg16::AX), 0x0005);
+            assert_eq!(mem.read_u8(0x20010), 0x05);
+        }
+    }
+
+    #[test]
+    fn arithmetic_takes_an_immediate_through_modrm() {
+        // ADD BYTE [BX], 0x10 (80 07 10) then SUB CX, 0x1234 (81 E9 34 12).
+        let (mut cpu, mut mem) = machine_with(&[0x80, 0x07, 0x10, 0x81, 0xE9, 0x34, 0x12]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        cpu.regs.set16(Reg16::CX, 0x1235);
+        mem.write_u8(0x20010, 0x05);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20010), 0x15);
+        assert_eq!(cpu.ip, 0x0103);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x0001);
+        assert_eq!(cpu.ip, 0x0107);
+    }
+
+    #[test]
+    fn the_immediate_follows_the_displacement() {
+        // OR WORD [BX+0x0200], 0x00F0 (81 8F 00 02 F0 00).
+        let (mut cpu, mut mem) = machine_with(&[0x81, 0x8F, 0x00, 0x02, 0xF0, 0x00]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u16(0x20210, 0x0F00);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20210), 0x0FF0);
+        assert_eq!(cpu.ip, 0x0106);
+    }
+
+    #[test]
+    fn opcode_83_sign_extends_its_byte_immediate() {
+        // ADD BX, -1 (83 C3 FF) then AND DX, 0xFFF0 (83 E2 F0).
+        let (mut cpu, mut mem) = machine_with(&[0x83, 0xC3, 0xFF, 0x83, 0xE2, 0xF0]);
+        cpu.regs.set16(Reg16::BX, 0x0100);
+        cpu.regs.set16(Reg16::DX, 0x1234);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x00FF);
+        assert_eq!(cpu.ip, 0x0103);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x1230);
+    }
+
+    #[test]
+    fn opcode_82_is_a_duplicate_of_80() {
+        // XOR DL, 0x0F as 80 F2 0F and as 82 F2 0F.
+        for opcode in [0x80, 0x82] {
+            let (mut cpu, mut mem) = machine_with(&[opcode, 0xF2, 0x0F]);
+            cpu.regs.set16(Reg16::DX, 0x12FF);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::DX), 0x12F0, "{opcode:02X}");
+            assert_eq!(cpu.ip, 0x0103, "{opcode:02X}");
+        }
+    }
+
+    #[test]
+    fn cmp_with_an_immediate_leaves_memory_alone() {
+        // CMP WORD [BX], 0x0005 (83 3F 05).
+        let (mut cpu, mut mem) = machine_with(&[0x83, 0x3F, 0x05]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u16(0x20010, 0x0004);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20010), 0x0004);
+        // 4 - 5 borrows.
+        assert!(cpu.flags.contains(Flags::CF | Flags::SF));
+    }
+
+    #[test]
+    fn inc_and_dec_work_on_each_word_register() {
+        // INC AX..DI (40-47) then DEC AX..DI (48-4F).
+        let code: Vec<u8> = (0x40..=0x4F).collect();
+        let (mut cpu, mut mem) = machine_with(&code);
+        for n in 0..8u8 {
+            cpu.regs
+                .set16(Reg16::from_encoding(n), 0x1000 + u16::from(n));
+        }
+
+        for _ in 0..8 {
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+        }
+        for n in 0..8u8 {
+            assert_eq!(
+                cpu.regs.get16(Reg16::from_encoding(n)),
+                0x1001 + u16::from(n)
+            );
+        }
+
+        for _ in 0..8 {
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+        }
+        for n in 0..8u8 {
+            assert_eq!(
+                cpu.regs.get16(Reg16::from_encoding(n)),
+                0x1000 + u16::from(n)
+            );
+        }
+    }
+
+    #[test]
+    fn inc_and_dec_work_on_a_memory_operand() {
+        // INC BYTE [BX] (FE 07) then DEC WORD [BX+2] (FF 4F 02).
+        let (mut cpu, mut mem) = machine_with(&[0xFE, 0x07, 0xFF, 0x4F, 0x02]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u8(0x20010, 0xFF);
+        mem.write_u8(0x20011, 0x55);
+        mem.write_u16(0x20012, 0x0100);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20010), 0x00);
+        // The byte form does not carry into the next byte.
+        assert_eq!(mem.read_u8(0x20011), 0x55);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20012), 0x00FF);
+    }
+
+    #[test]
+    fn inc_and_dec_work_on_a_byte_register() {
+        // INC CH (FE C5) then DEC AL (FE C8).
+        let (mut cpu, mut mem) = machine_with(&[0xFE, 0xC5, 0xFE, 0xC8]);
+        cpu.regs.set16(Reg16::CX, 0x12FF);
+        cpu.regs.set16(Reg16::AX, 0x3400);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x13FF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x34FF);
+    }
+
+    #[test]
+    fn inc_through_the_interpreter_keeps_the_carry_flag() {
+        // INC AX (40) wrapping to zero with carry clear, then with it set.
+        for carry in [false, true] {
+            let (mut cpu, mut mem) = machine_with(&[0x40]);
+            cpu.regs.set16(Reg16::AX, 0xFFFF);
+            cpu.flags.set(Flags::CF, carry);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::AX), 0);
+            assert_eq!(cpu.flags.contains(Flags::CF), carry);
+            assert!(cpu.flags.contains(Flags::ZF));
+        }
+    }
+
+    #[test]
+    fn the_other_instructions_sharing_fe_and_ff_are_refused_cleanly() {
+        // FF /2 through /7 are calls, jumps, and a push. With a memory
+        // operand and a displacement, IP has moved three bytes by the time
+        // the reg field is examined.
+        for reg in 2..8u8 {
+            let (mut cpu, mut mem) = machine_with(&[0xFF, 0x80 | (reg << 3) | 7, 0x00, 0x02]);
+            let before = cpu.clone();
+            let memory_before = mem.clone();
+
+            assert_eq!(
+                cpu.step(&mut mem),
+                Err(StepError::UnimplementedOpcode(0xFF))
+            );
+            assert_eq!(cpu, before, "reg {reg}");
+            assert!(mem == memory_before, "reg {reg}");
+        }
+    }
+
+    #[test]
+    fn opcodes_between_the_arithmetic_blocks_are_not_arithmetic() {
+        // 06, 07, 0E, 0F, 27, 2F, 37, and 3F sit in the same range but are
+        // stack and adjustment instructions.
+        for opcode in [0x06, 0x07, 0x0E, 0x0F, 0x27, 0x2F, 0x37, 0x3F] {
+            let (mut cpu, mut mem) = machine_with(&[opcode, 0xC0]);
+            let before = cpu.clone();
+
+            assert_eq!(
+                cpu.step(&mut mem),
+                Err(StepError::UnimplementedOpcode(opcode))
+            );
+            assert_eq!(cpu, before);
+        }
     }
 
     #[test]
