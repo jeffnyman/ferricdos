@@ -97,6 +97,30 @@ impl Cpu {
                 }
             }
 
+            // The same eight operations with an immediate as the second
+            // operand. Here the ModR/M reg field picks the operation.
+            //
+            // 80 takes a byte immediate and 81 a word. 83 works on words but
+            // takes a byte immediate and sign-extends it, which saves a byte
+            // for small constants. 82 is a duplicate of 80.
+            0x80..=0x83 => {
+                let width = Width::from_opcode(opcode);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let op = AluOp::from_encoding(modrm.reg);
+
+                let a = self.read_operand(mem, width, modrm.operand);
+                let b = if opcode == 0x83 {
+                    self.fetch_u8(mem) as i8 as u16
+                } else {
+                    self.fetch_immediate(mem, width)
+                };
+
+                let result = self.alu(op, width, a, b);
+                if op.stores_result() {
+                    self.write_operand(mem, width, modrm.operand, result);
+                }
+            }
+
             // MOV between a register and a register or memory operand. Bit 0
             // of the opcode chooses bytes or words. Bit 1 chooses the
             // direction: clear moves the register out, set moves it in.
@@ -409,6 +433,79 @@ mod tests {
             assert_eq!(cpu.regs.get16(Reg16::AX), 0x0005);
             assert_eq!(mem.read_u8(0x20010), 0x05);
         }
+    }
+
+    #[test]
+    fn arithmetic_takes_an_immediate_through_modrm() {
+        // ADD BYTE [BX], 0x10 (80 07 10) then SUB CX, 0x1234 (81 E9 34 12).
+        let (mut cpu, mut mem) = machine_with(&[0x80, 0x07, 0x10, 0x81, 0xE9, 0x34, 0x12]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        cpu.regs.set16(Reg16::CX, 0x1235);
+        mem.write_u8(0x20010, 0x05);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20010), 0x15);
+        assert_eq!(cpu.ip, 0x0103);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x0001);
+        assert_eq!(cpu.ip, 0x0107);
+    }
+
+    #[test]
+    fn the_immediate_follows_the_displacement() {
+        // OR WORD [BX+0x0200], 0x00F0 (81 8F 00 02 F0 00).
+        let (mut cpu, mut mem) = machine_with(&[0x81, 0x8F, 0x00, 0x02, 0xF0, 0x00]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u16(0x20210, 0x0F00);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20210), 0x0FF0);
+        assert_eq!(cpu.ip, 0x0106);
+    }
+
+    #[test]
+    fn opcode_83_sign_extends_its_byte_immediate() {
+        // ADD BX, -1 (83 C3 FF) then AND DX, 0xFFF0 (83 E2 F0).
+        let (mut cpu, mut mem) = machine_with(&[0x83, 0xC3, 0xFF, 0x83, 0xE2, 0xF0]);
+        cpu.regs.set16(Reg16::BX, 0x0100);
+        cpu.regs.set16(Reg16::DX, 0x1234);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x00FF);
+        assert_eq!(cpu.ip, 0x0103);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x1230);
+    }
+
+    #[test]
+    fn opcode_82_is_a_duplicate_of_80() {
+        // XOR DL, 0x0F as 80 F2 0F and as 82 F2 0F.
+        for opcode in [0x80, 0x82] {
+            let (mut cpu, mut mem) = machine_with(&[opcode, 0xF2, 0x0F]);
+            cpu.regs.set16(Reg16::DX, 0x12FF);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::DX), 0x12F0, "{opcode:02X}");
+            assert_eq!(cpu.ip, 0x0103, "{opcode:02X}");
+        }
+    }
+
+    #[test]
+    fn cmp_with_an_immediate_leaves_memory_alone() {
+        // CMP WORD [BX], 0x0005 (83 3F 05).
+        let (mut cpu, mut mem) = machine_with(&[0x83, 0x3F, 0x05]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u16(0x20010, 0x0004);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20010), 0x0004);
+        // 4 - 5 borrows.
+        assert!(cpu.flags.contains(Flags::CF | Flags::SF));
     }
 
     #[test]
