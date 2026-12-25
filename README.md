@@ -17,12 +17,13 @@ can sit on top of it.
 
 ## Status
 
-The processor is about half built. It can move data, do arithmetic and
-logic, use the stack, jump, call, return, and handle interrupts. Every
-instruction is checked by a runner that compares the processor against
-tests recorded from a real 8088, and a little over half of those tests
-pass. The rest are for instructions that are not written yet. The work
-from here is implementing those until all of the tests pass.
+Most of the processor is built. It can move data, do arithmetic and logic,
+multiply and divide, shift and rotate, use the stack, jump, call, return,
+and handle interrupts. Every instruction is checked by a runner that
+compares the processor against tests recorded from a real 8088, and the
+large majority of those tests pass. The rest are for instructions that
+are not written yet, chiefly the string instructions and port I/O. The
+work from here is implementing those until all of the tests pass.
 
 ## A clean-room implementation
 
