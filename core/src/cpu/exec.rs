@@ -6,8 +6,8 @@
 use std::fmt;
 
 use super::alu::AluOp;
-use super::modrm::Width;
-use super::{Cpu, Reg8, Reg16, SegReg};
+use super::modrm::{Operand, Width};
+use super::{Cpu, CpuModel, Flags, Reg8, Reg16, SegReg};
 use crate::memory::{Memory, physical_address};
 
 /// Why the processor could not execute an instruction.
@@ -109,6 +109,22 @@ impl Cpu {
                 }
             }
 
+            // PUSH and POP a segment register, named by bits 3 and 4.
+            0x06 | 0x0E | 0x16 | 0x1E => {
+                let value = self.regs.seg(SegReg::from_encoding(opcode >> 3));
+                self.push16(mem, value);
+            }
+            0x07 | 0x17 | 0x1F => {
+                let value = self.pop16(mem);
+                self.regs.set_seg(SegReg::from_encoding(opcode >> 3), value);
+            }
+            // POP CS fits the pattern, and the 8088 performs it. Later
+            // processors reuse this opcode for other things.
+            0x0F if self.model == CpuModel::Intel8088 => {
+                let value = self.pop16(mem);
+                self.regs.set_seg(SegReg::CS, value);
+            }
+
             // INC and DEC on a 16-bit register, named by the low three bits.
             0x40..=0x47 => {
                 let register = Reg16::from_encoding(opcode);
@@ -119,6 +135,24 @@ impl Cpu {
                 let register = Reg16::from_encoding(opcode);
                 let result = self.decrement(Width::Word, self.regs.get16(register));
                 self.regs.set16(register, result);
+            }
+
+            // PUSH and POP a 16-bit register, named by the low three bits.
+            0x50..=0x57 => {
+                let register = Reg16::from_encoding(opcode);
+                let value = if register == Reg16::SP {
+                    // PUSH SP stores the value SP has after the push has
+                    // lowered it. The 80286 changed this to the value before.
+                    self.regs.get16(Reg16::SP).wrapping_sub(2)
+                } else {
+                    self.regs.get16(register)
+                };
+                self.push16(mem, value);
+            }
+            0x58..=0x5F => {
+                // For POP SP, the popped value replaces the raised SP.
+                let value = self.pop16(mem);
+                self.regs.set16(Reg16::from_encoding(opcode), value);
             }
 
             // The same eight operations with an immediate as the second
@@ -183,8 +217,25 @@ impl Cpu {
                 self.regs.set_seg(SegReg::from_encoding(modrm.reg), value);
             }
 
+            // POP into a register or memory operand. Only reg 0 is defined.
+            0x8F => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                if modrm.reg != 0 {
+                    return Err(StepError::UnimplementedOpcode(opcode));
+                }
+                let value = self.pop16(mem);
+                self.write_operand16(mem, modrm.operand, value);
+            }
+
             // NOP, which is really XCHG AX, AX.
             0x90 => {}
+
+            // PUSHF and POPF move the flags to and from the stack.
+            0x9C => self.push16(mem, self.flags.image()),
+            0x9D => {
+                let image = self.pop16(mem);
+                self.flags = Flags::from_image(image);
+            }
 
             // MOV AL, [offset] and MOV AX, [offset].
             0xA0 => {
@@ -234,23 +285,47 @@ impl Cpu {
                 self.write_operand16(mem, modrm.operand, value);
             }
 
-            // INC and DEC on a register or memory operand share FE (bytes)
-            // and FF (words) with other instructions, told apart by the
-            // ModR/M reg field. Only INC (0) and DEC (1) are handled here.
-            0xFE | 0xFF => {
-                let width = Width::from_opcode(opcode);
+            // INC and DEC on a byte register or memory operand. The other
+            // values of the ModR/M reg field are undefined for bytes.
+            0xFE => {
                 let modrm = self.fetch_modrm(mem, segment_override);
-                if modrm.reg > 1 {
-                    return Err(StepError::UnimplementedOpcode(opcode));
-                }
-
-                let value = self.read_operand(mem, width, modrm.operand);
-                let result = if modrm.reg == 0 {
-                    self.increment(width, value)
-                } else {
-                    self.decrement(width, value)
+                let value = self.read_operand(mem, Width::Byte, modrm.operand);
+                let result = match modrm.reg {
+                    0 => self.increment(Width::Byte, value),
+                    1 => self.decrement(Width::Byte, value),
+                    _ => return Err(StepError::UnimplementedOpcode(opcode)),
                 };
-                self.write_operand(mem, width, modrm.operand, result);
+                self.write_operand(mem, Width::Byte, modrm.operand, result);
+            }
+
+            // FF is seven instructions on a word operand, chosen by the
+            // ModR/M reg field.
+            0xFF => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                match modrm.reg {
+                    // INC and DEC.
+                    0 | 1 => {
+                        let value = self.read_operand16(mem, modrm.operand);
+                        let result = if modrm.reg == 0 {
+                            self.increment(Width::Word, value)
+                        } else {
+                            self.decrement(Width::Word, value)
+                        };
+                        self.write_operand16(mem, modrm.operand, result);
+                    }
+                    // PUSH. Only 6 is documented; the 8088 treats 7 the same.
+                    6 | 7 => {
+                        let value = if modrm.operand == Operand::Register(Reg16::SP as u8) {
+                            // As with the one-byte PUSH SP, what gets stored
+                            // is SP after the push has lowered it.
+                            self.regs.get16(Reg16::SP).wrapping_sub(2)
+                        } else {
+                            self.read_operand16(mem, modrm.operand)
+                        };
+                        self.push16(mem, value);
+                    }
+                    _ => return Err(StepError::UnimplementedOpcode(opcode)),
+                }
             }
 
             _ => return Err(StepError::UnimplementedOpcode(opcode)),
@@ -314,7 +389,7 @@ impl Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::{CpuModel, Flags};
+    use crate::cpu::CpuModel;
 
     /// A processor about to execute `code` at `1000:0100`.
     fn machine_with(code: &[u8]) -> (Cpu, Memory) {
@@ -628,29 +703,201 @@ mod tests {
     }
 
     #[test]
-    fn the_other_instructions_sharing_fe_and_ff_are_refused_cleanly() {
-        // FF /2 through /7 are calls, jumps, and a push. With a memory
-        // operand and a displacement, IP has moved three bytes by the time
-        // the reg field is examined.
+    fn the_undefined_byte_forms_of_fe_are_refused_cleanly() {
+        // Only FE /0 and /1 are defined. With a memory operand and a
+        // displacement, IP has moved three bytes by the time the reg field
+        // is examined.
         for reg in 2..8u8 {
-            let (mut cpu, mut mem) = machine_with(&[0xFF, 0x80 | (reg << 3) | 7, 0x00, 0x02]);
+            let (mut cpu, mut mem) = machine_with(&[0xFE, 0x80 | (reg << 3) | 7, 0x00, 0x02]);
             let before = cpu.clone();
             let memory_before = mem.clone();
 
             assert_eq!(
                 cpu.step(&mut mem),
-                Err(StepError::UnimplementedOpcode(0xFF))
+                Err(StepError::UnimplementedOpcode(0xFE))
             );
             assert_eq!(cpu, before, "reg {reg}");
             assert!(mem == memory_before, "reg {reg}");
         }
     }
 
+    /// A processor about to execute `code`, with a stack at `4000:0100`.
+    fn machine_with_stack(code: &[u8]) -> (Cpu, Memory) {
+        let (mut cpu, mem) = machine_with(code);
+        cpu.regs.set_seg(SegReg::SS, 0x4000);
+        cpu.regs.set16(Reg16::SP, 0x0100);
+        (cpu, mem)
+    }
+
+    #[test]
+    fn push_and_pop_move_a_register_through_the_stack() {
+        // PUSH BX (53) then POP DX (5A).
+        let (mut cpu, mut mem) = machine_with_stack(&[0x53, 0x5A]);
+        cpu.regs.set16(Reg16::BX, 0x1234);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00FE);
+        assert_eq!(mem.read_u16(0x400FE), 0x1234);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x1234);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn push_sp_stores_the_already_lowered_value() {
+        // PUSH SP (54).
+        let (mut cpu, mut mem) = machine_with_stack(&[0x54]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00FE);
+        assert_eq!(mem.read_u16(0x400FE), 0x00FE);
+    }
+
+    #[test]
+    fn push_sp_through_modrm_also_stores_the_lowered_value() {
+        // PUSH SP as FF F4.
+        let (mut cpu, mut mem) = machine_with_stack(&[0xFF, 0xF4]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00FE);
+        assert_eq!(mem.read_u16(0x400FE), 0x00FE);
+    }
+
+    #[test]
+    fn pop_sp_takes_its_value_from_the_stack() {
+        // POP SP (5C).
+        let (mut cpu, mut mem) = machine_with_stack(&[0x5C]);
+        mem.write_u16(0x40100, 0x0800);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0800);
+    }
+
+    #[test]
+    fn push_and_pop_work_on_segment_registers() {
+        // PUSH ES, CS, SS, DS (06 0E 16 1E) then POP DS, ES (1F 07).
+        let (mut cpu, mut mem) = machine_with_stack(&[0x06, 0x0E, 0x16, 0x1E, 0x1F, 0x07]);
+        cpu.regs.set_seg(SegReg::ES, 0x3000);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+
+        for _ in 0..4 {
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+        }
+        assert_eq!(mem.read_u16(0x400FE), 0x3000);
+        assert_eq!(mem.read_u16(0x400FC), 0x1000);
+        assert_eq!(mem.read_u16(0x400FA), 0x4000);
+        assert_eq!(mem.read_u16(0x400F8), 0x2000);
+
+        // DS gets back the DS pushed last. ES gets the SS pushed before it.
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::DS), 0x2000);
+        assert_eq!(cpu.regs.seg(SegReg::ES), 0x4000);
+    }
+
+    #[test]
+    fn pop_ss_moves_the_stack_itself() {
+        // POP SS (17).
+        let (mut cpu, mut mem) = machine_with_stack(&[0x17]);
+        mem.write_u16(0x40100, 0x5000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::SS), 0x5000);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0102);
+    }
+
+    #[test]
+    fn pop_cs_works_on_the_8088_only() {
+        // POP CS (0F).
+        let (mut cpu, mut mem) = machine_with_stack(&[0x0F]);
+        mem.write_u16(0x40100, 0x3000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x3000);
+        assert_eq!(cpu.ip, 0x0101);
+
+        let mut cpu = Cpu::new(CpuModel::Intel80186);
+        cpu.regs.set_seg(SegReg::CS, 0x1000);
+        cpu.ip = 0x0100;
+        assert_eq!(
+            cpu.step(&mut mem),
+            Err(StepError::UnimplementedOpcode(0x0F))
+        );
+    }
+
+    #[test]
+    fn push_and_pop_work_on_a_memory_operand() {
+        // PUSH WORD [BX] (FF 37) then POP WORD [BX+2] (8F 47 02).
+        let (mut cpu, mut mem) = machine_with_stack(&[0xFF, 0x37, 0x8F, 0x47, 0x02]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u16(0x20010, 0xBEEF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x400FE), 0xBEEF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x20012), 0xBEEF);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn ff_7_pushes_just_as_ff_6_does() {
+        // FF F1 and FF F9 are both PUSH CX.
+        for modrm in [0xF1, 0xF9] {
+            let (mut cpu, mut mem) = machine_with_stack(&[0xFF, modrm]);
+            cpu.regs.set16(Reg16::CX, 0x4321);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(mem.read_u16(0x400FE), 0x4321, "{modrm:02X}");
+        }
+    }
+
+    #[test]
+    fn pop_with_an_undefined_reg_field_is_refused_cleanly() {
+        for reg in 1..8u8 {
+            let (mut cpu, mut mem) = machine_with_stack(&[0x8F, 0xC0 | (reg << 3)]);
+            let before = cpu.clone();
+
+            assert_eq!(
+                cpu.step(&mut mem),
+                Err(StepError::UnimplementedOpcode(0x8F))
+            );
+            assert_eq!(cpu, before, "reg {reg}");
+        }
+    }
+
+    #[test]
+    fn pushf_and_popf_move_the_flags_through_the_stack() {
+        // PUSHF (9C) then POPF (9D).
+        let (mut cpu, mut mem) = machine_with_stack(&[0x9C, 0x9D]);
+        cpu.flags = Flags::CF | Flags::ZF | Flags::DF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // The stored word includes the bits that always read as 1.
+        assert_eq!(mem.read_u16(0x400FE), 0xF443);
+
+        cpu.flags = Flags::empty();
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::CF | Flags::ZF | Flags::DF);
+    }
+
+    #[test]
+    fn popf_ignores_bits_that_are_not_flags() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0x9D]);
+        mem.write_u16(0x40100, 0xFFFF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::all());
+        assert_eq!(cpu.flags.image(), 0xFFD7);
+    }
+
     #[test]
     fn opcodes_between_the_arithmetic_blocks_are_not_arithmetic() {
-        // 06, 07, 0E, 0F, 27, 2F, 37, and 3F sit in the same range but are
-        // stack and adjustment instructions.
-        for opcode in [0x06, 0x07, 0x0E, 0x0F, 0x27, 0x2F, 0x37, 0x3F] {
+        // 27, 2F, 37, and 3F sit in the same range but are decimal and ASCII
+        // adjustment instructions.
+        for opcode in [0x27, 0x2F, 0x37, 0x3F] {
             let (mut cpu, mut mem) = machine_with(&[opcode, 0xC0]);
             let before = cpu.clone();
 

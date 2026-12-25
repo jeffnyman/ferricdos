@@ -8,6 +8,7 @@ mod exec;
 pub mod flags;
 mod modrm;
 pub mod registers;
+mod stack;
 
 pub use exec::StepError;
 pub use flags::Flags;
