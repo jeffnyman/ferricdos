@@ -1,0 +1,149 @@
+//! Guest memory.
+//!
+//! An 8086-family processor in real mode forms a 20-bit physical address by
+//! shifting a segment left four bits and adding an offset, as described in
+//! the memory segmentation chapter of Intel's iAPX 86/88, 186/188 User's
+//! Manual. With only 20 address lines, anything carried past bit 19 is lost
+//! and the address wraps around to the bottom of memory.
+
+/// The size of the real-mode address space: one megabyte.
+pub const ADDRESS_SPACE: usize = 1 << 20;
+
+const ADDRESS_MASK: u32 = (1 << 20) - 1;
+
+/// Turns a segment and an offset into a physical address.
+pub fn physical_address(segment: u16, offset: u16) -> u32 {
+    ((u32::from(segment) << 4) + u32::from(offset)) & ADDRESS_MASK
+}
+
+/// The first megabyte of memory.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Memory {
+    ram: Vec<u8>,
+}
+
+impl Memory {
+    /// Creates a megabyte of memory, filled with zeros.
+    pub fn new() -> Self {
+        Self {
+            ram: vec![0; ADDRESS_SPACE],
+        }
+    }
+
+    /// Reads the byte at a physical address. Addresses wrap at one megabyte.
+    pub fn read_u8(&self, address: u32) -> u8 {
+        self.ram[Self::index(address)]
+    }
+
+    /// Writes the byte at a physical address. Addresses wrap at one megabyte.
+    pub fn write_u8(&mut self, address: u32, value: u8) {
+        self.ram[Self::index(address)] = value;
+    }
+
+    /// Reads a little-endian word. The second byte wraps like any other.
+    pub fn read_u16(&self, address: u32) -> u16 {
+        u16::from_le_bytes([self.read_u8(address), self.read_u8(address.wrapping_add(1))])
+    }
+
+    /// Writes a little-endian word. The second byte wraps like any other.
+    pub fn write_u16(&mut self, address: u32, value: u16) {
+        let [low, high] = value.to_le_bytes();
+        self.write_u8(address, low);
+        self.write_u8(address.wrapping_add(1), high);
+    }
+
+    /// Copies bytes into memory starting at a physical address.
+    pub fn load(&mut self, address: u32, bytes: &[u8]) {
+        let mut address = address;
+        for &byte in bytes {
+            self.write_u8(address, byte);
+            address = address.wrapping_add(1);
+        }
+    }
+
+    fn index(address: u32) -> usize {
+        (address & ADDRESS_MASK) as usize
+    }
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Memory {
+    // A megabyte of bytes is not a useful thing to print.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Memory")
+            .field("size", &self.ram.len())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_segment_is_shifted_four_bits_and_added_to_the_offset() {
+        assert_eq!(physical_address(0x1234, 0x0005), 0x12345);
+        assert_eq!(physical_address(0xFFFF, 0x0000), 0xFFFF0);
+    }
+
+    #[test]
+    fn addresses_past_one_megabyte_wrap_to_the_bottom() {
+        // FFFF:0010 is one byte past the top of the address space.
+        assert_eq!(physical_address(0xFFFF, 0x0010), 0x00000);
+        assert_eq!(physical_address(0xFFFF, 0xFFFF), 0x0FFEF);
+    }
+
+    #[test]
+    fn memory_starts_out_zeroed() {
+        let mem = Memory::new();
+        assert_eq!(mem.read_u8(0), 0);
+        assert_eq!(mem.read_u8(0xFFFFF), 0);
+    }
+
+    #[test]
+    fn bytes_read_back_as_written() {
+        let mut mem = Memory::new();
+        mem.write_u8(0x12345, 0xAB);
+        assert_eq!(mem.read_u8(0x12345), 0xAB);
+    }
+
+    #[test]
+    fn words_are_stored_low_byte_first() {
+        let mut mem = Memory::new();
+        mem.write_u16(0x00400, 0xBEEF);
+        assert_eq!(mem.read_u8(0x00400), 0xEF);
+        assert_eq!(mem.read_u8(0x00401), 0xBE);
+        assert_eq!(mem.read_u16(0x00400), 0xBEEF);
+    }
+
+    #[test]
+    fn byte_addresses_above_twenty_bits_wrap() {
+        let mut mem = Memory::new();
+        mem.write_u8(0x10_0005, 0x77);
+        assert_eq!(mem.read_u8(0x00005), 0x77);
+    }
+
+    #[test]
+    fn a_word_at_the_last_byte_wraps_its_high_half_to_address_zero() {
+        let mut mem = Memory::new();
+        mem.write_u16(0xFFFFF, 0x1234);
+        assert_eq!(mem.read_u8(0xFFFFF), 0x34);
+        assert_eq!(mem.read_u8(0x00000), 0x12);
+        assert_eq!(mem.read_u16(0xFFFFF), 0x1234);
+    }
+
+    #[test]
+    fn load_copies_a_block_and_wraps_at_the_top() {
+        let mut mem = Memory::new();
+        mem.load(0xFFFFE, &[1, 2, 3, 4]);
+        assert_eq!(mem.read_u8(0xFFFFE), 1);
+        assert_eq!(mem.read_u8(0xFFFFF), 2);
+        assert_eq!(mem.read_u8(0x00000), 3);
+        assert_eq!(mem.read_u8(0x00001), 4);
+    }
+}

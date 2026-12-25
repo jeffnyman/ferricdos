@@ -10,3 +10,4 @@ categories = ["emulators"]
 readme = "../README.md"
 
 [dependencies]
+bitflags = "2.13.2"
