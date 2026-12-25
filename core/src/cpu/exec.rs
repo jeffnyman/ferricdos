@@ -155,6 +155,15 @@ impl Cpu {
                 self.regs.set16(Reg16::from_encoding(opcode), value);
             }
 
+            // Conditional jumps. The low four bits name the condition, and a
+            // signed byte says how far to go if it holds.
+            0x70..=0x7F => self.jump_short_if(mem, self.condition(opcode)),
+            // On the 8088, 60-6F are the same sixteen jumps over again. Later
+            // processors put new instructions here.
+            0x60..=0x6F if self.model == CpuModel::Intel8088 => {
+                self.jump_short_if(mem, self.condition(opcode));
+            }
+
             // The same eight operations with an immediate as the second
             // operand. Here the ModR/M reg field picks the operation.
             //
@@ -285,6 +294,38 @@ impl Cpu {
                 self.write_operand16(mem, modrm.operand, value);
             }
 
+            // LOOPNE, LOOPE, and LOOP count CX down and jump while it is not
+            // zero. The first two also require the zero flag to be clear or
+            // set. Counting down does not affect the flags.
+            0xE0..=0xE2 => {
+                let count = self.regs.get16(Reg16::CX).wrapping_sub(1);
+                self.regs.set16(Reg16::CX, count);
+                let zero = self.flags.contains(Flags::ZF);
+                let condition = match opcode {
+                    0xE0 => !zero,
+                    0xE1 => zero,
+                    _ => true,
+                };
+                self.jump_short_if(mem, count != 0 && condition);
+            }
+            // JCXZ jumps if CX is zero, without changing it.
+            0xE3 => self.jump_short_if(mem, self.regs.get16(Reg16::CX) == 0),
+
+            // JMP to a 16-bit displacement.
+            0xE9 => {
+                let displacement = self.fetch_u16(mem);
+                self.jump_relative(displacement);
+            }
+            // JMP to a far address: an offset, then a segment.
+            0xEA => {
+                let offset = self.fetch_u16(mem);
+                let segment = self.fetch_u16(mem);
+                self.regs.set_seg(SegReg::CS, segment);
+                self.ip = offset;
+            }
+            // JMP to an 8-bit displacement.
+            0xEB => self.jump_short_if(mem, true),
+
             // INC and DEC on a byte register or memory operand. The other
             // values of the ModR/M reg field are undefined for bytes.
             0xFE => {
@@ -313,6 +354,19 @@ impl Cpu {
                         };
                         self.write_operand16(mem, modrm.operand, result);
                     }
+                    // JMP to the offset held in the operand.
+                    4 => self.ip = self.read_operand16(mem, modrm.operand),
+                    // JMP to the far address held in memory: an offset,
+                    // then a segment. A register cannot hold one.
+                    5 => {
+                        let Operand::Memory { segment, offset } = modrm.operand else {
+                            return Err(StepError::UnimplementedOpcode(opcode));
+                        };
+                        let target_ip = self.read_mem16(mem, segment, offset);
+                        let target_cs = self.read_mem16(mem, segment, offset.wrapping_add(2));
+                        self.regs.set_seg(SegReg::CS, target_cs);
+                        self.ip = target_ip;
+                    }
                     // PUSH. Only 6 is documented; the 8088 treats 7 the same.
                     6 | 7 => {
                         let value = if modrm.operand == Operand::Register(Reg16::SP as u8) {
@@ -332,6 +386,17 @@ impl Cpu {
         }
 
         Ok(())
+    }
+
+    /// Reads a signed byte displacement and jumps by it if `taken`.
+    ///
+    /// The displacement is counted from the instruction that follows, so it
+    /// is fetched whether or not the jump is taken.
+    fn jump_short_if(&mut self, mem: &Memory, taken: bool) {
+        let displacement = self.fetch_u8(mem) as i8 as u16;
+        if taken {
+            self.jump_relative(displacement);
+        }
     }
 
     /// Reads the word at `CS:IP`, low byte first, and moves `IP` past it.
@@ -891,6 +956,202 @@ mod tests {
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.flags, Flags::all());
         assert_eq!(cpu.flags.image(), 0xFFD7);
+    }
+
+    #[test]
+    fn a_conditional_jump_is_taken_or_falls_through() {
+        // JE +0x10 (74 10).
+        let (mut cpu, mut mem) = machine_with(&[0x74, 0x10]);
+        cpu.flags = Flags::ZF;
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x0112);
+
+        let (mut cpu, mut mem) = machine_with(&[0x74, 0x10]);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn a_conditional_jump_can_go_backward() {
+        // JNE -4 (75 FC): from 0102 back to 00FE.
+        let (mut cpu, mut mem) = machine_with(&[0x75, 0xFC]);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x00FE);
+    }
+
+    #[test]
+    fn jumps_do_not_change_the_flags() {
+        let (mut cpu, mut mem) = machine_with(&[0x72, 0x10]);
+        cpu.flags = Flags::all();
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::all());
+    }
+
+    #[test]
+    fn opcodes_60_to_6f_repeat_the_conditional_jumps_on_the_8088() {
+        for low in 0..16u8 {
+            for flags in [Flags::empty(), Flags::all()] {
+                let (mut alias, mut alias_mem) = machine_with(&[0x60 | low, 0x10]);
+                let (mut real, mut real_mem) = machine_with(&[0x70 | low, 0x10]);
+                alias.flags = flags;
+                real.flags = flags;
+
+                assert_eq!(alias.step(&mut alias_mem), Ok(()));
+                assert_eq!(real.step(&mut real_mem), Ok(()));
+                assert_eq!(alias, real, "opcode 6{low:X}");
+            }
+        }
+    }
+
+    #[test]
+    fn opcodes_60_to_6f_are_not_jumps_on_the_80186() {
+        let mut cpu = Cpu::new(CpuModel::Intel80186);
+        cpu.regs.set_seg(SegReg::CS, 0x1000);
+        cpu.ip = 0x0100;
+        let mut mem = Memory::new();
+        mem.load(0x10100, &[0x64, 0x10]);
+
+        assert_eq!(
+            cpu.step(&mut mem),
+            Err(StepError::UnimplementedOpcode(0x64))
+        );
+    }
+
+    #[test]
+    fn loop_counts_cx_down_and_jumps_until_it_reaches_zero() {
+        // LOOP -2 (E2 FE): jumps back to itself.
+        let (mut cpu, mut mem) = machine_with(&[0xE2, 0xFE]);
+        cpu.regs.set16(Reg16::CX, 3);
+        cpu.flags = Flags::ZF | Flags::CF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!((cpu.regs.get16(Reg16::CX), cpu.ip), (2, 0x0100));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!((cpu.regs.get16(Reg16::CX), cpu.ip), (1, 0x0100));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!((cpu.regs.get16(Reg16::CX), cpu.ip), (0, 0x0102));
+        // Counting down is not arithmetic as far as the flags are concerned.
+        assert_eq!(cpu.flags, Flags::ZF | Flags::CF);
+    }
+
+    #[test]
+    fn loop_with_cx_zero_goes_around_65536_times() {
+        let (mut cpu, mut mem) = machine_with(&[0xE2, 0xFE]);
+        cpu.regs.set16(Reg16::CX, 0);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!((cpu.regs.get16(Reg16::CX), cpu.ip), (0xFFFF, 0x0100));
+    }
+
+    #[test]
+    fn loope_and_loopne_also_test_the_zero_flag() {
+        // (opcode, zero flag, CX before) -> taken
+        let cases = [
+            (0xE1, true, 2, true),   // LOOPE: zero set, count left
+            (0xE1, false, 2, false), // LOOPE: zero clear
+            (0xE1, true, 1, false),  // LOOPE: count runs out
+            (0xE0, false, 2, true),  // LOOPNE: zero clear, count left
+            (0xE0, true, 2, false),  // LOOPNE: zero set
+            (0xE0, false, 1, false), // LOOPNE: count runs out
+        ];
+
+        for (opcode, zero, count, taken) in cases {
+            let (mut cpu, mut mem) = machine_with(&[opcode, 0x10]);
+            cpu.regs.set16(Reg16::CX, count);
+            cpu.flags.set(Flags::ZF, zero);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            let expected_ip = if taken { 0x0112 } else { 0x0102 };
+            assert_eq!(cpu.ip, expected_ip, "{opcode:02X} zero={zero} cx={count}");
+            // CX is counted down whether or not the jump is taken.
+            assert_eq!(cpu.regs.get16(Reg16::CX), count - 1);
+        }
+    }
+
+    #[test]
+    fn jcxz_jumps_only_when_cx_is_zero_and_leaves_it_alone() {
+        let (mut cpu, mut mem) = machine_with(&[0xE3, 0x10]);
+        cpu.regs.set16(Reg16::CX, 0);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!((cpu.regs.get16(Reg16::CX), cpu.ip), (0, 0x0112));
+
+        let (mut cpu, mut mem) = machine_with(&[0xE3, 0x10]);
+        cpu.regs.set16(Reg16::CX, 1);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!((cpu.regs.get16(Reg16::CX), cpu.ip), (1, 0x0102));
+    }
+
+    #[test]
+    fn jmp_with_a_displacement() {
+        // JMP +0x10 (EB 10) lands at 0112.
+        let (mut cpu, mut mem) = machine_with(&[0xEB, 0x10]);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x0112);
+
+        // JMP +0x1000 (E9 00 10) lands at 1103.
+        let (mut cpu, mut mem) = machine_with(&[0xE9, 0x00, 0x10]);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x1103);
+
+        // JMP -0x200 (E9 00 FE) wraps below zero within the segment.
+        let (mut cpu, mut mem) = machine_with(&[0xE9, 0x00, 0xFE]);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0xFF03);
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+    }
+
+    #[test]
+    fn jmp_to_a_far_address() {
+        // JMP 3000:0200 (EA 00 02 00 30).
+        let (mut cpu, mut mem) = machine_with(&[0xEA, 0x00, 0x02, 0x00, 0x30]);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x3000);
+        assert_eq!(cpu.ip, 0x0200);
+    }
+
+    #[test]
+    fn jmp_through_a_register_or_memory_operand() {
+        // JMP BX (FF E3).
+        let (mut cpu, mut mem) = machine_with(&[0xFF, 0xE3]);
+        cpu.regs.set16(Reg16::BX, 0x0400);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x0400);
+
+        // JMP [BX] (FF 27).
+        let (mut cpu, mut mem) = machine_with(&[0xFF, 0x27]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u16(0x20010, 0x0500);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x0500);
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+    }
+
+    #[test]
+    fn jmp_through_a_far_address_in_memory() {
+        // JMP FAR [BX] (FF 2F), with 3000:0200 stored at DS:BX.
+        let (mut cpu, mut mem) = machine_with(&[0xFF, 0x2F]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        mem.write_u16(0x20010, 0x0200);
+        mem.write_u16(0x20012, 0x3000);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0x3000);
+        assert_eq!(cpu.ip, 0x0200);
+    }
+
+    #[test]
+    fn a_far_jump_through_a_register_is_refused_cleanly() {
+        // FF EB would be JMP FAR BX, which has no meaning.
+        let (mut cpu, mut mem) = machine_with(&[0xFF, 0xEB]);
+        let before = cpu.clone();
+
+        assert_eq!(
+            cpu.step(&mut mem),
+            Err(StepError::UnimplementedOpcode(0xFF))
+        );
+        assert_eq!(cpu, before);
     }
 
     #[test]

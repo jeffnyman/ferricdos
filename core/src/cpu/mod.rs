@@ -4,6 +4,7 @@
 //! Intel's iAPX 86/88, 186/188 User's Manual.
 
 mod alu;
+mod control;
 mod exec;
 pub mod flags;
 mod modrm;
