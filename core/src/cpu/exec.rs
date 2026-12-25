@@ -254,6 +254,16 @@ impl Cpu {
                 self.flags = Flags::from_image(image);
             }
 
+            // SAHF copies AH into the low byte of the flags, which holds SF,
+            // ZF, AF, PF, and CF. LAHF copies that byte into AH. The pair
+            // exists to make translated 8080 programs work.
+            0x9E => {
+                let low = u16::from(self.regs.get8(Reg8::AH));
+                let high = self.flags.image() & 0xFF00;
+                self.flags = Flags::from_image(high | low);
+            }
+            0x9F => self.regs.set8(Reg8::AH, self.flags.image() as u8),
+
             // MOV AL, [offset] and MOV AX, [offset].
             0xA0 => {
                 let offset = self.fetch_u16(mem);
@@ -349,6 +359,17 @@ impl Cpu {
             }
             // JMP to an 8-bit displacement.
             0xEB => self.jump_short_if(mem, true),
+
+            // Instructions that change a single flag. CMC flips the carry
+            // flag. The rest come in pairs that clear and then set the
+            // carry, interrupt, and direction flags.
+            0xF5 => self.flags.toggle(Flags::CF),
+            0xF8 => self.flags.remove(Flags::CF),
+            0xF9 => self.flags.insert(Flags::CF),
+            0xFA => self.flags.remove(Flags::IF),
+            0xFB => self.flags.insert(Flags::IF),
+            0xFC => self.flags.remove(Flags::DF),
+            0xFD => self.flags.insert(Flags::DF),
 
             // INC and DEC on a byte register or memory operand. The other
             // values of the ModR/M reg field are undefined for bytes.
@@ -1026,6 +1047,74 @@ mod tests {
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.flags, Flags::all());
         assert_eq!(cpu.flags.image(), 0xFFD7);
+    }
+
+    #[test]
+    fn each_flag_instruction_changes_only_its_own_flag() {
+        let cases = [
+            (0xF8, Flags::CF, false),
+            (0xF9, Flags::CF, true),
+            (0xFA, Flags::IF, false),
+            (0xFB, Flags::IF, true),
+            (0xFC, Flags::DF, false),
+            (0xFD, Flags::DF, true),
+        ];
+        for (opcode, flag, set) in cases {
+            // Start from the opposite state, with every other flag set.
+            let (mut cpu, mut mem) = machine_with(&[opcode]);
+            cpu.flags = Flags::all();
+            cpu.flags.set(flag, !set);
+            let mut expected = Flags::all();
+            expected.set(flag, set);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.flags, expected, "{opcode:02X}");
+            assert_eq!(cpu.ip, 0x0101);
+        }
+    }
+
+    #[test]
+    fn cmc_flips_the_carry_flag_each_time() {
+        let (mut cpu, mut mem) = machine_with(&[0xF5, 0xF5]);
+        cpu.flags = Flags::ZF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::ZF | Flags::CF);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::ZF);
+    }
+
+    #[test]
+    fn lahf_copies_the_low_byte_of_the_flags_into_ah() {
+        let (mut cpu, mut mem) = machine_with(&[0x9F]);
+        cpu.flags = Flags::SF | Flags::CF | Flags::OF | Flags::DF;
+        cpu.regs.set16(Reg16::AX, 0x00FF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // SF is bit 7 and CF is bit 0. Bit 1 always reads as one. OF and DF
+        // live in the high byte, which LAHF does not see.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x83FF);
+    }
+
+    #[test]
+    fn sahf_replaces_only_the_low_byte_of_the_flags() {
+        let (mut cpu, mut mem) = machine_with(&[0x9E]);
+        cpu.flags = Flags::OF | Flags::IF | Flags::CF;
+        // Every bit set, including the three that are not flags.
+        cpu.regs.set16(Reg16::AX, 0xFF00);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(
+            cpu.flags,
+            Flags::OF | Flags::IF | Flags::SF | Flags::ZF | Flags::AF | Flags::PF | Flags::CF
+        );
+
+        let (mut cpu, mut mem) = machine_with(&[0x9E]);
+        cpu.flags = Flags::all();
+        cpu.regs.set16(Reg16::AX, 0x00FF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.flags, Flags::OF | Flags::DF | Flags::IF | Flags::TF);
     }
 
     #[test]
