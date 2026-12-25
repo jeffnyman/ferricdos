@@ -32,7 +32,22 @@ impl Cpu {
     /// Executes the instruction at `CS:IP`.
     pub(crate) fn step(&mut self, mem: &mut Memory) -> Result<(), StepError> {
         let start_ip = self.ip;
-        let opcode = self.fetch_u8(mem);
+
+        // Prefixes come first, in any number and any order. If more than one
+        // segment override is given, the last one is the one that counts.
+        let mut _segment_override = None;
+        let opcode = loop {
+            match self.fetch_u8(mem) {
+                0x26 => _segment_override = Some(SegReg::ES),
+                0x2E => _segment_override = Some(SegReg::CS),
+                0x36 => _segment_override = Some(SegReg::SS),
+                0x3E => _segment_override = Some(SegReg::DS),
+                // LOCK holds the bus for the instruction that follows. With
+                // nothing else on the bus to lock out, it has no effect.
+                0xF0 => {}
+                opcode => break opcode,
+            }
+        };
 
         match opcode {
             // NOP, which is really XCHG AX, AX.
@@ -77,6 +92,29 @@ mod tests {
 
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu, expected);
+    }
+
+    #[test]
+    fn prefixes_are_consumed_along_with_the_instruction() {
+        // ES override, LOCK, DS override, then NOP.
+        let (mut cpu, mut mem) = machine_with(&[0x26, 0xF0, 0x3E, 0x90]);
+        let mut expected = cpu.clone();
+        expected.ip = 0x0104;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu, expected);
+    }
+
+    #[test]
+    fn an_unimplemented_opcode_behind_prefixes_is_named_and_undone() {
+        let (mut cpu, mut mem) = machine_with(&[0x2E, 0x36, 0xD6]);
+        let before = cpu.clone();
+
+        assert_eq!(
+            cpu.step(&mut mem),
+            Err(StepError::UnimplementedOpcode(0xD6))
+        );
+        assert_eq!(cpu, before);
     }
 
     #[test]
