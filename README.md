@@ -17,13 +17,15 @@ can sit on top of it.
 
 ## Status
 
-Most of the processor is built. It can move data, do arithmetic and logic,
-multiply and divide, shift and rotate, use the stack, jump, call, return,
-and handle interrupts. Every instruction is checked by a runner that
-compares the processor against tests recorded from a real 8088, and the
-large majority of those tests pass. The rest are for instructions that
-are not written yet, chiefly the string instructions and port I/O. The
-work from here is implementing those until all of the tests pass.
+The 8088 processor is complete. Every instruction is checked by a runner
+that compares the processor against tests recorded from a real chip, and
+it passes all of them. That includes the behavior Intel never documented:
+the unofficial opcodes, and the flags the manual calls undefined.
+
+What it cannot do yet is run a program you would recognize. There is a
+processor and a megabyte of memory, and nothing else: no interrupt
+controller, no timer, no keyboard, no screen, and no DOS. Those come next,
+along with the instructions the 80186 added.
 
 ## A clean-room implementation
 
@@ -51,8 +53,7 @@ The tests are not stored in this repository. Download them once with:
 ./scripts/fetch-testdata.sh
 ```
 
-After that, `cargo test --workspace` includes them. To see the tally of
-passed and not-yet-implemented tests:
+After that, `cargo test --workspace` includes them. To see the tally:
 
 ```
 cargo test -p ferricdos-harness --test cpu_8088 -- --nocapture
