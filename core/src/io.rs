@@ -126,9 +126,7 @@ impl Ports {
     /// of the timer's first counter is passed on to the interrupt
     /// controller, which is how the system clock tick gets raised.
     ///
-    /// The keyboard gets its chance here as well. If it has a byte and
-    /// the peripheral interface is ready for one, the byte goes across
-    /// and the keyboard's interrupt request is raised.
+    /// The keyboard gets its chance to send here as well.
     pub(crate) fn advance(&mut self, cycles: u64) {
         let total = self.spare_cycles + cycles;
         self.spare_cycles = total % CYCLES_PER_TIMER_PULSE;
@@ -141,6 +139,17 @@ impl Ports {
             self.pic.set_line(TIMER_REQUEST_LINE, self.pit.output(0));
         }
 
+        self.poll_keyboard();
+    }
+
+    /// Gives the keyboard its chance to send: if it has a byte and the
+    /// peripheral interface is ready for one, the byte goes across and
+    /// the keyboard's interrupt request is raised.
+    ///
+    /// This happens whenever time passes. The BIOS also asks for it
+    /// directly while it sets the machine up, where a real one would
+    /// sit and wait for the keyboard to answer.
+    pub(crate) fn poll_keyboard(&mut self) {
         if self.ppi.ready_for_byte()
             && let Some(byte) = self.keyboard.next_byte()
         {

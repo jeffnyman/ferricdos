@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use ferricdos::cpu::{Cpu, CpuModel, Flags, Reg16, SegReg, StepError};
-use ferricdos::{Config, Emulator};
+use ferricdos::{Config, Emulator, Firmware};
 
 use crate::moo::{Register, RegisterValues, Test};
 
@@ -32,6 +32,9 @@ pub enum Outcome {
 pub fn run(test: &Test, file_masks: &RegisterValues, model: CpuModel) -> Outcome {
     let mut emu = Emulator::new(Config {
         cpu_model: model,
+        // The tests set every byte they care about, including ones
+        // where a BIOS would be.
+        firmware: Firmware::None,
         ..Config::default()
     });
 

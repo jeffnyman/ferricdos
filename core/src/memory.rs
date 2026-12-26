@@ -5,6 +5,13 @@
 //! the memory segmentation chapter of Intel's iAPX 86/88, 186/188 User's
 //! Manual. With only 20 address lines, anything carried past bit 19 is lost
 //! and the address wraps around to the bottom of memory.
+//!
+//! Not all of that megabyte is memory a program can change. On a PC the
+//! top of it holds ROM, the chips with the machine's built-in software.
+//! The processor reads ROM like any other memory, and writing to it does
+//! nothing at all. The memory map in IBM's Technical Reference for the
+//! Personal Computer XT puts the system's ROM in the last 64 KB, from
+//! `F0000` up.
 
 /// The size of the real-mode address space: one megabyte.
 pub const ADDRESS_SPACE: usize = 1 << 20;
@@ -20,6 +27,9 @@ pub fn physical_address(segment: u16, offset: u16) -> u32 {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Memory {
     ram: Vec<u8>,
+    /// Where ROM starts. From here to the top, writes are ignored. With
+    /// no ROM this is the size of the address space, past every address.
+    rom_start: usize,
 }
 
 impl Memory {
@@ -27,7 +37,18 @@ impl Memory {
     pub fn new() -> Self {
         Self {
             ram: vec![0; ADDRESS_SPACE],
+            rom_start: ADDRESS_SPACE,
         }
+    }
+
+    /// Makes everything from a physical address to the top of memory
+    /// read-only, as ROM is.
+    ///
+    /// From then on [`write_u8`](Self::write_u8) and
+    /// [`write_u16`](Self::write_u16) leave those bytes alone. Only
+    /// [`load`](Self::load) still changes them.
+    pub fn set_rom_start(&mut self, address: u32) {
+        self.rom_start = Self::index(address);
     }
 
     /// Reads the byte at a physical address. Addresses wrap at one megabyte.
@@ -36,8 +57,14 @@ impl Memory {
     }
 
     /// Writes the byte at a physical address. Addresses wrap at one megabyte.
+    ///
+    /// A write to ROM is ignored, which is what the hardware does with
+    /// one.
     pub fn write_u8(&mut self, address: u32, value: u8) {
-        self.ram[Self::index(address)] = value;
+        let index = Self::index(address);
+        if index < self.rom_start {
+            self.ram[index] = value;
+        }
     }
 
     /// Reads a little-endian word. The second byte wraps like any other.
@@ -53,10 +80,15 @@ impl Memory {
     }
 
     /// Copies bytes into memory starting at a physical address.
+    ///
+    /// This is not something the processor does. It is how memory gets
+    /// its contents from outside the machine, so it writes to ROM as
+    /// readily as anywhere else. That is how a ROM gets its contents in
+    /// the first place.
     pub fn load(&mut self, address: u32, bytes: &[u8]) {
         let mut address = address;
         for &byte in bytes {
-            self.write_u8(address, byte);
+            self.ram[Self::index(address)] = byte;
             address = address.wrapping_add(1);
         }
     }
@@ -119,6 +151,50 @@ mod tests {
         assert_eq!(mem.read_u8(0x00400), 0xEF);
         assert_eq!(mem.read_u8(0x00401), 0xBE);
         assert_eq!(mem.read_u16(0x00400), 0xBEEF);
+    }
+
+    #[test]
+    fn writes_to_rom_are_ignored() {
+        let mut mem = Memory::new();
+        mem.set_rom_start(0xF0000);
+
+        mem.write_u8(0xF0000, 0xAB);
+        mem.write_u16(0xFFFF0, 0x1234);
+
+        assert_eq!(mem.read_u8(0xF0000), 0);
+        assert_eq!(mem.read_u16(0xFFFF0), 0);
+    }
+
+    #[test]
+    fn memory_below_rom_is_still_writable() {
+        let mut mem = Memory::new();
+        mem.set_rom_start(0xF0000);
+
+        mem.write_u8(0xEFFFF, 0xAB);
+
+        assert_eq!(mem.read_u8(0xEFFFF), 0xAB);
+    }
+
+    #[test]
+    fn a_word_written_across_the_start_of_rom_keeps_only_its_low_half() {
+        let mut mem = Memory::new();
+        mem.set_rom_start(0xF0000);
+
+        mem.write_u16(0xEFFFF, 0x1234);
+
+        assert_eq!(mem.read_u8(0xEFFFF), 0x34);
+        assert_eq!(mem.read_u8(0xF0000), 0x00);
+    }
+
+    #[test]
+    fn loading_fills_rom_even_after_it_is_read_only() {
+        let mut mem = Memory::new();
+        mem.set_rom_start(0xF0000);
+
+        mem.load(0xFFFF0, &[0xEA, 0x5B]);
+
+        assert_eq!(mem.read_u8(0xFFFF0), 0xEA);
+        assert_eq!(mem.read_u8(0xFFFF1), 0x5B);
     }
 
     #[test]
