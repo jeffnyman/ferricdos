@@ -228,7 +228,25 @@ impl Cpu {
                 self.jump_short_if(mem, self.condition(opcode));
             }
 
-            // The 80186 put new instructions in that space, among them
+            // From here to the string I/O below are the instructions the
+            // 80186 added in that space.
+            //
+            // PUSHA pushes all eight 16-bit registers and POPA pops them.
+            0x60 => self.push_all(mem),
+            0x61 => self.pop_all(mem),
+
+            // PUSH an immediate. 68 takes a word. 6A takes a byte and
+            // sign-extends it, since what goes on the stack is always a
+            // word.
+            0x68 => {
+                let value = self.fetch_u16(mem);
+                self.push16(mem, value);
+            }
+            0x6A => {
+                let value = self.fetch_u8(mem) as i8 as u16;
+                self.push16(mem, value);
+            }
+
             // INS and OUTS, the string instructions for ports.
             0x6C..=0x6F => {
                 self.string_instruction(mem, io, opcode, data_segment, repeat, start_ip)?;
@@ -479,6 +497,17 @@ impl Cpu {
             0xC0 | 0xC1 | 0xC8 | 0xC9 if self.model == CpuModel::Intel8088 => {
                 self.ret(mem, opcode);
             }
+
+            // On the 80186, C8 and C9 are ENTER and LEAVE, which set up
+            // and take down a procedure's stack frame. ENTER is followed
+            // by a word, the bytes of local variables to make room for,
+            // and a byte, how deeply the procedure is nested.
+            0xC8 => {
+                let size = self.fetch_u16(mem);
+                let level = self.fetch_u8(mem);
+                self.enter(mem, size, level);
+            }
+            0xC9 => self.leave(mem),
 
             // INT 3, the breakpoint. It does what INT with a 3 after it
             // would, but fits in one byte, so a debugger can put it over
@@ -2418,22 +2447,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn opcodes_c0_c1_c8_c9_are_not_returns_on_the_80186() {
-        for opcode in [0xC0, 0xC1, 0xC8, 0xC9] {
-            let mut cpu = Cpu::new(CpuModel::Intel80186);
-            cpu.regs.set_seg(SegReg::CS, 0x1000);
-            cpu.ip = 0x0100;
-            let mut mem = Memory::new();
-            mem.load(0x10100, &[opcode, 0x00, 0x00]);
-
-            assert_eq!(
-                cpu.step(&mut mem),
-                Err(StepError::UnimplementedOpcode(opcode))
-            );
-        }
-    }
-
     /// Points an interrupt vector at a routine.
     fn set_vector(mem: &mut Memory, vector: u8, segment: u16, offset: u16) {
         let entry = u32::from(vector) * 4;
@@ -3224,6 +3237,150 @@ mod tests {
         let (mut cpu, mem) = machine_with_strings(code);
         cpu.model = CpuModel::Intel80186;
         (cpu, mem)
+    }
+
+    #[test]
+    fn pusha_pushes_every_register_with_sp_as_it_was_before() {
+        // PUSHA (60).
+        let (mut cpu, mut mem) = machine_186_with(&[0x60]);
+        for n in 0..8u8 {
+            if Reg16::from_encoding(n) != Reg16::SP {
+                cpu.regs
+                    .set16(Reg16::from_encoding(n), 0x1100 + u16::from(n));
+            }
+        }
+        cpu.flags = every_flag_but_trap();
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00F0);
+        // AX went on first, so it is highest in memory.
+        let expected = [
+            0x1100, 0x1101, 0x1102, 0x1103, 0x0100, 0x1105, 0x1106, 0x1107,
+        ];
+        for (n, value) in expected.into_iter().enumerate() {
+            assert_eq!(mem.read_u16(0x400FE - 2 * n as u32), value, "register {n}");
+        }
+        assert_eq!(cpu.flags, every_flag_but_trap());
+        assert_eq!(cpu.ip, 0x0101);
+    }
+
+    #[test]
+    fn popa_restores_every_register_but_sp() {
+        // PUSHA, then POPA (61) after the registers have been wiped and
+        // the stored SP has been overwritten.
+        let (mut cpu, mut mem) = machine_186_with(&[0x60, 0x61]);
+        for n in 0..8u8 {
+            if Reg16::from_encoding(n) != Reg16::SP {
+                cpu.regs
+                    .set16(Reg16::from_encoding(n), 0x1100 + u16::from(n));
+            }
+        }
+        let before = cpu.clone();
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        for n in 0..8u8 {
+            if Reg16::from_encoding(n) != Reg16::SP {
+                cpu.regs.set16(Reg16::from_encoding(n), 0);
+            }
+        }
+        // The fifth word pushed is the one stored for SP.
+        mem.write_u16(0x400F6, 0xDEAD);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs, before.regs);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn push_takes_a_word_immediate() {
+        // PUSH 1234h (68 34 12).
+        let (mut cpu, mut mem) = machine_186_with(&[0x68, 0x34, 0x12]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00FE);
+        assert_eq!(mem.read_u16(0x400FE), 0x1234);
+        assert_eq!(cpu.ip, 0x0103);
+    }
+
+    #[test]
+    fn push_sign_extends_a_byte_immediate() {
+        // PUSH -2 (6A FE), then PUSH 7Fh (6A 7F).
+        let (mut cpu, mut mem) = machine_186_with(&[0x6A, 0xFE, 0x6A, 0x7F]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x400FE), 0xFFFE);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x400FC), 0x007F);
+        assert_eq!(cpu.ip, 0x0104);
+    }
+
+    #[test]
+    fn enter_saves_bp_and_makes_room_for_locals() {
+        // ENTER 8, 0 (C8 08 00 00).
+        let (mut cpu, mut mem) = machine_186_with(&[0xC8, 0x08, 0x00, 0x00]);
+        cpu.regs.set16(Reg16::BP, 0x0180);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x400FE), 0x0180);
+        assert_eq!(cpu.regs.get16(Reg16::BP), 0x00FE);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00F6);
+        assert_eq!(cpu.ip, 0x0104);
+    }
+
+    #[test]
+    fn enter_at_level_one_adds_its_own_frame_pointer() {
+        // ENTER 4, 1 (C8 04 00 01).
+        let (mut cpu, mut mem) = machine_186_with(&[0xC8, 0x04, 0x00, 0x01]);
+        cpu.regs.set16(Reg16::BP, 0x0180);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x400FE), 0x0180);
+        assert_eq!(mem.read_u16(0x400FC), 0x00FE);
+        assert_eq!(cpu.regs.get16(Reg16::BP), 0x00FE);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00F8);
+    }
+
+    #[test]
+    fn enter_at_a_deeper_level_copies_the_callers_frame_pointers() {
+        // ENTER 2, 3 (C8 02 00 03). The caller's frame at SS:0180 has
+        // two frame pointers stored below it.
+        let (mut cpu, mut mem) = machine_186_with(&[0xC8, 0x02, 0x00, 0x03]);
+        cpu.regs.set16(Reg16::BP, 0x0180);
+        mem.write_u16(0x4017E, 0xAAAA);
+        mem.write_u16(0x4017C, 0xBBBB);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u16(0x400FE), 0x0180);
+        assert_eq!(mem.read_u16(0x400FC), 0xAAAA);
+        assert_eq!(mem.read_u16(0x400FA), 0xBBBB);
+        assert_eq!(mem.read_u16(0x400F8), 0x00FE);
+        assert_eq!(cpu.regs.get16(Reg16::BP), 0x00FE);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00F6);
+    }
+
+    #[test]
+    fn enter_uses_only_the_low_five_bits_of_the_level() {
+        // ENTER 0, 20h (C8 00 00 20) is level 0.
+        let (mut cpu, mut mem) = machine_186_with(&[0xC8, 0x00, 0x00, 0x20]);
+        cpu.regs.set16(Reg16::BP, 0x0180);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BP), 0x00FE);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x00FE);
+    }
+
+    #[test]
+    fn leave_undoes_enter() {
+        // ENTER 8, 2 (C8 08 00 02), then LEAVE (C9).
+        let (mut cpu, mut mem) = machine_186_with(&[0xC8, 0x08, 0x00, 0x02, 0xC9]);
+        cpu.regs.set16(Reg16::BP, 0x0180);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BP), 0x0180);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0100);
+        assert_eq!(cpu.ip, 0x0105);
     }
 
     #[test]
