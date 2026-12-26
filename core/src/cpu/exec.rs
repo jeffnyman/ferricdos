@@ -235,6 +235,27 @@ impl Cpu {
             0x60 => self.push_all(mem),
             0x61 => self.pop_all(mem),
 
+            // BOUND checks that a signed array index in a register lies
+            // between two limits held in memory, the lower one first. If
+            // it does not, the processor raises an interrupt, and the
+            // routine is handed the address of the BOUND itself, prefixes
+            // included, not of the instruction after it. The limits have
+            // to be in memory.
+            0x62 => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let Operand::Memory { segment, offset } = modrm.operand else {
+                    return Err(StepError::UnimplementedOpcode(opcode));
+                };
+                let index = self.regs.get16(Reg16::from_encoding(modrm.reg)) as i16;
+                let lower = self.read_mem16(mem, segment, offset) as i16;
+                let upper = self.read_mem16(mem, segment, offset.wrapping_add(2)) as i16;
+
+                if index < lower || index > upper {
+                    self.ip = start_ip;
+                    self.interrupt(mem, interrupt::BOUND_RANGE);
+                }
+            }
+
             // PUSH an immediate. 68 takes a word. 6A takes a byte and
             // sign-extends it, since what goes on the stack is always a
             // word.
@@ -3403,6 +3424,74 @@ mod tests {
         assert_eq!(cpu.regs.get16(Reg16::SI), 1000);
         assert_eq!(mem.read_u16(0x20210), 0x0064);
         assert_eq!(cpu.ip, 0x0104);
+    }
+
+    #[test]
+    fn bound_does_nothing_while_the_index_is_within_its_limits() {
+        // BOUND SI, [BX] (62 37), with limits -2 and 10.
+        for index in [-2i16, 0, 10] {
+            let (mut cpu, mut mem) = machine_186_with(&[0x62, 0x37]);
+            cpu.regs.set16(Reg16::BX, 0x0200);
+            cpu.regs.set16(Reg16::SI, index as u16);
+            mem.write_u16(0x20200, (-2i16) as u16);
+            mem.write_u16(0x20202, 10);
+            let mut expected = cpu.clone();
+            expected.ip = 0x0102;
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu, expected, "index {index}");
+        }
+    }
+
+    #[test]
+    fn bound_raises_interrupt_5_when_the_index_is_outside_its_limits() {
+        // The comparison is signed, so FFFDh is -3, below -2, and not a
+        // large number above 10.
+        for index in [-3i16, 11] {
+            let (mut cpu, mut mem) = machine_186_with(&[0x62, 0x37]);
+            set_vector(&mut mem, 5, 0xF000, 0x1234);
+            cpu.regs.set16(Reg16::BX, 0x0200);
+            cpu.regs.set16(Reg16::SI, index as u16);
+            mem.write_u16(0x20200, (-2i16) as u16);
+            mem.write_u16(0x20202, 10);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000, "index {index}");
+            assert_eq!(cpu.ip, 0x1234);
+        }
+    }
+
+    #[test]
+    fn bound_hands_the_routine_its_own_address_prefixes_included() {
+        // ES: BOUND SI, [BX] (26 62 37), with the limits in ES.
+        let (mut cpu, mut mem) = machine_186_with(&[0x26, 0x62, 0x37]);
+        set_vector(&mut mem, 5, 0xF000, 0x1234);
+        cpu.regs.set16(Reg16::BX, 0x0200);
+        cpu.regs.set16(Reg16::SI, 5);
+        // In DS the index would pass. In ES it does not.
+        mem.write_u16(0x20200, 0);
+        mem.write_u16(0x20202, 10);
+        mem.write_u16(0x30200, 0);
+        mem.write_u16(0x30202, 4);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.ip, 0x1234);
+        // Flags, then CS, then the address of the prefix.
+        assert_eq!(mem.read_u16(0x400FC), 0x1000);
+        assert_eq!(mem.read_u16(0x400FA), 0x0100);
+    }
+
+    #[test]
+    fn bound_with_its_limits_in_a_register_is_not_implemented() {
+        // 62 with a register operand (62 F3).
+        let (mut cpu, mut mem) = machine_186_with(&[0x62, 0xF3]);
+        let before = cpu.clone();
+
+        assert_eq!(
+            cpu.step(&mut mem),
+            Err(StepError::UnimplementedOpcode(0x62))
+        );
+        assert_eq!(cpu, before);
     }
 
     #[test]
