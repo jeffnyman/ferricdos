@@ -1,14 +1,33 @@
 //! The emulator: one complete machine.
 
-use crate::cpu::{Cpu, CpuModel, StepError};
+use crate::bios;
+use crate::cpu::{Cpu, CpuModel, SegReg, StepError};
 use crate::io::Ports;
 use crate::memory::Memory;
+
+/// What software a machine has built in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Firmware {
+    /// The FerricDOS BIOS, in ROM at the top of memory. It sets the
+    /// hardware up when the machine starts and answers the BIOS
+    /// interrupts afterward. This is what a PC has, and what a program
+    /// written for one expects.
+    #[default]
+    Bios,
+    /// Nothing. All of memory is RAM, holding zeros, and the hardware
+    /// is as it is at power-on. Whoever builds the machine loads what
+    /// it should run. This is for testing the processor and the
+    /// hardware by themselves.
+    None,
+}
 
 /// How to build an [`Emulator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     /// Which processor the machine has.
     pub cpu_model: CpuModel,
+    /// What software the machine has built in.
+    pub firmware: Firmware,
     /// What one step of the processor costs, in cycles: an instruction,
     /// an interrupt being accepted, or a halted processor waiting.
     ///
@@ -27,6 +46,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             cpu_model: CpuModel::default(),
+            firmware: Firmware::default(),
             cycles_per_step: 12,
         }
     }
@@ -42,17 +62,29 @@ pub struct Emulator {
     cpu: Cpu,
     mem: Memory,
     ports: Ports,
+    firmware: Firmware,
     cycles: u64,
     cycles_per_step: u64,
 }
 
 impl Emulator {
     /// Builds a machine with its processor reset and its memory zeroed.
+    ///
+    /// With [`Firmware::Bios`], the BIOS ROM is in place at the top of
+    /// memory, and that is all. Nothing has been set up yet. As on a
+    /// real PC, that happens when the machine runs: the processor
+    /// starts at the reset address, which leads into the BIOS.
     pub fn new(config: Config) -> Self {
+        let mut mem = Memory::new();
+        if config.firmware == Firmware::Bios {
+            bios::install(&mut mem);
+        }
+
         Self {
             cpu: Cpu::new(config.cpu_model),
-            mem: Memory::new(),
+            mem,
             ports: Ports::new(),
+            firmware: config.firmware,
             cycles: 0,
             cycles_per_step: config.cycles_per_step.max(1),
         }
@@ -64,6 +96,10 @@ impl Emulator {
     /// count carries on too, since a reset does not turn time back. The
     /// interrupt controller is not touched either: the chip has no reset
     /// input, and starts over only when a program sets it up again.
+    ///
+    /// With a BIOS, that program is the BIOS. The processor starts over
+    /// at the reset address, and the BIOS sets the machine up again as
+    /// it did at power-on.
     pub fn reset(&mut self) {
         self.cpu.reset();
     }
@@ -78,13 +114,41 @@ impl Emulator {
     /// forward by that much: the timer counts, and may raise an interrupt
     /// for the next step to find.
     ///
+    /// When the processor has arrived at the entry point of a BIOS
+    /// service, the service runs in place of an instruction, and that
+    /// is the whole step.
+    ///
     /// If the instruction cannot be executed, this returns an error and
     /// leaves the machine exactly as it was.
     pub fn step_instruction(&mut self) -> Result<(), StepError> {
-        self.cpu.step_instruction(&mut self.mem, &mut self.ports)?;
+        if !self.run_bios_service() {
+            self.cpu.step_instruction(&mut self.mem, &mut self.ports)?;
+        }
         self.cycles += self.cycles_per_step;
         self.ports.advance(self.cycles_per_step);
         Ok(())
+    }
+
+    /// Runs a BIOS service if the processor is at the entry point of
+    /// one, and moves the processor past it. Returns whether it did.
+    ///
+    /// An entry point is a one-byte instruction in the BIOS ROM that
+    /// does nothing, so stepping past it by hand leaves the processor
+    /// where executing it would have.
+    fn run_bios_service(&mut self) -> bool {
+        if self.firmware != Firmware::Bios
+            || self.cpu.is_halted()
+            || self.cpu.regs.seg(SegReg::CS) != bios::SEGMENT
+        {
+            return false;
+        }
+        let Some(service) = bios::service_at(self.cpu.ip) else {
+            return false;
+        };
+
+        bios::run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
+        self.cpu.ip = self.cpu.ip.wrapping_add(1);
+        true
     }
 
     /// Runs the machine for at least `budget` cycles and returns how many
@@ -161,12 +225,21 @@ impl Emulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::{Flags, Reg16, SegReg};
+    use crate::cpu::{Flags, Reg16};
     use crate::io::IoBus;
+
+    /// A machine with no BIOS: empty memory and untouched hardware,
+    /// for tests that put their own code at the reset address.
+    fn bare() -> Config {
+        Config {
+            firmware: Firmware::None,
+            ..Config::default()
+        }
+    }
 
     #[test]
     fn a_new_machine_is_reset_with_empty_memory() {
-        let emu = Emulator::new(Config::default());
+        let emu = Emulator::new(bare());
         assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xFFFF);
         assert_eq!(emu.cpu().ip, 0);
         assert_eq!(emu.mem().read_u8(0xFFFF0), 0);
@@ -176,14 +249,14 @@ mod tests {
     fn the_configured_processor_model_is_used() {
         let emu = Emulator::new(Config {
             cpu_model: CpuModel::Intel80186,
-            ..Config::default()
+            ..bare()
         });
         assert_eq!(emu.cpu().model(), CpuModel::Intel80186);
     }
 
     #[test]
     fn reset_restores_the_processor_but_keeps_memory() {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bare());
         emu.cpu_mut().regs.set16(Reg16::AX, 0x1234);
         emu.cpu_mut().ip = 0x0100;
         emu.mem_mut().write_u8(0x00500, 0x99);
@@ -197,7 +270,7 @@ mod tests {
 
     #[test]
     fn stepping_executes_the_instruction_at_the_instruction_pointer() {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bare());
         // The processor resets to FFFF:0000, which is address FFFF0.
         emu.mem_mut().write_u8(0xFFFF0, 0x90);
 
@@ -207,7 +280,7 @@ mod tests {
 
     #[test]
     fn an_interrupt_request_reaches_the_processor() {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bare());
         // Interrupt 10 leads to 2000:0010.
         emu.mem_mut().write_u16(0x00028, 0x0010);
         emu.mem_mut().write_u16(0x0002A, 0x2000);
@@ -258,7 +331,7 @@ mod tests {
 
     #[test]
     fn the_processor_reaches_the_ports_through_the_machine() {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bare());
         // IN AL, 80h (E4 80) at the reset address.
         emu.mem_mut().write_u8(0xFFFF0, 0xE4);
         emu.mem_mut().write_u8(0xFFFF1, 0x80);
@@ -284,7 +357,7 @@ mod tests {
     fn machine_running(code: &[u8]) -> Emulator {
         let mut emu = Emulator::new(Config {
             cycles_per_step: 1,
-            ..Config::default()
+            ..bare()
         });
         emu.mem_mut().load(0xFFFF0, code);
         emu
@@ -358,6 +431,7 @@ mod tests {
         let mut emu = Emulator::new(Config {
             cpu_model: CpuModel::Intel80186,
             cycles_per_step: 1,
+            ..bare()
         });
         emu.mem_mut().load(0xFFFF0, &[0x90, 0x90, 0x0F]);
 
@@ -382,7 +456,7 @@ mod tests {
 
     #[test]
     fn a_step_costs_twelve_cycles_unless_configured_otherwise() {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bare());
         emu.mem_mut().load(0xFFFF0, &[0x90; 4]);
 
         assert_eq!(emu.step_instruction(), Ok(()));
@@ -391,7 +465,7 @@ mod tests {
 
     #[test]
     fn the_last_step_of_a_run_can_go_past_the_budget() {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bare());
         emu.mem_mut().load(0xFFFF0, &[0x90; 4]);
 
         // Twelve cycles is one step. One cycle more needs a second
@@ -405,7 +479,7 @@ mod tests {
     fn a_step_cost_of_zero_is_treated_as_one() {
         let mut emu = Emulator::new(Config {
             cycles_per_step: 0,
-            ..Config::default()
+            ..bare()
         });
         emu.mem_mut().load(0xFFFF0, &[0x90; 4]);
 
@@ -421,7 +495,7 @@ mod tests {
         //   MOV AL, 250 / OUT 40h, AL
         //   MOV AL, 0   / OUT 40h, AL
         //   JMP $
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bare());
         emu.mem_mut().load(
             0xFFFF0,
             &[
@@ -456,7 +530,7 @@ mod tests {
         // The program releases the keyboard's clock, then spins:
         //   MOV AL, 40h / OUT 61h, AL
         //   JMP $
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bare());
         emu.mem_mut()
             .load(0xFFFF0, &[0xB0, 0x40, 0xE6, 0x61, 0xEB, 0xFE]);
         // Interrupt 9 leads to 2000:0010, which stores the scan code
@@ -511,7 +585,7 @@ mod tests {
     #[test]
     fn the_same_machine_run_twice_ends_in_the_same_state() {
         let run = || {
-            let mut emu = Emulator::new(Config::default());
+            let mut emu = Emulator::new(bare());
             emu.mem_mut()
                 .load(0xFFFF0, &[0xB0, 0x14, 0xE6, 0x43, 0xB0, 0x07, 0xE6, 0x40]);
             emu.mem_mut().load(0xFFFF8, &[0x40, 0xEB, 0xFD]);
@@ -522,10 +596,152 @@ mod tests {
         assert_eq!(run(), run());
     }
 
+    /// A machine with the BIOS, run just far enough for the BIOS to
+    /// have set it up: the jump at the reset address, then the setup.
+    fn started() -> Emulator {
+        let mut emu = Emulator::new(Config::default());
+        emu.step_instruction().unwrap();
+        emu.step_instruction().unwrap();
+        emu
+    }
+
+    /// Points a started machine at `code`, placed at 1000:0000.
+    fn run_from_ram(emu: &mut Emulator, code: &[u8]) {
+        emu.mem_mut().load(0x10000, code);
+        emu.cpu_mut().regs.set_seg(SegReg::CS, 0x1000);
+        emu.cpu_mut().ip = 0;
+    }
+
+    #[test]
+    fn a_machine_with_no_firmware_is_all_ram() {
+        let mut emu = Emulator::new(bare());
+
+        assert_eq!(emu.mem().read_u8(0xFFFF0), 0);
+        emu.mem_mut().write_u8(0xFFFF0, 0x90);
+        assert_eq!(emu.mem().read_u8(0xFFFF0), 0x90);
+    }
+
+    #[test]
+    fn a_machine_has_the_bios_unless_configured_otherwise() {
+        let emu = Emulator::new(Config::default());
+
+        // The far jump at the reset address, and the model byte.
+        assert_eq!(emu.mem().read_u8(0xFFFF0), 0xEA);
+        assert_eq!(emu.mem().read_u8(0xFFFFE), 0xFE);
+        // Nothing is set up until the machine runs.
+        assert_eq!(emu.mem().read_u16(0x00413), 0);
+    }
+
+    #[test]
+    fn the_reset_address_leads_into_the_bios_which_sets_the_machine_up() {
+        let mut emu = Emulator::new(Config::default());
+
+        // The far jump lands on the entry point.
+        assert_eq!(emu.step_instruction(), Ok(()));
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(emu.cpu().ip, 0xE05B);
+        assert_eq!(emu.mem().read_u16(0x00413), 0);
+
+        // The setup is one step, and the processor moves past it.
+        assert_eq!(emu.step_instruction(), Ok(()));
+        assert_eq!(emu.cpu().ip, 0xE05C);
+        assert_eq!(emu.mem().read_u16(0x00413), 640);
+        assert_eq!(emu.cycles(), 24);
+    }
+
+    #[test]
+    fn with_nothing_to_start_the_bios_waits_for_interrupts() {
+        let mut emu = Emulator::new(Config::default());
+
+        emu.step_cycles(10_000).unwrap();
+
+        // Halted in the idle loop, with interrupts enabled, having got
+        // there through interrupt 19h.
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(emu.cpu().ip, 0xE002);
+        assert!(emu.cpu().flags.contains(Flags::IF));
+        assert_eq!(emu.cpu().regs.seg(SegReg::SS), 0x0030);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x00FA);
+    }
+
+    #[test]
+    fn a_program_cannot_write_to_the_bios() {
+        let mut emu = started();
+        // MOV AX, F000h / MOV DS, AX / MOV BYTE PTR [FFFEh], 00h
+        run_from_ram(
+            &mut emu,
+            &[0xB8, 0x00, 0xF0, 0x8E, 0xD8, 0xC6, 0x06, 0xFE, 0xFF, 0x00],
+        );
+
+        emu.step_cycles(36).unwrap();
+
+        assert_eq!(emu.cpu().ip, 10);
+        assert_eq!(emu.mem().read_u8(0xFFFFE), 0xFE);
+    }
+
+    #[test]
+    fn an_unhandled_interrupt_returns_to_the_program() {
+        let mut emu = started();
+        // INT 1Ch / INC AX
+        run_from_ram(&mut emu, &[0xCD, 0x1C, 0x40]);
+
+        // The interrupt, the return, and the instruction after.
+        emu.step_cycles(36).unwrap();
+
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(emu.cpu().ip, 3);
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 1);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn a_halted_processor_at_an_entry_point_does_not_run_the_service() {
+        let mut emu = started();
+        emu.mem_mut().write_u16(0x00413, 0);
+        // HLT, placed so that the byte after it is the power-on entry.
+        emu.mem_mut().load(0xFE05A, &[0xF4]);
+        emu.cpu_mut().regs.set_seg(SegReg::CS, 0xF000);
+        emu.cpu_mut().ip = 0xE05A;
+        emu.cpu_mut().flags = Flags::empty();
+
+        emu.step_cycles(120).unwrap();
+
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().ip, 0xE05B);
+        assert_eq!(emu.mem().read_u16(0x00413), 0);
+    }
+
+    #[test]
+    fn a_reset_has_the_bios_set_the_machine_up_again() {
+        let mut emu = started();
+        emu.mem_mut().write_u16(0x00413, 0x1234);
+        emu.mem_mut().write_u16(0x21 * 4, 0x5678);
+        emu.ports.write_u8(0x21, 0x00);
+
+        emu.reset();
+        emu.step_cycles(24).unwrap();
+
+        assert_eq!(emu.mem().read_u16(0x00413), 640);
+        assert_eq!(emu.mem().read_u16(0x21 * 4), 0);
+        assert_eq!(emu.ports.read_u8(0x21), 0xFF);
+    }
+
+    #[test]
+    fn the_same_machine_started_twice_ends_in_the_same_state() {
+        let run = || {
+            let mut emu = Emulator::new(Config::default());
+            emu.step_cycles(50_000).unwrap();
+            emu
+        };
+
+        assert_eq!(run(), run());
+    }
+
     #[test]
     fn two_machines_do_not_share_state() {
-        let mut first = Emulator::new(Config::default());
-        let second = Emulator::new(Config::default());
+        let mut first = Emulator::new(bare());
+        let second = Emulator::new(bare());
 
         first.cpu_mut().regs.set16(Reg16::BX, 0xFFFF);
         first.mem_mut().write_u8(0x00010, 0x42);

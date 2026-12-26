@@ -12,6 +12,7 @@ pub mod pic;
 pub mod pit;
 pub mod ppi;
 
+mod bios;
 mod emulator;
 
-pub use emulator::{Config, Emulator};
+pub use emulator::{Config, Emulator, Firmware};

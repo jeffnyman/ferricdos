@@ -1,0 +1,215 @@
+//! The BIOS ROM image.
+//!
+//! The services are Rust code, but a PC program expects the BIOS to be
+//! somewhere. Interrupt vectors have to point at real addresses, since
+//! programs save them, replace them, and call through the saved copy.
+//! A reset has to find an instruction at `FFFF:0000`. And programs look
+//! at particular bytes near the top of memory to learn what machine
+//! they are on.
+//!
+//! So there is a ROM, in segment `F000h`, and it holds a little real
+//! 8088 code: an entry point for each service, followed by whatever
+//! has to happen in real instructions afterward. For most services
+//! that is one `IRET`.
+//!
+//! Where things sit in the ROM is not free either. IBM never promised
+//! the addresses of its BIOS routines, but enough software jumped
+//! straight to them that every later BIOS kept them, and IBM's own
+//! technical references came to list them as fixed entry points. This
+//! image uses those addresses, as the fixed BIOS entry point table in
+//! IBM's SurePOS 500 Technical Reference gives them.
+
+use crate::memory::{Memory, physical_address};
+
+/// The segment the BIOS ROM is addressed through.
+pub(crate) const SEGMENT: u16 = 0xF000;
+
+/// The physical address where ROM begins. Everything from here to the
+/// top of memory is read-only.
+const ROM_START: u32 = 0xF0000;
+
+/// A loop that waits for interrupts, for when the BIOS has nothing
+/// else to do. This one is not a fixed entry point. It sits in space
+/// the entry points leave free.
+const IDLE: u16 = 0xE000;
+
+/// Where setting the machine up begins.
+pub(super) const POWER_ON: u16 = 0xE05B;
+
+/// The routine for the non-maskable interrupt.
+const NON_MASKABLE: u16 = 0xE2C3;
+
+/// The routine for interrupt 19h, which starts an operating system.
+const BOOTSTRAP: u16 = 0xE6F2;
+
+/// A routine that returns at once, for interrupts nothing handles.
+const DUMMY: u16 = 0xFF53;
+
+/// The routine for interrupt 5, which prints the screen.
+const PRINT_SCREEN: u16 = 0xFF54;
+
+/// Where the processor starts after a reset: `FFFF:0000`, seen from
+/// this segment.
+const RESET: u16 = 0xFFF0;
+
+/// The date the BIOS was released, as eight characters.
+const DATE: u16 = 0xFFF5;
+
+/// A byte that tells programs which model of machine this is.
+const MODEL: u16 = 0xFFFE;
+
+/// The model byte of a PC XT.
+const MODEL_XT: u8 = 0xFE;
+
+const NOP: u8 = 0x90;
+const IRET: u8 = 0xCF;
+const STI: u8 = 0xFB;
+const HLT: u8 = 0xF4;
+const INT: u8 = 0xCD;
+const JMP_SHORT: u8 = 0xEB;
+const JMP_NEAR: u8 = 0xE9;
+const JMP_FAR: u8 = 0xEA;
+
+/// Writes the ROM image into memory and makes it read-only.
+pub(crate) fn install(mem: &mut Memory) {
+    // Enable interrupts, halt until one arrives, and do it again.
+    put(mem, IDLE, &[STI, HLT, JMP_SHORT, 0xFC]);
+
+    // The entry point where the Rust setup runs, then interrupt 19h to
+    // start an operating system. If that ever returns, wait.
+    put(mem, POWER_ON, &[NOP, INT, 0x19]);
+    put(mem, POWER_ON + 3, &jump_near(POWER_ON + 3, IDLE));
+
+    put(mem, NON_MASKABLE, &[IRET]);
+
+    // There is nothing to start yet, so starting an operating system
+    // means waiting.
+    put(mem, BOOTSTRAP, &jump_near(BOOTSTRAP, IDLE));
+
+    put(mem, DUMMY, &[IRET]);
+    put(mem, PRINT_SCREEN, &[IRET]);
+
+    let [low, high] = POWER_ON.to_le_bytes();
+    let [segment_low, segment_high] = SEGMENT.to_le_bytes();
+    put(mem, RESET, &[JMP_FAR, low, high, segment_low, segment_high]);
+    put(mem, DATE, b"12/26/26");
+    put(mem, MODEL, &[MODEL_XT]);
+
+    mem.set_rom_start(ROM_START);
+}
+
+/// Where in the ROM the routine for an interrupt is, for the
+/// interrupts the BIOS sets a vector for.
+///
+/// Interrupts 1Dh to 1Fh are not routines. Their vectors point at
+/// tables, which do not exist yet, so they are left alone along with
+/// everything from 20h up, which belongs to the operating system.
+pub(super) fn routine(interrupt: u8) -> Option<u16> {
+    match interrupt {
+        0x02 => Some(NON_MASKABLE),
+        0x05 => Some(PRINT_SCREEN),
+        0x19 => Some(BOOTSTRAP),
+        0x00..=0x1C => Some(DUMMY),
+        _ => None,
+    }
+}
+
+/// Copies bytes into the ROM at an offset into its segment.
+fn put(mem: &mut Memory, offset: u16, bytes: &[u8]) {
+    mem.load(physical_address(SEGMENT, offset), bytes);
+}
+
+/// The three bytes of a near jump placed at `from` that lands on `to`.
+///
+/// The distance is counted from the end of the jump.
+fn jump_near(from: u16, to: u16) -> [u8; 3] {
+    let [low, high] = to.wrapping_sub(from.wrapping_add(3)).to_le_bytes();
+    [JMP_NEAR, low, high]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rom() -> Memory {
+        let mut mem = Memory::new();
+        install(&mut mem);
+        mem
+    }
+
+    fn byte(mem: &Memory, offset: u16) -> u8 {
+        mem.read_u8(physical_address(SEGMENT, offset))
+    }
+
+    #[test]
+    fn the_reset_address_jumps_to_the_power_on_entry() {
+        let mem = rom();
+
+        // JMP F000:E05B, where FFFF:0000 and F000:FFF0 are one address.
+        let bytes: Vec<u8> = (0..5).map(|i| mem.read_u8(0xFFFF0 + i)).collect();
+        assert_eq!(bytes, [0xEA, 0x5B, 0xE0, 0x00, 0xF0]);
+    }
+
+    #[test]
+    fn the_model_byte_says_pc_xt() {
+        assert_eq!(byte(&rom(), 0xFFFE), 0xFE);
+    }
+
+    #[test]
+    fn the_release_date_is_eight_characters_at_fff5() {
+        let mem = rom();
+
+        let date: Vec<u8> = (0..8).map(|i| byte(&mem, 0xFFF5 + i)).collect();
+        assert_eq!(date, b"12/26/26");
+    }
+
+    #[test]
+    fn the_rom_is_read_only_once_installed() {
+        let mut mem = rom();
+
+        mem.write_u8(0xFFFFE, 0x00);
+        mem.write_u8(0xF0000, 0x55);
+
+        assert_eq!(mem.read_u8(0xFFFFE), 0xFE);
+        assert_eq!(mem.read_u8(0xF0000), 0x00);
+        // Memory just below it is not part of the ROM.
+        mem.write_u8(0xEFFFF, 0x55);
+        assert_eq!(mem.read_u8(0xEFFFF), 0x55);
+    }
+
+    #[test]
+    fn a_near_jump_counts_from_its_own_end() {
+        // Forward by one byte past the jump, and backward onto itself.
+        assert_eq!(jump_near(0x1000, 0x1004), [0xE9, 0x01, 0x00]);
+        assert_eq!(jump_near(0x1000, 0x1000), [0xE9, 0xFD, 0xFF]);
+    }
+
+    #[test]
+    fn the_bootstrap_routine_jumps_to_the_idle_loop() {
+        let mem = rom();
+
+        // From E6F2 the jump ends at E6F5, and E000 is 06F5h below that.
+        assert_eq!(byte(&mem, 0xE6F2), 0xE9);
+        assert_eq!(byte(&mem, 0xE6F3), 0x0B);
+        assert_eq!(byte(&mem, 0xE6F4), 0xF9);
+        // The idle loop: STI / HLT / JMP back to the STI.
+        let idle: Vec<u8> = (0..4).map(|i| byte(&mem, 0xE000 + i)).collect();
+        assert_eq!(idle, [0xFB, 0xF4, 0xEB, 0xFC]);
+    }
+
+    #[test]
+    fn unhandled_interrupts_get_the_dummy_routine() {
+        assert_eq!(routine(0x00), Some(0xFF53));
+        assert_eq!(routine(0x08), Some(0xFF53));
+        assert_eq!(routine(0x1C), Some(0xFF53));
+        assert_eq!(byte(&rom(), 0xFF53), 0xCF);
+    }
+
+    #[test]
+    fn table_pointers_and_the_operating_systems_interrupts_get_no_routine() {
+        assert_eq!(routine(0x1D), None);
+        assert_eq!(routine(0x1F), None);
+        assert_eq!(routine(0x20), None);
+        assert_eq!(routine(0xFF), None);
+    }
+}
