@@ -1,6 +1,7 @@
 //! The emulator: one complete machine.
 
 use crate::cpu::{Cpu, CpuModel, StepError};
+use crate::io::Ports;
 use crate::memory::Memory;
 
 /// How to build an [`Emulator`].
@@ -19,6 +20,7 @@ pub struct Config {
 pub struct Emulator {
     cpu: Cpu,
     mem: Memory,
+    ports: Ports,
 }
 
 impl Emulator {
@@ -27,6 +29,7 @@ impl Emulator {
         Self {
             cpu: Cpu::new(config.cpu_model),
             mem: Memory::new(),
+            ports: Ports::new(),
         }
     }
 
@@ -46,7 +49,7 @@ impl Emulator {
     /// If the instruction is one the interpreter does not handle yet, this
     /// returns an error and leaves the machine exactly as it was.
     pub fn step_instruction(&mut self) -> Result<(), StepError> {
-        self.cpu.step(&mut self.mem)
+        self.cpu.step_instruction(&mut self.mem, &mut self.ports)
     }
 
     /// The processor.
@@ -127,6 +130,19 @@ mod tests {
         assert_eq!(emu.step_instruction(), Ok(()));
         assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x2000);
         assert_eq!(emu.cpu().ip, 0x0010);
+    }
+
+    #[test]
+    fn the_processor_reaches_the_ports_through_the_machine() {
+        let mut emu = Emulator::new(Config::default());
+        // IN AL, 60h (E4 60) at the reset address.
+        emu.mem_mut().write_u8(0xFFFF0, 0xE4);
+        emu.mem_mut().write_u8(0xFFFF1, 0x60);
+        emu.cpu_mut().regs.set16(Reg16::AX, 0x1200);
+
+        assert_eq!(emu.step_instruction(), Ok(()));
+        // Nothing is plugged in, so the port reads as all ones.
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0x12FF);
     }
 
     #[test]
