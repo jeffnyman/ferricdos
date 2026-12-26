@@ -22,10 +22,13 @@ that compares the processor against tests recorded from a real chip, and
 it passes all of them. That includes the behavior Intel never documented:
 the unofficial opcodes, and the flags the manual calls undefined.
 
+The instructions the 80186 added are there too, for when the processor is
+set to be one. No hardware-recorded tests back those yet, so they rest on
+Intel's manual and on unit tests.
+
 What it cannot do yet is run a program you would recognize. There is a
 processor and a megabyte of memory, and nothing else: no interrupt
-controller, no timer, no keyboard, no screen, and no DOS. Those come next,
-along with the instructions the 80186 added.
+controller, no timer, no keyboard, no screen, and no DOS. Those come next.
 
 ## A clean-room implementation
 
