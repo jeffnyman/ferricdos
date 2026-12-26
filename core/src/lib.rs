@@ -5,6 +5,7 @@
 //! back the video and audio it produces.
 
 pub mod cpu;
+pub mod io;
 pub mod memory;
 
 mod emulator;

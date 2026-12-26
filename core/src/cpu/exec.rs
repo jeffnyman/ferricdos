@@ -11,6 +11,7 @@ use super::modrm::{Operand, Width};
 use super::shift::ShiftOp;
 use super::string::{Repeat, StringOp, StringOutcome};
 use super::{Cpu, CpuModel, Flags, Reg8, Reg16, SegReg};
+use crate::io::IoBus;
 use crate::memory::{Memory, physical_address};
 
 /// Why the processor could not execute an instruction.
@@ -46,7 +47,11 @@ impl Cpu {
     ///
     /// If the instruction cannot be executed, the processor is left as it
     /// was, with `IP` back at the start of the instruction.
-    pub(crate) fn step(&mut self, mem: &mut Memory) -> Result<(), StepError> {
+    pub(crate) fn step_instruction(
+        &mut self,
+        mem: &mut Memory,
+        io: &mut impl IoBus,
+    ) -> Result<(), StepError> {
         // A hold-off covers exactly one instruction: the one about to run.
         let held_off = std::mem::take(&mut self.hold_off);
 
@@ -63,7 +68,7 @@ impl Cpu {
         let trap = self.flags.contains(Flags::TF);
         let start_ip = self.ip;
 
-        match self.execute(mem) {
+        match self.execute(mem, io) {
             Ok(()) => {
                 if trap && !self.hold_off {
                     self.interrupt(mem, interrupt::SINGLE_STEP);
@@ -89,7 +94,7 @@ impl Cpu {
         self.hold_off = true;
     }
 
-    fn execute(&mut self, mem: &mut Memory) -> Result<(), StepError> {
+    fn execute(&mut self, mem: &mut Memory, io: &mut impl IoBus) -> Result<(), StepError> {
         // Prefixes come first, in any number and any order. If more than one
         // segment override is given, the last one is the one that counts.
         let start_ip = self.ip;
@@ -597,7 +602,25 @@ impl Cpu {
             // JCXZ jumps if CX is zero, without changing it.
             0xE3 => self.jump_short_if(mem, self.regs.get16(Reg16::CX) == 0),
 
-            // CALL a 16-bit displacement, pushing the address to return to.
+            // IN reads a port into AL or AX, and OUT writes AL or AX to a
+            // port. Bit 0 of the opcode chooses bytes or words. E4 to E7
+            // name the port in the next byte, which reaches only the first
+            // 256. EC to EF take it from DX, which reaches them all.
+            0xE4 | 0xE5 | 0xEC | 0xED => {
+                let port = self.fetch_port(mem, opcode);
+                match Width::from_opcode(opcode) {
+                    Width::Byte => self.regs.set8(Reg8::AL, io.read_u8(port)),
+                    Width::Word => self.regs.set16(Reg16::AX, io.read_u16(port)),
+                }
+            }
+            0xE6 | 0xE7 | 0xEE | 0xEF => {
+                let port = self.fetch_port(mem, opcode);
+                match Width::from_opcode(opcode) {
+                    Width::Byte => io.write_u8(port, self.regs.get8(Reg8::AL)),
+                    Width::Word => io.write_u16(port, self.regs.get16(Reg16::AX)),
+                }
+            }
+
             0xE8 => {
                 let displacement = self.fetch_u16(mem);
                 self.push16(mem, self.ip);
@@ -760,7 +783,22 @@ impl Cpu {
         Ok(())
     }
 
-    /// Pushes the far return address and transfers to another segment.
+    /// The port an `IN` or `OUT` names. Bit 3 of the opcode set means the
+    /// port is in DX. Clear means it is the next byte of the instruction.
+    fn fetch_port(&mut self, mem: &Memory, opcode: u8) -> u16 {
+        if opcode & 8 != 0 {
+            self.regs.get16(Reg16::DX)
+        } else {
+            u16::from(self.fetch_u8(mem))
+        }
+    }
+
+    /// Executes one instruction on a machine with nothing on its ports.
+    #[cfg(test)]
+    pub(super) fn step(&mut self, mem: &mut Memory) -> Result<(), StepError> {
+        self.step_instruction(mem, &mut crate::io::Ports::new())
+    }
+
     fn call_far(&mut self, mem: &mut Memory, segment: u16, offset: u16) {
         self.push16(mem, self.regs.seg(SegReg::CS));
         self.push16(mem, self.ip);
@@ -1841,6 +1879,123 @@ mod tests {
         // The 80186 goes back to the first prefix.
         let (_, resume) = resume_address_after_interrupting(&[0x2E, 0xF3], CpuModel::Intel80186);
         assert_eq!(resume, 0x0101);
+    }
+
+    /// A bus whose ports all read as a fixed value, and which keeps a
+    /// record of everything asked of it.
+    struct RecordingBus {
+        value: u8,
+        reads: Vec<u16>,
+        writes: Vec<(u16, u8)>,
+    }
+
+    impl RecordingBus {
+        fn reading(value: u8) -> Self {
+            Self {
+                value,
+                reads: Vec::new(),
+                writes: Vec::new(),
+            }
+        }
+    }
+
+    impl IoBus for RecordingBus {
+        fn read_u8(&mut self, port: u16) -> u8 {
+            self.reads.push(port);
+            self.value
+        }
+
+        fn write_u8(&mut self, port: u16, value: u8) {
+            self.writes.push((port, value));
+        }
+    }
+
+    #[test]
+    fn in_reads_a_byte_from_the_port_in_the_instruction() {
+        // IN AL, 60h (E4 60).
+        let (mut cpu, mut mem) = machine_with(&[0xE4, 0x60]);
+        let mut bus = RecordingBus::reading(0x1C);
+        cpu.regs.set16(Reg16::AX, 0x1200);
+        cpu.flags = Flags::CF | Flags::ZF;
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        // AH and the flags are not part of it.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x121C);
+        assert_eq!(cpu.flags, Flags::CF | Flags::ZF);
+        assert_eq!(cpu.ip, 0x0102);
+        assert_eq!(bus.reads, [0x0060]);
+        assert!(bus.writes.is_empty());
+    }
+
+    #[test]
+    fn in_reads_a_word_as_two_bytes_from_neighboring_ports() {
+        // IN AX, 60h (E5 60).
+        let (mut cpu, mut mem) = machine_with(&[0xE5, 0x60]);
+        let mut bus = RecordingBus::reading(0x1C);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1C1C);
+        assert_eq!(bus.reads, [0x0060, 0x0061]);
+    }
+
+    #[test]
+    fn in_can_take_the_port_from_dx() {
+        // IN AL, DX (EC), then IN AX, DX (ED).
+        let (mut cpu, mut mem) = machine_with(&[0xEC, 0xED]);
+        let mut bus = RecordingBus::reading(0x7E);
+        cpu.regs.set16(Reg16::DX, 0x03DA);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(cpu.regs.get8(Reg8::AL), 0x7E);
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x7E7E);
+
+        // DX reaches ports past the first 256, and is left alone.
+        assert_eq!(bus.reads, [0x03DA, 0x03DA, 0x03DB]);
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x03DA);
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn out_writes_a_byte_or_a_word_to_the_port_in_the_instruction() {
+        // OUT 43h, AL (E6 43), then OUT 40h, AX (E7 40).
+        let (mut cpu, mut mem) = machine_with(&[0xE6, 0x43, 0xE7, 0x40]);
+        let mut bus = RecordingBus::reading(0xFF);
+        cpu.regs.set16(Reg16::AX, 0x1234);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+
+        assert_eq!(bus.writes, [(0x0043, 0x34), (0x0040, 0x34), (0x0041, 0x12)]);
+        assert!(bus.reads.is_empty());
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1234);
+        assert_eq!(cpu.ip, 0x0104);
+    }
+
+    #[test]
+    fn out_can_take_the_port_from_dx() {
+        // OUT DX, AL (EE), then OUT DX, AX (EF).
+        let (mut cpu, mut mem) = machine_with(&[0xEE, 0xEF]);
+        let mut bus = RecordingBus::reading(0xFF);
+        cpu.regs.set16(Reg16::DX, 0x03D4);
+        cpu.regs.set16(Reg16::AX, 0x1234);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+
+        assert_eq!(bus.writes, [(0x03D4, 0x34), (0x03D4, 0x34), (0x03D5, 0x12)]);
+    }
+
+    #[test]
+    fn a_word_at_the_last_port_wraps_to_the_first() {
+        // OUT DX, AX (EF) with DX at FFFF.
+        let (mut cpu, mut mem) = machine_with(&[0xEF]);
+        let mut bus = RecordingBus::reading(0xFF);
+        cpu.regs.set16(Reg16::DX, 0xFFFF);
+        cpu.regs.set16(Reg16::AX, 0x1234);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(bus.writes, [(0xFFFF, 0x34), (0x0000, 0x12)]);
     }
 
     #[test]

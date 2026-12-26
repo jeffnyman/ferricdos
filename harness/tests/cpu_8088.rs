@@ -114,6 +114,12 @@ fn the_8088_matches_real_hardware() {
         failures.len(),
         failures.join("\n")
     );
+    // The 8088 is complete, so an instruction it cannot execute is one it
+    // used to be able to.
+    assert!(
+        skipped == 0,
+        "{skipped} tests hit an instruction that is not implemented"
+    );
     // If nothing ran at all, the runner is broken, not the processor.
     assert!(passed > 0, "no test could be executed");
 }
