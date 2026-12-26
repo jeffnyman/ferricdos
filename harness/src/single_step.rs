@@ -30,7 +30,10 @@ pub enum Outcome {
 /// came from. A mask clears the bits of a register that the real processor
 /// leaves undefined, so that those bits are not compared.
 pub fn run(test: &Test, file_masks: &RegisterValues, model: CpuModel) -> Outcome {
-    let mut emu = Emulator::new(Config { cpu_model: model });
+    let mut emu = Emulator::new(Config {
+        cpu_model: model,
+        ..Config::default()
+    });
 
     for register in Register::ALL {
         // The reader rejects tests that lack a starting register.

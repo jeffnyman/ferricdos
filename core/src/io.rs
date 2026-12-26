@@ -10,6 +10,7 @@
 //! IBM's Technical Reference for the Personal Computer.
 
 use crate::pic::Pic;
+use crate::pit::Pit;
 
 /// What the processor reads and writes ports through.
 ///
@@ -66,14 +67,31 @@ pub const UNCONNECTED: u8 = 0xFF;
 /// one after it.
 const PIC_BASE: u16 = 0x0020;
 
+/// The first of the timer's four ports.
+const PIT_BASE: u16 = 0x0040;
+
+/// How many cycles of the processor's clock make one pulse of the
+/// timer's.
+///
+/// A PC derives both from one 14.31818 MHz crystal. The processor gets a
+/// third of it, 4.77 MHz, and the timer a twelfth, 1.19 MHz.
+const CYCLES_PER_TIMER_PULSE: u64 = 4;
+
+/// The interrupt controller's request line that the timer's first
+/// counter is wired to.
+const TIMER_REQUEST_LINE: u8 = 0;
+
 /// The ports of one machine, and the devices behind them.
 ///
-/// So far there is one device, the interrupt controller. Every other
-/// port is unconnected: reads give [`UNCONNECTED`] and writes go nowhere.
-/// Devices will be added here as they are built.
+/// So far the devices are the interrupt controller and the timer. Every
+/// other port is unconnected: reads give [`UNCONNECTED`] and writes go
+/// nowhere. Devices will be added here as they are built.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ports {
     pic: Pic,
+    pit: Pit,
+    /// Cycles that have gone by without yet adding up to a timer pulse.
+    spare_cycles: u64,
 }
 
 impl Ports {
@@ -82,8 +100,27 @@ impl Ports {
         Self::default()
     }
 
+    /// Lets time pass for the devices: `cycles` cycles of the
+    /// processor's clock.
+    ///
+    /// The timer counts one pulse for every four cycles, and whatever is
+    /// left over is kept for the next call. After each pulse the output
+    /// of the timer's first counter is passed on to the interrupt
+    /// controller, which is how the system clock tick gets raised.
+    pub(crate) fn advance(&mut self, cycles: u64) {
+        let total = self.spare_cycles + cycles;
+        self.spare_cycles = total % CYCLES_PER_TIMER_PULSE;
+
+        // One pulse at a time, because an output can go low and come
+        // back within two pulses, and the interrupt controller has to
+        // see both edges.
+        for _ in 0..total / CYCLES_PER_TIMER_PULSE {
+            self.pit.tick(1);
+            self.pic.set_line(TIMER_REQUEST_LINE, self.pit.output(0));
+        }
+    }
+
     /// The interrupt controller, for a test to raise a request line on.
-    /// Devices will do that once there are some.
     #[cfg(test)]
     pub(crate) fn pic_mut(&mut self) -> &mut Pic {
         &mut self.pic
@@ -94,13 +131,16 @@ impl IoBus for Ports {
     fn read_u8(&mut self, port: u16) -> u8 {
         match port {
             PIC_BASE..=0x0021 => self.pic.read((port - PIC_BASE) as u8),
+            PIT_BASE..=0x0043 => self.pit.read((port - PIT_BASE) as u8),
             _ => UNCONNECTED,
         }
     }
 
     fn write_u8(&mut self, port: u16, value: u8) {
-        if let PIC_BASE..=0x0021 = port {
-            self.pic.write((port - PIC_BASE) as u8, value);
+        match port {
+            PIC_BASE..=0x0021 => self.pic.write((port - PIC_BASE) as u8, value),
+            PIT_BASE..=0x0043 => self.pit.write((port - PIT_BASE) as u8, value),
+            _ => {}
         }
     }
 }
@@ -216,6 +256,91 @@ mod tests {
 
         assert!(ports.interrupt_pending());
         assert_eq!(ports.acknowledge(), 0x09);
+        assert!(!ports.interrupt_pending());
+    }
+
+    /// Sets the interrupt controller up as a PC's BIOS does.
+    fn set_up_interrupt_controller(ports: &mut Ports) {
+        ports.write_u8(0x20, 0x13);
+        ports.write_u8(0x21, 0x08);
+        ports.write_u8(0x21, 0x09);
+    }
+
+    #[test]
+    fn the_timer_is_at_ports_40_to_43() {
+        let mut ports = Ports::new();
+        // Counter 0 in mode 2 with a count of 1234h.
+        ports.write_u8(0x43, 0x34);
+        ports.write_u8(0x40, 0x34);
+        ports.write_u8(0x40, 0x12);
+        ports.advance(4);
+
+        assert_eq!(ports.read_u8(0x40), 0x34);
+        assert_eq!(ports.read_u8(0x40), 0x12);
+        // Counter 2 has not been set up, and the control port and the
+        // ports on either side give nothing.
+        assert_eq!(ports.read_u8(0x42), 0x00);
+        assert_eq!(ports.read_u8(0x43), 0xFF);
+        assert_eq!(ports.read_u8(0x3F), 0xFF);
+        assert_eq!(ports.read_u8(0x44), 0xFF);
+    }
+
+    #[test]
+    fn the_timer_counts_one_pulse_for_every_four_cycles() {
+        let mut ports = Ports::new();
+        // Counter 0 in mode 0 with a count of 100.
+        ports.write_u8(0x43, 0x10);
+        ports.write_u8(0x40, 100);
+
+        // Four cycles for the pulse that loads the count.
+        ports.advance(4);
+        assert_eq!(ports.read_u8(0x40), 100);
+
+        // Cycles that do not make up a whole pulse are carried over.
+        ports.advance(3);
+        assert_eq!(ports.read_u8(0x40), 100);
+        ports.advance(3);
+        assert_eq!(ports.read_u8(0x40), 99);
+        ports.advance(2);
+        assert_eq!(ports.read_u8(0x40), 98);
+
+        ports.advance(40);
+        assert_eq!(ports.read_u8(0x40), 88);
+    }
+
+    #[test]
+    fn the_timers_first_counter_raises_request_line_0() {
+        let mut ports = Ports::new();
+        set_up_interrupt_controller(&mut ports);
+        // Counter 0 in mode 2 with a count of 3: low for one pulse in
+        // three, and each return to high is a request.
+        ports.write_u8(0x43, 0x14);
+        ports.write_u8(0x40, 3);
+
+        // The output starts high, and the first pulse passes that on.
+        ports.advance(4);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x08);
+        ports.write_u8(0x20, 0x20);
+        assert!(!ports.interrupt_pending());
+
+        // Two more pulses bring the output low, and the next brings it
+        // back, even when all of that goes by in one call.
+        ports.advance(12);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x08);
+    }
+
+    #[test]
+    fn the_other_counters_raise_nothing() {
+        let mut ports = Ports::new();
+        set_up_interrupt_controller(&mut ports);
+        // Counter 1 in mode 2 with a count of 3.
+        ports.write_u8(0x43, 0x54);
+        ports.write_u8(0x41, 3);
+
+        ports.advance(400);
+
         assert!(!ports.interrupt_pending());
     }
 
