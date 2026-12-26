@@ -46,7 +46,9 @@ impl Emulator {
     /// Resets the processor, as the reset button on a PC would.
     ///
     /// Memory keeps its contents, as it does on real hardware. The cycle
-    /// count carries on too, since a reset does not turn time back.
+    /// count carries on too, since a reset does not turn time back. The
+    /// interrupt controller is not touched either: the chip has no reset
+    /// input, and starts over only when a program sets it up again.
     pub fn reset(&mut self) {
         self.cpu.reset();
     }
@@ -122,6 +124,7 @@ impl Emulator {
 mod tests {
     use super::*;
     use crate::cpu::{Flags, Reg16, SegReg};
+    use crate::io::IoBus;
 
     #[test]
     fn a_new_machine_is_reset_with_empty_memory() {
@@ -170,10 +173,47 @@ mod tests {
         emu.mem_mut().write_u16(0x00020, 0x0010);
         emu.mem_mut().write_u16(0x00022, 0x2000);
         emu.cpu_mut().flags = Flags::IF;
-        emu.cpu_mut().request_interrupt(0x08);
+        set_up_interrupt_controller(&mut emu);
+        emu.ports.pic_mut().set_line(0, true);
 
         assert_eq!(emu.step_instruction(), Ok(()));
         assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x2000);
+        assert_eq!(emu.cpu().ip, 0x0010);
+    }
+
+    #[test]
+    fn a_program_can_mask_and_end_interrupts_through_the_ports() {
+        // MOV AL, 01h / OUT 21h, AL masks line 0. Then MOV AL, 00h /
+        // OUT 21h, AL unmasks it again.
+        let mut emu = machine_running(&[0xB0, 0x01, 0xE6, 0x21, 0xB0, 0x00, 0xE6, 0x21]);
+        // Interrupt 8 leads to 2000:0010, which holds MOV AL, 20h /
+        // OUT 20h, AL: the end-of-interrupt command.
+        emu.mem_mut().write_u16(0x00020, 0x0010);
+        emu.mem_mut().write_u16(0x00022, 0x2000);
+        emu.mem_mut().load(0x20010, &[0xB0, 0x20, 0xE6, 0x20]);
+        emu.cpu_mut().flags = Flags::IF;
+        set_up_interrupt_controller(&mut emu);
+
+        // Mask the line, and a request on it has to wait.
+        assert_eq!(emu.step_cycles(2), Ok(2));
+        emu.ports.pic_mut().set_line(0, true);
+        assert_eq!(emu.step_cycles(2), Ok(2));
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xFFFF);
+
+        // Unmasked, it is taken before the next instruction.
+        assert_eq!(emu.step_instruction(), Ok(()));
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x2000);
+
+        // Until the routine ends the interrupt, a second request on the
+        // same line is held back, even with interrupts enabled.
+        emu.ports.pic_mut().set_line(0, false);
+        emu.ports.pic_mut().set_line(0, true);
+        emu.cpu_mut().flags = Flags::IF;
+        assert_eq!(emu.step_cycles(2), Ok(2));
+        assert_eq!(emu.cpu().ip, 0x0014);
+
+        // After that it goes through.
+        assert_eq!(emu.step_instruction(), Ok(()));
         assert_eq!(emu.cpu().ip, 0x0010);
     }
 
@@ -188,6 +228,14 @@ mod tests {
         assert_eq!(emu.step_instruction(), Ok(()));
         // Nothing is plugged in, so the port reads as all ones.
         assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0x12FF);
+    }
+
+    /// Sets the interrupt controller up as a PC's BIOS does, so that
+    /// request line 0 leads to interrupt 8.
+    fn set_up_interrupt_controller(emu: &mut Emulator) {
+        emu.ports.write_u8(0x20, 0x13);
+        emu.ports.write_u8(0x21, 0x08);
+        emu.ports.write_u8(0x21, 0x09);
     }
 
     /// A machine about to run `code` at the reset address.
@@ -250,8 +298,10 @@ mod tests {
         emu.mem_mut().load(0x20010, &[0x40; 4]);
         emu.cpu_mut().flags = Flags::IF;
 
+        set_up_interrupt_controller(&mut emu);
+
         assert_eq!(emu.step_cycles(3), Ok(3));
-        emu.cpu_mut().request_interrupt(0x08);
+        emu.ports.pic_mut().set_line(0, true);
         // One cycle to accept the interrupt, then two instructions.
         assert_eq!(emu.step_cycles(3), Ok(3));
         assert_eq!(emu.cpu().regs.get16(Reg16::AX), 2);

@@ -11,7 +11,7 @@ use super::modrm::{Operand, Width};
 use super::shift::ShiftOp;
 use super::string::{Repeat, StringOp, StringOutcome};
 use super::{Cpu, CpuModel, Flags, Reg8, Reg16, SegReg};
-use crate::io::IoBus;
+use crate::io::{InterruptLine, IoBus};
 use crate::memory::{Memory, physical_address};
 
 /// Why the processor could not execute an instruction.
@@ -62,12 +62,12 @@ impl Cpu {
     pub(crate) fn step_instruction(
         &mut self,
         mem: &mut Memory,
-        io: &mut impl IoBus,
+        io: &mut (impl IoBus + InterruptLine),
     ) -> Result<(), StepError> {
         // A hold-off covers exactly one instruction: the one about to run.
         let held_off = std::mem::take(&mut self.hold_off);
 
-        if !held_off && self.accept_interrupt_request(mem) {
+        if !held_off && self.accept_interrupt_request(mem, io) {
             return Ok(());
         }
         if self.halted {
@@ -106,7 +106,11 @@ impl Cpu {
         self.hold_off = true;
     }
 
-    fn execute(&mut self, mem: &mut Memory, io: &mut impl IoBus) -> Result<(), StepError> {
+    fn execute(
+        &mut self,
+        mem: &mut Memory,
+        io: &mut (impl IoBus + InterruptLine),
+    ) -> Result<(), StepError> {
         // Prefixes come first, in any number and any order. If more than one
         // segment override is given, the last one is the one that counts.
         let start_ip = self.ip;
@@ -871,7 +875,7 @@ impl Cpu {
     fn string_instruction(
         &mut self,
         mem: &mut Memory,
-        io: &mut impl IoBus,
+        io: &mut (impl IoBus + InterruptLine),
         opcode: u8,
         data_segment: SegReg,
         repeat: Option<Repeat>,
@@ -1008,6 +1012,7 @@ impl Cpu {
 mod tests {
     use super::*;
     use crate::cpu::CpuModel;
+    use crate::io::RequestLine;
 
     /// A processor about to execute `code` at `1000:0100`.
     fn machine_with(code: &[u8]) -> (Cpu, Memory) {
@@ -1951,14 +1956,15 @@ mod tests {
         code.extend(prefixes);
         code.push(0xA4);
         let (mut cpu, mut mem) = machine_with_strings(&code);
+        let mut line = RequestLine::default();
         cpu.model = model;
         set_vector(&mut mem, 0x08, 0xF000, 0x0800);
         cpu.regs.set16(Reg16::CX, 3);
-        cpu.request_interrupt(0x08);
+        line.request = Some(0x08);
 
         // STI, then one element of the repeat, then the interrupt.
         for _ in 0..3 {
-            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         }
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.regs.get16(Reg16::CX), 2);
@@ -2019,6 +2025,17 @@ mod tests {
 
         fn write_u8(&mut self, port: u16, value: u8) {
             self.writes.push((port, value));
+        }
+    }
+
+    /// It never asks for an interrupt.
+    impl InterruptLine for RecordingBus {
+        fn interrupt_pending(&self) -> bool {
+            false
+        }
+
+        fn acknowledge(&mut self) -> u8 {
+            0xFF
         }
     }
 
@@ -2602,19 +2619,20 @@ mod tests {
     fn hlt_stops_the_processor_until_an_interrupt_arrives() {
         // HLT, then a NOP that must not run while halted.
         let (mut cpu, mut mem) = machine_with_stack(&[0xF4, 0x90]);
+        let mut line = RequestLine::default();
         set_vector(&mut mem, 0x08, 0xF000, 0x0800);
         cpu.flags = Flags::IF;
 
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert!(cpu.is_halted());
         assert_eq!(cpu.ip, 0x0101);
 
         let halted = cpu.clone();
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert_eq!(cpu, halted);
 
-        cpu.request_interrupt(0x08);
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        line.request = Some(0x08);
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert!(!cpu.is_halted());
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.ip, 0x0800);
@@ -2626,15 +2644,16 @@ mod tests {
     #[test]
     fn a_halted_processor_with_interrupts_off_only_wakes_for_an_nmi() {
         let (mut cpu, mut mem) = machine_with_stack(&[0xF4]);
+        let mut line = RequestLine::default();
         set_vector(&mut mem, 2, 0xF000, 0x0200);
 
-        assert_eq!(cpu.step(&mut mem), Ok(()));
-        cpu.request_interrupt(0x08);
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
+        line.request = Some(0x08);
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert!(cpu.is_halted());
 
         cpu.request_nmi();
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert!(!cpu.is_halted());
         assert_eq!(cpu.ip, 0x0200);
     }
@@ -2643,23 +2662,24 @@ mod tests {
     fn an_interrupt_request_is_accepted_between_instructions() {
         // Two NOPs, with the request arriving after the first.
         let (mut cpu, mut mem) = machine_with_stack(&[0x90, 0x90]);
+        let mut line = RequestLine::default();
         set_vector(&mut mem, 0x08, 0xF000, 0x0800);
         mem.write_u8(0xF0800, 0xCF);
         cpu.flags = Flags::IF;
 
-        assert_eq!(cpu.step(&mut mem), Ok(()));
-        cpu.request_interrupt(0x08);
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
+        line.request = Some(0x08);
 
         // Entering the routine is a step of its own.
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.ip, 0x0800);
 
         // IRET, then the second NOP.
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
         assert_eq!(cpu.ip, 0x0101);
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert_eq!(cpu.ip, 0x0102);
     }
 
@@ -2667,16 +2687,17 @@ mod tests {
     fn sti_lets_one_more_instruction_run_before_an_interrupt() {
         // STI, NOP, NOP, with a request already waiting.
         let (mut cpu, mut mem) = machine_with_stack(&[0xFB, 0x90, 0x90]);
+        let mut line = RequestLine::default();
         set_vector(&mut mem, 0x08, 0xF000, 0x0800);
-        cpu.request_interrupt(0x08);
+        line.request = Some(0x08);
 
-        assert_eq!(cpu.step(&mut mem), Ok(()));
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         // The first NOP ran even though interrupts were already enabled.
         assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
         assert_eq!(cpu.ip, 0x0102);
 
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.ip, 0x0800);
     }
@@ -2684,12 +2705,13 @@ mod tests {
     #[test]
     fn sti_with_interrupts_already_on_holds_nothing_off() {
         let (mut cpu, mut mem) = machine_with_stack(&[0xFB, 0x90]);
+        let mut line = RequestLine::default();
         set_vector(&mut mem, 0x08, 0xF000, 0x0800);
         cpu.flags = Flags::IF;
 
-        assert_eq!(cpu.step(&mut mem), Ok(()));
-        cpu.request_interrupt(0x08);
-        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
+        line.request = Some(0x08);
+        assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
         assert_eq!(cpu.ip, 0x0800);
     }
 
@@ -2700,22 +2722,23 @@ mod tests {
             let mut code = load.to_vec();
             code.extend([0xBC, 0x00, 0x02, 0x90]);
             let (mut cpu, mut mem) = machine_with_stack(&code);
+            let mut line = RequestLine::default();
             set_vector(&mut mem, 0x08, 0xF000, 0x0800);
             cpu.flags = Flags::IF;
             cpu.regs.set16(Reg16::AX, 0x5000);
             mem.write_u16(0x40100, 0x5000);
 
-            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
             assert_eq!(cpu.regs.seg(SegReg::SS), 0x5000);
 
             // A request that arrives now has to wait while SP is loaded.
-            cpu.request_interrupt(0x08);
-            assert_eq!(cpu.step(&mut mem), Ok(()));
+            line.request = Some(0x08);
+            assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
             assert_eq!(cpu.regs.get16(Reg16::SP), 0x0200);
             assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
 
             // Then it lands on the new stack.
-            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.step_instruction(&mut mem, &mut line), Ok(()));
             assert_eq!(cpu.ip, 0x0800, "{load:02X?}");
             assert_eq!(cpu.regs.get16(Reg16::SP), 0x01FA);
             assert_eq!(mem.read_u16(0x501FC), 0x1000);
