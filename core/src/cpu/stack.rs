@@ -23,6 +23,79 @@ impl Cpu {
         self.regs.set16(Reg16::SP, sp.wrapping_add(2));
         value
     }
+
+    /// Pushes all eight 16-bit registers, as the 80186's `PUSHA` does.
+    ///
+    /// They go on in encoding order: AX, CX, DX, BX, SP, BP, SI, DI. The
+    /// value stored for SP is the one it had before the first push.
+    pub(super) fn push_all(&mut self, mem: &mut Memory) {
+        let original_sp = self.regs.get16(Reg16::SP);
+        for encoding in 0..8 {
+            let register = Reg16::from_encoding(encoding);
+            let value = if register == Reg16::SP {
+                original_sp
+            } else {
+                self.regs.get16(register)
+            };
+            self.push16(mem, value);
+        }
+    }
+
+    /// Pops what `PUSHA` pushed, as the 80186's `POPA` does.
+    ///
+    /// The word stored for SP is skipped, not loaded. SP ends up where
+    /// popping eight words leaves it.
+    pub(super) fn pop_all(&mut self, mem: &Memory) {
+        for encoding in (0..8).rev() {
+            let register = Reg16::from_encoding(encoding);
+            let value = self.pop16(mem);
+            if register != Reg16::SP {
+                self.regs.set16(register, value);
+            }
+        }
+    }
+
+    /// Sets up a procedure's stack frame, as the 80186's `ENTER` does.
+    ///
+    /// The caller's BP is pushed and BP is pointed at it, which makes it
+    /// the new frame pointer. Then SP is lowered by `size` to leave room
+    /// for local variables.
+    ///
+    /// `level` is for languages that nest one procedure inside another,
+    /// where the inner one may use the outer one's variables. Only its
+    /// low five bits count. When it is not zero, the frame also gets a
+    /// copy of the frame pointers of the enclosing procedures, taken from
+    /// the caller's frame, followed by its own.
+    pub(super) fn enter(&mut self, mem: &mut Memory, size: u16, level: u8) {
+        let level = level & 0x1F;
+
+        self.push16(mem, self.regs.get16(Reg16::BP));
+        let frame = self.regs.get16(Reg16::SP);
+
+        if level > 0 {
+            for _ in 1..level {
+                let bp = self.regs.get16(Reg16::BP).wrapping_sub(2);
+                self.regs.set16(Reg16::BP, bp);
+                let pointer = self.read_mem16(mem, SegReg::SS, bp);
+                self.push16(mem, pointer);
+            }
+            self.push16(mem, frame);
+        }
+
+        self.regs.set16(Reg16::BP, frame);
+        let sp = self.regs.get16(Reg16::SP).wrapping_sub(size);
+        self.regs.set16(Reg16::SP, sp);
+    }
+
+    /// Takes down the frame `ENTER` set up, as the 80186's `LEAVE` does.
+    ///
+    /// SP goes back to the frame pointer, which discards the local
+    /// variables, and the caller's BP is popped.
+    pub(super) fn leave(&mut self, mem: &Memory) {
+        self.regs.set16(Reg16::SP, self.regs.get16(Reg16::BP));
+        let bp = self.pop16(mem);
+        self.regs.set16(Reg16::BP, bp);
+    }
 }
 
 #[cfg(test)]

@@ -32,6 +32,10 @@ pub(super) const BREAKPOINT: u8 = 3;
 /// The interrupt `INTO` raises when the overflow flag is set.
 pub(super) const OVERFLOW: u8 = 4;
 
+/// The interrupt the 80186's `BOUND` raises when an array index is
+/// outside its limits.
+pub(super) const BOUND_RANGE: u8 = 5;
+
 impl Cpu {
     /// Asks the processor for a maskable interrupt with the given number.
     ///
