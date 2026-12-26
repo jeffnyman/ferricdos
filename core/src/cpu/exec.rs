@@ -177,6 +177,13 @@ impl Cpu {
                 self.hold_off_interrupts();
             }
 
+            // The adjustments that repair AL after decimal arithmetic. They
+            // sit in the gaps the arithmetic block leaves.
+            0x27 => self.decimal_adjust_after_add(),
+            0x2F => self.decimal_adjust_after_subtract(),
+            0x37 => self.ascii_adjust_after_add(),
+            0x3F => self.ascii_adjust_after_subtract(),
+
             // INC and DEC on a 16-bit register, named by the low three bits.
             0x40..=0x47 => {
                 let register = Reg16::from_encoding(opcode);
@@ -521,6 +528,36 @@ impl Cpu {
                 self.write_operand(mem, width, modrm.operand, result);
             }
 
+            // AAM splits the binary number in AL into two decimal digits,
+            // the tens in AH and the ones in AL. It is a division of AL by
+            // the base in its second byte, and like any division it raises
+            // the divide error when that is zero.
+            0xD4 => {
+                let base = self.fetch_u8(mem);
+                let ax = self.regs.get16(Reg16::AX);
+                // Borrow AX for the division, with AL alone as the
+                // dividend, then put the answers where AAM wants them, the
+                // other way around from DIV.
+                self.regs.set16(Reg16::AX, ax & 0x00FF);
+                if self
+                    .divide(Width::Byte, u16::from(base), false, false)
+                    .is_ok()
+                {
+                    let quotient = self.regs.get8(Reg8::AL);
+                    let remainder = self.regs.get8(Reg8::AH);
+                    self.regs.set8(Reg8::AH, quotient);
+                    self.regs.set8(Reg8::AL, remainder);
+                    self.alu(AluOp::Or, Width::Byte, u16::from(remainder), 0);
+                } else {
+                    self.regs.set16(Reg16::AX, ax);
+                    self.interrupt(mem, interrupt::DIVIDE_ERROR);
+                }
+            }
+            // AAD is the reverse: two digits into one binary number.
+            0xD5 => {
+                let base = self.fetch_u8(mem);
+                self.ascii_adjust_before_divide(base);
+            }
             // D6 is not documented. On the 8088 it fills AL with the carry
             // flag: FF if it is set, 00 if not. It has picked up the name
             // SALC.
@@ -2506,18 +2543,22 @@ mod tests {
     }
 
     #[test]
-    fn opcodes_between_the_arithmetic_blocks_are_not_arithmetic() {
-        // 27, 2F, 37, and 3F sit in the same range but are decimal and ASCII
-        // adjustment instructions.
-        for opcode in [0x27, 0x2F, 0x37, 0x3F] {
-            let (mut cpu, mut mem) = machine_with(&[opcode, 0xC0]);
-            let before = cpu.clone();
+    fn the_adjustments_sit_in_the_gaps_of_the_arithmetic_block() {
+        // DAA, DAS, AAA, and AAS, each fixing up AL = 0Ah.
+        let cases = [
+            (0x27, 0x0010),
+            (0x2F, 0x0004),
+            (0x37, 0x0100),
+            (0x3F, 0xFF04),
+        ];
+        for (opcode, ax) in cases {
+            let (mut cpu, mut mem) = machine_with(&[opcode]);
+            cpu.regs.set16(Reg16::AX, 0x000A);
 
-            assert_eq!(
-                cpu.step(&mut mem),
-                Err(StepError::UnimplementedOpcode(opcode))
-            );
-            assert_eq!(cpu, before);
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::AX), ax, "{opcode:02X}");
+            // Each is a single byte with no operand.
+            assert_eq!(cpu.ip, 0x0101);
         }
     }
 
@@ -2663,6 +2704,56 @@ mod tests {
 
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.regs.get8(Reg8::AL), 0x99);
+    }
+
+    #[test]
+    fn aam_splits_al_into_two_decimal_digits() {
+        // AAM (D4 0A) on 42.
+        let (mut cpu, mut mem) = machine_with(&[0xD4, 0x0A]);
+        cpu.regs.set16(Reg16::AX, 0xFF00 | 42);
+        cpu.flags = Flags::CF | Flags::OF | Flags::AF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0402);
+        // The flags describe AL, and the 8088 clears the rest.
+        assert_eq!(cpu.flags, Flags::empty());
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn aam_uses_whatever_base_it_is_given() {
+        // D4 10 splits AL into its two hexadecimal digits.
+        let (mut cpu, mut mem) = machine_with(&[0xD4, 0x10]);
+        cpu.regs.set16(Reg16::AX, 0x00A7);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0A07);
+    }
+
+    #[test]
+    fn aam_with_a_base_of_zero_raises_the_divide_error() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0xD4, 0x00]);
+        set_vector(&mut mem, 0, 0xF000, 0x0D00);
+        cpu.regs.set16(Reg16::AX, 0x1234);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0D00);
+        // AX is as it was, AH included.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1234);
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0102);
+    }
+
+    #[test]
+    fn aad_reads_its_base_from_the_second_byte() {
+        // AAD (D5 0A) on the digits 4 and 2.
+        let (mut cpu, mut mem) = machine_with(&[0xD5, 0x0A]);
+        cpu.regs.set16(Reg16::AX, 0x0402);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 42);
+        assert_eq!(cpu.ip, 0x0102);
     }
 
     #[test]
