@@ -27,8 +27,8 @@ set to be one. No hardware-recorded tests back those yet, so they rest on
 Intel's manual and on unit tests.
 
 What it cannot do yet is run a program you would recognize. There is a
-processor, a megabyte of memory, an interrupt controller, and a timer.
-There is no keyboard, no screen, and no DOS. Those come next.
+processor, a megabyte of memory, an interrupt controller, a timer, and a
+keyboard. There is no screen and no DOS. Those come next.
 
 ## A clean-room implementation
 

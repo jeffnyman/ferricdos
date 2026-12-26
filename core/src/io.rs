@@ -9,8 +9,10 @@
 //! Where each device sits among the ports follows the I/O address map in
 //! IBM's Technical Reference for the Personal Computer.
 
+use crate::keyboard::Keyboard;
 use crate::pic::Pic;
 use crate::pit::Pit;
+use crate::ppi::Ppi;
 
 /// What the processor reads and writes ports through.
 ///
@@ -77,19 +79,35 @@ const PIT_BASE: u16 = 0x0040;
 /// third of it, 4.77 MHz, and the timer a twelfth, 1.19 MHz.
 const CYCLES_PER_TIMER_PULSE: u64 = 4;
 
+/// The first of the peripheral interface's four ports.
+const PPI_BASE: u16 = 0x0060;
+
 /// The interrupt controller's request line that the timer's first
 /// counter is wired to.
 const TIMER_REQUEST_LINE: u8 = 0;
 
+/// The interrupt controller's request line that the keyboard's byte
+/// arriving is wired to.
+const KEYBOARD_REQUEST_LINE: u8 = 1;
+
+/// The counter of the timer that the peripheral interface gates and
+/// listens to. It is the one that makes the speaker's tone.
+const SPEAKER_COUNTER: usize = 2;
+
 /// The ports of one machine, and the devices behind them.
 ///
-/// So far the devices are the interrupt controller and the timer. Every
-/// other port is unconnected: reads give [`UNCONNECTED`] and writes go
-/// nowhere. Devices will be added here as they are built.
+/// So far the devices are the interrupt controller, the timer, and the
+/// peripheral interface with the keyboard behind it. Every other port is
+/// unconnected: reads give [`UNCONNECTED`] and writes go nowhere. Devices
+/// will be added here as they are built.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ports {
     pic: Pic,
     pit: Pit,
+    ppi: Ppi,
+    /// Not behind any port: the keyboard is on the end of a cable, and
+    /// the machine only sees what it sends to the peripheral interface.
+    keyboard: Keyboard,
     /// Cycles that have gone by without yet adding up to a timer pulse.
     spare_cycles: u64,
 }
@@ -107,6 +125,10 @@ impl Ports {
     /// left over is kept for the next call. After each pulse the output
     /// of the timer's first counter is passed on to the interrupt
     /// controller, which is how the system clock tick gets raised.
+    ///
+    /// The keyboard gets its chance here as well. If it has a byte and
+    /// the peripheral interface is ready for one, the byte goes across
+    /// and the keyboard's interrupt request is raised.
     pub(crate) fn advance(&mut self, cycles: u64) {
         let total = self.spare_cycles + cycles;
         self.spare_cycles = total % CYCLES_PER_TIMER_PULSE;
@@ -118,6 +140,37 @@ impl Ports {
             self.pit.tick(1);
             self.pic.set_line(TIMER_REQUEST_LINE, self.pit.output(0));
         }
+
+        if self.ppi.ready_for_byte()
+            && let Some(byte) = self.keyboard.next_byte()
+        {
+            self.ppi.receive(byte);
+        }
+        self.pic
+            .set_line(KEYBOARD_REQUEST_LINE, self.ppi.interrupt_request());
+    }
+
+    /// Reports that a key went down or came up. See
+    /// [`Keyboard::key_event`].
+    pub(crate) fn key_event(&mut self, scan_code: u8, pressed: bool) {
+        self.keyboard.key_event(scan_code, pressed);
+    }
+
+    /// Writes one of the peripheral interface's ports, and carries the
+    /// result along the wires that leave the chip.
+    fn write_ppi(&mut self, offset: u8, value: u8) {
+        let clock_was_held = self.ppi.keyboard_clock_held();
+        self.ppi.write(offset, value);
+
+        // The keyboard resets when its clock is let go after being held
+        // low. A real one wants it held for 20 milliseconds. This one
+        // does not time it.
+        if clock_was_held && !self.ppi.keyboard_clock_held() {
+            self.keyboard.reset();
+        }
+        self.pit.set_gate(SPEAKER_COUNTER, self.ppi.timer_2_gate());
+        self.pic
+            .set_line(KEYBOARD_REQUEST_LINE, self.ppi.interrupt_request());
     }
 
     /// The interrupt controller, for a test to raise a request line on.
@@ -132,6 +185,10 @@ impl IoBus for Ports {
         match port {
             PIC_BASE..=0x0021 => self.pic.read((port - PIC_BASE) as u8),
             PIT_BASE..=0x0043 => self.pit.read((port - PIT_BASE) as u8),
+            PPI_BASE..=0x0063 => {
+                let timer_output = self.pit.output(SPEAKER_COUNTER);
+                self.ppi.read((port - PPI_BASE) as u8, timer_output)
+            }
             _ => UNCONNECTED,
         }
     }
@@ -140,6 +197,7 @@ impl IoBus for Ports {
         match port {
             PIC_BASE..=0x0021 => self.pic.write((port - PIC_BASE) as u8, value),
             PIT_BASE..=0x0043 => self.pit.write((port - PIT_BASE) as u8, value),
+            PPI_BASE..=0x0063 => self.write_ppi((port - PPI_BASE) as u8, value),
             _ => {}
         }
     }
@@ -220,11 +278,11 @@ mod tests {
     #[test]
     fn writing_to_an_unconnected_port_changes_nothing() {
         let mut ports = Ports::new();
-        ports.write_u8(0x0060, 0x12);
-        ports.write_u16(0x0060, 0x3456);
+        ports.write_u8(0x0080, 0x12);
+        ports.write_u16(0x0080, 0x3456);
 
         assert_eq!(ports, Ports::new());
-        assert_eq!(ports.read_u8(0x0060), 0xFF);
+        assert_eq!(ports.read_u8(0x0080), 0xFF);
     }
 
     #[test]
@@ -342,6 +400,148 @@ mod tests {
         ports.advance(400);
 
         assert!(!ports.interrupt_pending());
+    }
+
+    /// Clears the keyboard's byte the way a program does, by raising
+    /// bit 7 of port 61h and lowering it again.
+    fn clear_keyboard_byte(ports: &mut Ports) {
+        ports.write_u8(0x61, 0xC0);
+        ports.write_u8(0x61, 0x40);
+    }
+
+    /// Ports with the interrupt controller set up, the keyboard's clock
+    /// released, and the AAh that the release makes the keyboard send
+    /// already read and cleared.
+    fn ports_with_keyboard() -> Ports {
+        let mut ports = Ports::new();
+        set_up_interrupt_controller(&mut ports);
+        ports.write_u8(0x61, 0x40);
+        ports.advance(1);
+        clear_keyboard_byte(&mut ports);
+        ports.acknowledge();
+        ports.write_u8(0x20, 0x20);
+        ports
+    }
+
+    #[test]
+    fn the_peripheral_interface_is_at_ports_60_to_63() {
+        let mut ports = Ports::new();
+        ports.write_u8(0x61, 0x0C);
+
+        assert_eq!(ports.read_u8(0x60), 0x00);
+        assert_eq!(ports.read_u8(0x61), 0x0C);
+        assert_eq!(ports.read_u8(0x62), 0x00);
+        assert_eq!(ports.read_u8(0x63), 0xFF);
+        // The ports on either side are still unconnected.
+        assert_eq!(ports.read_u8(0x5F), 0xFF);
+        assert_eq!(ports.read_u8(0x64), 0xFF);
+    }
+
+    #[test]
+    fn releasing_the_keyboards_clock_resets_the_keyboard() {
+        let mut ports = Ports::new();
+        set_up_interrupt_controller(&mut ports);
+        // A key pressed before the reset is forgotten by it.
+        ports.key_event(0x1E, true);
+
+        ports.write_u8(0x61, 0x40);
+        ports.advance(1);
+
+        assert_eq!(ports.read_u8(0x60), 0xAA);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x09);
+
+        clear_keyboard_byte(&mut ports);
+        ports.advance(1);
+        assert_eq!(ports.read_u8(0x60), 0x00);
+    }
+
+    #[test]
+    fn a_key_press_reads_on_port_60_and_raises_request_line_1() {
+        let mut ports = ports_with_keyboard();
+        ports.key_event(0x1E, true);
+        // Nothing crosses the cable until time passes.
+        assert_eq!(ports.read_u8(0x60), 0x00);
+        assert!(!ports.interrupt_pending());
+
+        ports.advance(1);
+
+        assert_eq!(ports.read_u8(0x60), 0x1E);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x09);
+    }
+
+    #[test]
+    fn the_next_byte_waits_until_the_first_is_cleared() {
+        let mut ports = ports_with_keyboard();
+        ports.key_event(0x1E, true);
+        ports.key_event(0x1E, false);
+
+        ports.advance(100);
+        assert_eq!(ports.read_u8(0x60), 0x1E);
+        assert_eq!(ports.acknowledge(), 0x09);
+        ports.write_u8(0x20, 0x20);
+
+        // Clearing the byte drops the request at once.
+        ports.write_u8(0x61, 0xC0);
+        assert_eq!(ports.read_u8(0x60), 0x00);
+        ports.advance(100);
+        assert!(!ports.interrupt_pending());
+
+        // With the clear line let go, the second byte comes across and
+        // makes a request of its own.
+        ports.write_u8(0x61, 0x40);
+        ports.advance(1);
+        assert_eq!(ports.read_u8(0x60), 0x9E);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x09);
+    }
+
+    #[test]
+    fn a_held_clock_keeps_the_keyboard_from_sending() {
+        let mut ports = Ports::new();
+        set_up_interrupt_controller(&mut ports);
+        ports.key_event(0x1E, true);
+
+        ports.advance(100);
+
+        assert_eq!(ports.read_u8(0x60), 0x00);
+        assert!(!ports.interrupt_pending());
+    }
+
+    #[test]
+    fn port_61_bit_0_gates_the_timers_third_counter() {
+        let mut ports = Ports::new();
+        // Counter 2 in mode 0 with a count of 100. The gate starts low,
+        // so after the count is loaded it does not move.
+        ports.write_u8(0x43, 0x90);
+        ports.write_u8(0x42, 100);
+        ports.advance(40);
+        assert_eq!(ports.read_u8(0x42), 100);
+
+        ports.write_u8(0x61, 0x01);
+        ports.advance(40);
+        assert_eq!(ports.read_u8(0x42), 90);
+
+        ports.write_u8(0x61, 0x00);
+        ports.advance(40);
+        assert_eq!(ports.read_u8(0x42), 90);
+    }
+
+    #[test]
+    fn port_62_bit_5_follows_the_timers_third_counter() {
+        let mut ports = Ports::new();
+        // Counter 2 in mode 0 with a count of 5: the output is low while
+        // it counts and high once it has run out.
+        ports.write_u8(0x43, 0x90);
+        ports.write_u8(0x42, 5);
+        ports.write_u8(0x61, 0x01);
+
+        ports.advance(8);
+        assert_eq!(ports.read_u8(0x62) & 0x20, 0x00);
+
+        ports.advance(40);
+        assert_eq!(ports.read_u8(0x62) & 0x20, 0x20);
     }
 
     #[test]

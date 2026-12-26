@@ -6,9 +6,11 @@
 
 pub mod cpu;
 pub mod io;
+pub mod keyboard;
 pub mod memory;
 pub mod pic;
 pub mod pit;
+pub mod ppi;
 
 mod emulator;
 
