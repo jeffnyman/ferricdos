@@ -4,16 +4,20 @@
 //! The source is at `DS:SI` and the destination at `ES:DI`, and each step
 //! moves whichever index registers it used on to the next element: up if
 //! the direction flag is clear, down if it is set. A repeat prefix turns
-//! one step into a loop that counts CX down to zero. This follows the
-//! descriptions of the string instructions and the repeat prefixes in
-//! Intel's iAPX 86/88, 186/188 User's Manual.
+//! one step into a loop that counts CX down to zero.
+//!
+//! The 80186 added two more, `INS` and `OUTS`, which put a port at one end:
+//! `INS` fills memory from the port named in DX and `OUTS` sends memory to
+//! it. This follows the descriptions of the string instructions and the
+//! repeat prefixes in Intel's iAPX 86/88, 186/188 User's Manual.
 
 use super::alu::AluOp;
 use super::modrm::Width;
 use super::{Cpu, Flags, Reg16, SegReg};
+use crate::io::IoBus;
 use crate::memory::Memory;
 
-/// One of the five string instructions.
+/// One of the string instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StringOp {
     /// Copy an element from the source to the destination.
@@ -26,6 +30,10 @@ pub(super) enum StringOp {
     Lods,
     /// Compare the accumulator with the destination element.
     Scas,
+    /// Read the port in DX and store the result at the destination.
+    Ins,
+    /// Write the source element to the port in DX.
+    Outs,
 }
 
 impl StringOp {
@@ -33,6 +41,8 @@ impl StringOp {
     /// opcode, which chooses bytes or words, is ignored.
     pub(super) fn from_opcode(opcode: u8) -> Option<Self> {
         match opcode & 0xFE {
+            0x6C => Some(Self::Ins),
+            0x6E => Some(Self::Outs),
             0xA4 => Some(Self::Movs),
             0xA6 => Some(Self::Cmps),
             0xAA => Some(Self::Stos),
@@ -85,13 +95,14 @@ impl Cpu {
     pub(super) fn string(
         &mut self,
         mem: &mut Memory,
+        io: &mut impl IoBus,
         op: StringOp,
         width: Width,
         source_segment: SegReg,
         repeat: Option<Repeat>,
     ) -> StringOutcome {
         let Some(repeat) = repeat else {
-            self.string_once(mem, op, width, source_segment);
+            self.string_once(mem, io, op, width, source_segment);
             return StringOutcome::Finished;
         };
 
@@ -101,7 +112,7 @@ impl Cpu {
                 return StringOutcome::Finished;
             }
 
-            self.string_once(mem, op, width, source_segment);
+            self.string_once(mem, io, op, width, source_segment);
             // Counting down does not affect the flags, so a comparison's
             // result survives it.
             let count = count.wrapping_sub(1);
@@ -123,7 +134,14 @@ impl Cpu {
     }
 
     /// Performs one step of a string instruction.
-    fn string_once(&mut self, mem: &mut Memory, op: StringOp, width: Width, source: SegReg) {
+    fn string_once(
+        &mut self,
+        mem: &mut Memory,
+        io: &mut impl IoBus,
+        op: StringOp,
+        width: Width,
+        source: SegReg,
+    ) {
         let accumulator = Reg16::AX as u8;
         let si = self.regs.get16(Reg16::SI);
         let di = self.regs.get16(Reg16::DI);
@@ -155,6 +173,24 @@ impl Cpu {
                 let b = self.read_string(mem, width, SegReg::ES, di);
                 self.alu(AluOp::Cmp, width, a, b);
                 (false, true)
+            }
+            StringOp::Ins => {
+                let port = self.regs.get16(Reg16::DX);
+                let value = match width {
+                    Width::Byte => u16::from(io.read_u8(port)),
+                    Width::Word => io.read_u16(port),
+                };
+                self.write_string(mem, width, di, value);
+                (false, true)
+            }
+            StringOp::Outs => {
+                let port = self.regs.get16(Reg16::DX);
+                let value = self.read_string(mem, width, source, si);
+                match width {
+                    Width::Byte => io.write_u8(port, value as u8),
+                    Width::Word => io.write_u16(port, value),
+                }
+                (true, false)
             }
         };
 
@@ -195,6 +231,7 @@ impl Cpu {
 mod tests {
     use super::*;
     use crate::cpu::{CpuModel, Reg8};
+    use crate::io::Ports;
 
     use StringOp::*;
     use Width::{Byte, Word};
@@ -213,7 +250,8 @@ mod tests {
         cpu
     }
 
-    /// Runs a string instruction with the usual source segment.
+    /// Runs a string instruction with the usual source segment and nothing
+    /// on the ports.
     fn run(
         cpu: &mut Cpu,
         mem: &mut Memory,
@@ -221,7 +259,7 @@ mod tests {
         width: Width,
         repeat: Option<Repeat>,
     ) -> StringOutcome {
-        cpu.string(mem, op, width, SegReg::DS, repeat)
+        cpu.string(mem, &mut Ports::new(), op, width, SegReg::DS, repeat)
     }
 
     #[test]
@@ -232,6 +270,8 @@ mod tests {
             (0xAA, Stos),
             (0xAC, Lods),
             (0xAE, Scas),
+            (0x6C, Ins),
+            (0x6E, Outs),
         ];
         for (opcode, op) in pairs {
             assert_eq!(StringOp::from_opcode(opcode), Some(op));
@@ -359,13 +399,13 @@ mod tests {
         cpu.regs.set_seg(SegReg::SS, 0x4000);
         mem.write_u8(0x40010, 0x99);
 
-        cpu.string(&mut mem, Movs, Byte, SegReg::SS, None);
+        cpu.string(&mut mem, &mut Ports::new(), Movs, Byte, SegReg::SS, None);
         assert_eq!(mem.read_u8(DESTINATION + 0x10), 0x99);
 
         // SCAS has no source in memory, so the override has nothing to do.
         let mut cpu = self::cpu();
         cpu.regs.set8(Reg8::AL, 0x99);
-        cpu.string(&mut mem, Scas, Byte, SegReg::SS, None);
+        cpu.string(&mut mem, &mut Ports::new(), Scas, Byte, SegReg::SS, None);
         assert!(cpu.flags.contains(Flags::ZF));
     }
 

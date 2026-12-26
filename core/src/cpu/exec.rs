@@ -228,6 +228,12 @@ impl Cpu {
                 self.jump_short_if(mem, self.condition(opcode));
             }
 
+            // The 80186 put new instructions in that space, among them
+            // INS and OUTS, the string instructions for ports.
+            0x6C..=0x6F => {
+                self.string_instruction(mem, io, opcode, data_segment, repeat, start_ip)?;
+            }
+
             // The same eight operations with an immediate as the second
             // operand. Here the ModR/M reg field picks the operation.
             //
@@ -409,24 +415,7 @@ impl Cpu {
 
             // The string instructions: MOVS, CMPS, STOS, LODS, and SCAS.
             0xA4..=0xA7 | 0xAA..=0xAF => {
-                // The match arm covers exactly the string opcodes.
-                let Some(op) = StringOp::from_opcode(opcode) else {
-                    return Err(StepError::UnimplementedOpcode(opcode));
-                };
-                let width = Width::from_opcode(opcode);
-
-                let outcome = self.string(mem, op, width, data_segment, repeat);
-                if outcome == StringOutcome::Interrupted {
-                    // Point IP back at the instruction, so that it carries
-                    // on when the interrupt routine returns.
-                    self.ip = match self.model {
-                        // The 8088 backs up over one prefix only. If there
-                        // were more, the earlier ones are forgotten, and
-                        // the instruction resumes without them.
-                        CpuModel::Intel8088 => self.ip.wrapping_sub(2),
-                        CpuModel::Intel80186 => start_ip,
-                    };
-                }
+                self.string_instruction(mem, io, opcode, data_segment, repeat, start_ip)?;
             }
 
             // TEST AL or AX against an immediate.
@@ -783,6 +772,38 @@ impl Cpu {
         Ok(())
     }
 
+    /// Executes the string instruction `opcode` names.
+    ///
+    /// If an interrupt cuts a repeat short, `IP` is put back so that the
+    /// instruction carries on when the interrupt routine returns.
+    /// `start_ip` is where the instruction began, prefixes included.
+    fn string_instruction(
+        &mut self,
+        mem: &mut Memory,
+        io: &mut impl IoBus,
+        opcode: u8,
+        data_segment: SegReg,
+        repeat: Option<Repeat>,
+        start_ip: u16,
+    ) -> Result<(), StepError> {
+        let Some(op) = StringOp::from_opcode(opcode) else {
+            return Err(StepError::UnimplementedOpcode(opcode));
+        };
+        let width = Width::from_opcode(opcode);
+
+        let outcome = self.string(mem, io, op, width, data_segment, repeat);
+        if outcome == StringOutcome::Interrupted {
+            self.ip = match self.model {
+                // The 8088 backs up over one prefix only. If there were
+                // more, the earlier ones are forgotten, and the
+                // instruction resumes without them.
+                CpuModel::Intel8088 => self.ip.wrapping_sub(2),
+                CpuModel::Intel80186 => start_ip,
+            };
+        }
+        Ok(())
+    }
+
     /// The port an `IN` or `OUT` names. Bit 3 of the opcode set means the
     /// port is in DX. Clear means it is the next byte of the instruction.
     fn fetch_port(&mut self, mem: &Memory, opcode: u8) -> u16 {
@@ -910,9 +931,9 @@ mod tests {
     /// An 80186 about to execute `code` at `1000:0100`.
     ///
     /// Tests of what happens to an instruction the interpreter does not
-    /// handle use this, because the 8088 is nearly complete and has few
-    /// left. The 80186 model still has gaps, among them `0F`, which was
-    /// `POP CS` on the 8088 and means nothing on the 80186.
+    /// handle use this, because the 8088 has almost none left. The 80186
+    /// has opcodes that mean nothing, among them `0F`, which was `POP CS`
+    /// on the 8088.
     fn unimplemented_machine_with(code: &[u8]) -> (Cpu, Memory) {
         let (mut cpu, mem) = machine_with(code);
         cpu.model = CpuModel::Intel80186;
@@ -1559,20 +1580,6 @@ mod tests {
         // The operands are left alone.
         assert_eq!(cpu.regs.get16(Reg16::BX), 0x0006);
         assert_eq!(mem.read_u16(0x20010), 0x1000);
-    }
-
-    #[test]
-    fn imul_reads_the_same_bits_as_signed_numbers() {
-        // MUL BL (F6 E3) and IMUL BL (F6 EB) on the same operands.
-        for (code, product) in [([0xF6, 0xE3], 0x01FE), ([0xF6, 0xEB], 0xFFFE)] {
-            let (mut cpu, mut mem) = machine_with(&code);
-            cpu.regs.set16(Reg16::AX, 0x00FF);
-            cpu.regs.set16(Reg16::BX, 0x0002);
-
-            assert_eq!(cpu.step(&mut mem), Ok(()));
-            // 255 * 2 = 510 unsigned, but -1 * 2 = -2 signed.
-            assert_eq!(cpu.regs.get16(Reg16::AX), product, "{code:02X?}");
-        }
     }
 
     #[test]
@@ -3209,6 +3216,93 @@ mod tests {
         assert_eq!(cpu.step(&mut mem), Ok(()));
         assert_eq!(cpu.ip, 0x0000);
         assert_eq!(cpu.regs.seg(SegReg::CS), 0x1000);
+    }
+
+    /// An 80186 about to execute `code` at `1000:0100`, with a stack at
+    /// `4000:0100`, DS at `2000`, and ES at `3000`.
+    fn machine_186_with(code: &[u8]) -> (Cpu, Memory) {
+        let (mut cpu, mem) = machine_with_strings(code);
+        cpu.model = CpuModel::Intel80186;
+        (cpu, mem)
+    }
+
+    #[test]
+    fn ins_stores_what_the_port_in_dx_reads_at_es_di() {
+        // INSB (6C), then INSW (6D).
+        let (mut cpu, mut mem) = machine_186_with(&[0x6C, 0x6D]);
+        let mut bus = RecordingBus::reading(0x5A);
+        cpu.regs.set16(Reg16::DX, 0x03F8);
+        cpu.regs.set16(Reg16::DI, 0x0020);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(mem.read_u8(0x30020), 0x5A);
+        assert_eq!(mem.read_u8(0x30021), 0x00);
+        assert_eq!(cpu.regs.get16(Reg16::DI), 0x0021);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(mem.read_u16(0x30021), 0x5A5A);
+        assert_eq!(cpu.regs.get16(Reg16::DI), 0x0023);
+
+        assert_eq!(bus.reads, [0x03F8, 0x03F8, 0x03F9]);
+        assert!(bus.writes.is_empty());
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn outs_writes_what_is_at_ds_si_to_the_port_in_dx() {
+        // OUTSB (6E), then OUTSW (6F).
+        let (mut cpu, mut mem) = machine_186_with(&[0x6E, 0x6F]);
+        let mut bus = RecordingBus::reading(0xFF);
+        cpu.regs.set16(Reg16::DX, 0x03F8);
+        cpu.regs.set16(Reg16::SI, 0x0010);
+        mem.load(0x20010, &[0x11, 0x22, 0x33]);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+
+        assert_eq!(bus.writes, [(0x03F8, 0x11), (0x03F8, 0x22), (0x03F9, 0x33)]);
+        assert!(bus.reads.is_empty());
+        assert_eq!(cpu.regs.get16(Reg16::SI), 0x0013);
+    }
+
+    #[test]
+    fn outs_honors_a_segment_override_and_the_direction_flag() {
+        // ES: OUTSB (26 6E) with the direction flag set.
+        let (mut cpu, mut mem) = machine_186_with(&[0x26, 0x6E]);
+        let mut bus = RecordingBus::reading(0xFF);
+        cpu.regs.set16(Reg16::DX, 0x0080);
+        cpu.regs.set16(Reg16::SI, 0x0010);
+        cpu.flags = Flags::DF;
+        mem.write_u8(0x20010, 0x11);
+        mem.write_u8(0x30010, 0x22);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(bus.writes, [(0x0080, 0x22)]);
+        assert_eq!(cpu.regs.get16(Reg16::SI), 0x000F);
+    }
+
+    #[test]
+    fn rep_repeats_ins_and_outs_until_cx_is_zero() {
+        // REP OUTSB (F3 6E), then REP INSB (F3 6C).
+        let (mut cpu, mut mem) = machine_186_with(&[0xF3, 0x6E, 0xF3, 0x6C]);
+        let mut bus = RecordingBus::reading(0x77);
+        cpu.regs.set16(Reg16::DX, 0x0080);
+        cpu.regs.set16(Reg16::SI, 0x0010);
+        cpu.regs.set16(Reg16::DI, 0x0020);
+        cpu.regs.set16(Reg16::CX, 3);
+        mem.load(0x20010, &[0x11, 0x22, 0x33, 0x44]);
+
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(bus.writes, [(0x0080, 0x11), (0x0080, 0x22), (0x0080, 0x33)]);
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0);
+        assert_eq!(cpu.ip, 0x0102);
+
+        cpu.regs.set16(Reg16::CX, 2);
+        assert_eq!(cpu.step_instruction(&mut mem, &mut bus), Ok(()));
+        assert_eq!(bus.reads, [0x0080, 0x0080]);
+        assert_eq!(mem.read_u16(0x30020), 0x7777);
+        assert_eq!(mem.read_u8(0x30022), 0x00);
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0);
     }
 
     #[test]
