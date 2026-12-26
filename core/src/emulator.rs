@@ -115,6 +115,23 @@ impl Emulator {
         Ok(self.cycles - start)
     }
 
+    /// Reports that a key on the keyboard went down or came up.
+    ///
+    /// `scan_code` is the key's number in the PC XT's scan code set, 1
+    /// to 127: 1 is Esc, 1Eh is A, 39h is the space bar. A frontend
+    /// translates whatever its own system calls a key into that number.
+    ///
+    /// The keyboard does not repeat a held key by itself. To repeat
+    /// one, report it pressed again without a release in between.
+    ///
+    /// Nothing reaches the program right away. The keyboard keeps the
+    /// byte until the machine runs and is ready to take it, and holds
+    /// up to sixteen. A program has to have released the keyboard's
+    /// clock through port 61h before anything comes across at all.
+    pub fn key_event(&mut self, scan_code: u8, pressed: bool) {
+        self.ports.key_event(scan_code, pressed);
+    }
+
     /// How many cycles the machine has run for since it was built.
     pub fn cycles(&self) -> u64 {
         self.cycles
@@ -191,12 +208,12 @@ mod tests {
     #[test]
     fn an_interrupt_request_reaches_the_processor() {
         let mut emu = Emulator::new(Config::default());
-        // Interrupt 9 leads to 2000:0010.
-        emu.mem_mut().write_u16(0x00024, 0x0010);
-        emu.mem_mut().write_u16(0x00026, 0x2000);
+        // Interrupt 10 leads to 2000:0010.
+        emu.mem_mut().write_u16(0x00028, 0x0010);
+        emu.mem_mut().write_u16(0x0002A, 0x2000);
         emu.cpu_mut().flags = Flags::IF;
         set_up_interrupt_controller(&mut emu);
-        emu.ports.pic_mut().set_line(1, true);
+        emu.ports.pic_mut().set_line(2, true);
 
         assert_eq!(emu.step_instruction(), Ok(()));
         assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x2000);
@@ -205,20 +222,20 @@ mod tests {
 
     #[test]
     fn a_program_can_mask_and_end_interrupts_through_the_ports() {
-        // MOV AL, 02h / OUT 21h, AL masks line 1. Then MOV AL, 00h /
+        // MOV AL, 04h / OUT 21h, AL masks line 2. Then MOV AL, 00h /
         // OUT 21h, AL unmasks it again.
-        let mut emu = machine_running(&[0xB0, 0x02, 0xE6, 0x21, 0xB0, 0x00, 0xE6, 0x21]);
-        // Interrupt 9 leads to 2000:0010, which holds MOV AL, 20h /
+        let mut emu = machine_running(&[0xB0, 0x04, 0xE6, 0x21, 0xB0, 0x00, 0xE6, 0x21]);
+        // Interrupt 10 leads to 2000:0010, which holds MOV AL, 20h /
         // OUT 20h, AL: the end-of-interrupt command.
-        emu.mem_mut().write_u16(0x00024, 0x0010);
-        emu.mem_mut().write_u16(0x00026, 0x2000);
+        emu.mem_mut().write_u16(0x00028, 0x0010);
+        emu.mem_mut().write_u16(0x0002A, 0x2000);
         emu.mem_mut().load(0x20010, &[0xB0, 0x20, 0xE6, 0x20]);
         emu.cpu_mut().flags = Flags::IF;
         set_up_interrupt_controller(&mut emu);
 
         // Mask the line, and a request on it has to wait.
         assert_eq!(emu.step_cycles(2), Ok(2));
-        emu.ports.pic_mut().set_line(1, true);
+        emu.ports.pic_mut().set_line(2, true);
         assert_eq!(emu.step_cycles(2), Ok(2));
         assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xFFFF);
 
@@ -228,8 +245,8 @@ mod tests {
 
         // Until the routine ends the interrupt, a second request on the
         // same line is held back, even with interrupts enabled.
-        emu.ports.pic_mut().set_line(1, false);
-        emu.ports.pic_mut().set_line(1, true);
+        emu.ports.pic_mut().set_line(2, false);
+        emu.ports.pic_mut().set_line(2, true);
         emu.cpu_mut().flags = Flags::IF;
         assert_eq!(emu.step_cycles(2), Ok(2));
         assert_eq!(emu.cpu().ip, 0x0014);
@@ -242,19 +259,20 @@ mod tests {
     #[test]
     fn the_processor_reaches_the_ports_through_the_machine() {
         let mut emu = Emulator::new(Config::default());
-        // IN AL, 60h (E4 60) at the reset address.
+        // IN AL, 80h (E4 80) at the reset address.
         emu.mem_mut().write_u8(0xFFFF0, 0xE4);
-        emu.mem_mut().write_u8(0xFFFF1, 0x60);
+        emu.mem_mut().write_u8(0xFFFF1, 0x80);
         emu.cpu_mut().regs.set16(Reg16::AX, 0x1200);
 
         assert_eq!(emu.step_instruction(), Ok(()));
-        // Nothing is plugged in, so the port reads as all ones.
+        // Nothing is at that port, so it reads as all ones.
         assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0x12FF);
     }
 
     /// Sets the interrupt controller up as a PC's BIOS does, so that
     /// request line 0, the timer's, leads to interrupt 8, and line 1,
-    /// which the tests here raise by hand, leads to interrupt 9.
+    /// the keyboard's, to interrupt 9. Line 2 has nothing wired to it,
+    /// so the tests here raise it by hand, and it leads to interrupt 10.
     fn set_up_interrupt_controller(emu: &mut Emulator) {
         emu.ports.write_u8(0x20, 0x13);
         emu.ports.write_u8(0x21, 0x08);
@@ -317,18 +335,18 @@ mod tests {
 
     #[test]
     fn an_interrupt_wakes_a_halted_processor_partway_through_a_run() {
-        // HLT at the reset address, and interrupt 9 leading to INC AX
+        // HLT at the reset address, and interrupt 10 leading to INC AX
         // instructions at 2000:0010.
         let mut emu = machine_running(&[0xF4]);
-        emu.mem_mut().write_u16(0x00024, 0x0010);
-        emu.mem_mut().write_u16(0x00026, 0x2000);
+        emu.mem_mut().write_u16(0x00028, 0x0010);
+        emu.mem_mut().write_u16(0x0002A, 0x2000);
         emu.mem_mut().load(0x20010, &[0x40; 4]);
         emu.cpu_mut().flags = Flags::IF;
 
         set_up_interrupt_controller(&mut emu);
 
         assert_eq!(emu.step_cycles(3), Ok(3));
-        emu.ports.pic_mut().set_line(1, true);
+        emu.ports.pic_mut().set_line(2, true);
         // One cycle to accept the interrupt, then two instructions.
         assert_eq!(emu.step_cycles(3), Ok(3));
         assert_eq!(emu.cpu().regs.get16(Reg16::AX), 2);
@@ -431,6 +449,63 @@ mod tests {
         assert!((99..=101).contains(&ticks), "{ticks} ticks");
         // The program is back in its loop, with the stack as it was.
         assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn a_program_reads_keys_through_the_keyboard_interrupt() {
+        // The program releases the keyboard's clock, then spins:
+        //   MOV AL, 40h / OUT 61h, AL
+        //   JMP $
+        let mut emu = Emulator::new(Config::default());
+        emu.mem_mut()
+            .load(0xFFFF0, &[0xB0, 0x40, 0xE6, 0x61, 0xEB, 0xFE]);
+        // Interrupt 9 leads to 2000:0010, which stores the scan code
+        // where BX points, clears it, and ends the interrupt:
+        //   IN AL, 60h / MOV [BX], AL / INC BX
+        //   MOV AL, C0h / OUT 61h, AL
+        //   MOV AL, 40h / OUT 61h, AL
+        //   MOV AL, 20h / OUT 20h, AL
+        //   IRET
+        emu.mem_mut().write_u16(0x00024, 0x0010);
+        emu.mem_mut().write_u16(0x00026, 0x2000);
+        emu.mem_mut().load(
+            0x20010,
+            &[
+                0xE4, 0x60, 0x88, 0x07, 0x43, 0xB0, 0xC0, 0xE6, 0x61, 0xB0, 0x40, 0xE6, 0x61, 0xB0,
+                0x20, 0xE6, 0x20, 0xCF,
+            ],
+        );
+        emu.cpu_mut().regs.set_seg(SegReg::SS, 0x3000);
+        emu.cpu_mut().regs.set16(Reg16::SP, 0x0100);
+        emu.cpu_mut().regs.set16(Reg16::BX, 0x0500);
+        emu.cpu_mut().flags = Flags::IF;
+        set_up_interrupt_controller(&mut emu);
+
+        // Releasing the clock resets the keyboard, which answers AAh.
+        emu.step_cycles(1_000).unwrap();
+        // Then the A key goes down and comes back up.
+        emu.key_event(0x1E, true);
+        emu.key_event(0x1E, false);
+        emu.step_cycles(1_000).unwrap();
+
+        assert_eq!(emu.mem().read_u8(0x00500), 0xAA);
+        assert_eq!(emu.mem().read_u8(0x00501), 0x1E);
+        assert_eq!(emu.mem().read_u8(0x00502), 0x9E);
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 0x0503);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn a_key_pressed_before_the_program_listens_is_not_delivered() {
+        // JMP $, with the keyboard's clock never released.
+        let mut emu = machine_running(&[0xEB, 0xFE]);
+        emu.cpu_mut().flags = Flags::IF;
+        set_up_interrupt_controller(&mut emu);
+
+        emu.key_event(0x1E, true);
+        emu.step_cycles(100).unwrap();
+
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xFFFF);
     }
 
     #[test]
