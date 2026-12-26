@@ -74,11 +74,16 @@ impl Emulator {
     /// interrupt routine is the whole step. If the processor is halted and
     /// no interrupt wakes it, nothing happens.
     ///
+    /// Either way the step takes time, and the rest of the machine moves
+    /// forward by that much: the timer counts, and may raise an interrupt
+    /// for the next step to find.
+    ///
     /// If the instruction cannot be executed, this returns an error and
     /// leaves the machine exactly as it was.
     pub fn step_instruction(&mut self) -> Result<(), StepError> {
         self.cpu.step_instruction(&mut self.mem, &mut self.ports)?;
         self.cycles += self.cycles_per_step;
+        self.ports.advance(self.cycles_per_step);
         Ok(())
     }
 
@@ -388,6 +393,58 @@ mod tests {
 
         assert_eq!(emu.step_cycles(3), Ok(3));
         assert_eq!(emu.cpu().ip, 3);
+    }
+
+    #[test]
+    fn the_timer_interrupts_a_running_program() {
+        // The program sets counter 0 of the timer to mode 2 with a count
+        // of 250, then spins:
+        //   MOV AL, 34h / OUT 43h, AL
+        //   MOV AL, 250 / OUT 40h, AL
+        //   MOV AL, 0   / OUT 40h, AL
+        //   JMP $
+        let mut emu = Emulator::new(Config::default());
+        emu.mem_mut().load(
+            0xFFFF0,
+            &[
+                0xB0, 0x34, 0xE6, 0x43, 0xB0, 0xFA, 0xE6, 0x40, 0xB0, 0x00, 0xE6, 0x40, 0xEB, 0xFE,
+            ],
+        );
+        // Interrupt 8 leads to 2000:0010, which counts the tick in BX
+        // and ends the interrupt:
+        //   INC BX / MOV AL, 20h / OUT 20h, AL / IRET
+        emu.mem_mut().write_u16(0x00020, 0x0010);
+        emu.mem_mut().write_u16(0x00022, 0x2000);
+        emu.mem_mut()
+            .load(0x20010, &[0x43, 0xB0, 0x20, 0xE6, 0x20, 0xCF]);
+        emu.cpu_mut().regs.set_seg(SegReg::SS, 0x3000);
+        emu.cpu_mut().regs.set16(Reg16::SP, 0x0100);
+        emu.cpu_mut().flags = Flags::IF;
+        set_up_interrupt_controller(&mut emu);
+
+        // A period is 250 timer pulses, which is 1,000 cycles. Setting
+        // the mode raises the output, which makes one request of its
+        // own before the periodic ones begin.
+        emu.step_cycles(100_000).unwrap();
+
+        let ticks = emu.cpu().regs.get16(Reg16::BX);
+        assert!((99..=101).contains(&ticks), "{ticks} ticks");
+        // The program is back in its loop, with the stack as it was.
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn the_same_machine_run_twice_ends_in_the_same_state() {
+        let run = || {
+            let mut emu = Emulator::new(Config::default());
+            emu.mem_mut()
+                .load(0xFFFF0, &[0xB0, 0x14, 0xE6, 0x43, 0xB0, 0x07, 0xE6, 0x40]);
+            emu.mem_mut().load(0xFFFF8, &[0x40, 0xEB, 0xFD]);
+            emu.step_cycles(50_000).unwrap();
+            emu
+        };
+
+        assert_eq!(run(), run());
     }
 
     #[test]
