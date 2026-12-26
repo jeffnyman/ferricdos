@@ -42,6 +42,18 @@ const NON_MASKABLE: u16 = 0xE2C3;
 /// The routine for interrupt 19h, which starts an operating system.
 const BOOTSTRAP: u16 = 0xE6F2;
 
+/// The routine for interrupt 12h, which reports how much memory the
+/// machine has.
+pub(super) const MEMORY_SIZE: u16 = 0xF841;
+
+/// The routine for interrupt 11h, which reports what equipment the
+/// machine has.
+pub(super) const EQUIPMENT: u16 = 0xF84D;
+
+/// The routine for interrupt 15h, which on later machines is a
+/// collection of system services.
+pub(super) const SYSTEM_SERVICES: u16 = 0xF859;
+
 /// A routine that returns at once, for interrupts nothing handles.
 const DUMMY: u16 = 0xFF53;
 
@@ -86,6 +98,12 @@ pub(crate) fn install(mem: &mut Memory) {
     // means waiting.
     put(mem, BOOTSTRAP, &jump_near(BOOTSTRAP, IDLE));
 
+    // Services that are done when the Rust code is: the entry point,
+    // then a return.
+    for service in [MEMORY_SIZE, EQUIPMENT, SYSTEM_SERVICES] {
+        put(mem, service, &[NOP, IRET]);
+    }
+
     put(mem, DUMMY, &[IRET]);
     put(mem, PRINT_SCREEN, &[IRET]);
 
@@ -108,6 +126,9 @@ pub(super) fn routine(interrupt: u8) -> Option<u16> {
     match interrupt {
         0x02 => Some(NON_MASKABLE),
         0x05 => Some(PRINT_SCREEN),
+        0x11 => Some(EQUIPMENT),
+        0x12 => Some(MEMORY_SIZE),
+        0x15 => Some(SYSTEM_SERVICES),
         0x19 => Some(BOOTSTRAP),
         0x00..=0x1C => Some(DUMMY),
         _ => None,
@@ -203,6 +224,19 @@ mod tests {
         assert_eq!(routine(0x08), Some(0xFF53));
         assert_eq!(routine(0x1C), Some(0xFF53));
         assert_eq!(byte(&rom(), 0xFF53), 0xCF);
+    }
+
+    #[test]
+    fn a_service_is_an_entry_point_followed_by_a_return() {
+        let mem = rom();
+
+        for offset in [0xF841, 0xF84D, 0xF859] {
+            assert_eq!(byte(&mem, offset), 0x90);
+            assert_eq!(byte(&mem, offset + 1), 0xCF);
+        }
+        assert_eq!(routine(0x11), Some(0xF84D));
+        assert_eq!(routine(0x12), Some(0xF841));
+        assert_eq!(routine(0x15), Some(0xF859));
     }
 
     #[test]

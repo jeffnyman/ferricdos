@@ -696,6 +696,69 @@ mod tests {
     }
 
     #[test]
+    fn a_program_asks_the_bios_what_the_machine_has() {
+        let mut emu = started();
+        // INT 12h / MOV BX, AX / INT 11h
+        run_from_ram(&mut emu, &[0xCD, 0x12, 0x89, 0xC3, 0xCD, 0x11]);
+
+        // Each call is the interrupt, the service, and the return.
+        emu.step_cycles(7 * 12).unwrap();
+
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(emu.cpu().ip, 6);
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 640);
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0x002C);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn a_service_that_fails_returns_with_the_carry_flag_set() {
+        let mut emu = started();
+        // CLC / MOV AH, 88h / INT 15h
+        run_from_ram(&mut emu, &[0xF8, 0xB4, 0x88, 0xCD, 0x15]);
+
+        emu.step_cycles(5 * 12).unwrap();
+
+        assert_eq!(emu.cpu().ip, 5);
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX) >> 8, 0x86);
+        assert!(emu.cpu().flags.contains(Flags::CF));
+        // Interrupts are enabled again, as they were before the call.
+        assert!(emu.cpu().flags.contains(Flags::IF));
+    }
+
+    #[test]
+    fn a_program_can_take_over_a_service_and_pass_calls_on() {
+        let mut emu = started();
+        // The program points interrupt 12h at its own routine, then
+        // calls it:
+        //   MOV WORD PTR [0048h], 0020h / MOV WORD PTR [004Ah], 1000h
+        //   INT 12h
+        //   JMP $
+        run_from_ram(
+            &mut emu,
+            &[
+                0xC7, 0x06, 0x48, 0x00, 0x20, 0x00, 0xC7, 0x06, 0x4A, 0x00, 0x00, 0x10, 0xCD, 0x12,
+                0xEB, 0xFE,
+            ],
+        );
+        // The routine at 1000:0020 calls the BIOS the way a program
+        // that saved the old vector would, then takes 4 KB off:
+        //   PUSHF / CALL F000:F841
+        //   SUB AX, 4
+        //   IRET
+        emu.mem_mut().load(
+            0x10020,
+            &[0x9C, 0x9A, 0x41, 0xF8, 0x00, 0xF0, 0x2D, 0x04, 0x00, 0xCF],
+        );
+
+        emu.step_cycles(12 * 12).unwrap();
+
+        assert_eq!(emu.cpu().ip, 14);
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 636);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
     fn a_halted_processor_at_an_entry_point_does_not_run_the_service() {
         let mut emu = started();
         emu.mem_mut().write_u16(0x00413, 0);
