@@ -223,12 +223,13 @@ mod tests {
     #[test]
     fn an_unimplemented_instruction_is_skipped_not_failed() {
         let mut test = nop_test();
-        // D6 is an undocumented opcode, so it will be among the last added.
-        test.initial_ram = vec![(0x10100, 0xD6)];
+        // 0F was POP CS on the 8088 and means nothing on the 80186, a
+        // model that still has gaps.
+        test.initial_ram = vec![(0x10100, 0x0F)];
 
         assert_eq!(
-            run_8088(&test),
-            Outcome::Skipped(StepError::UnimplementedOpcode(0xD6))
+            run(&test, &RegisterValues::default(), CpuModel::Intel80186),
+            Outcome::Skipped(StepError::UnimplementedOpcode(0x0F))
         );
     }
 }

@@ -177,6 +177,13 @@ impl Cpu {
                 self.hold_off_interrupts();
             }
 
+            // The adjustments that repair AL after decimal arithmetic. They
+            // sit in the gaps the arithmetic block leaves.
+            0x27 => self.decimal_adjust_after_add(),
+            0x2F => self.decimal_adjust_after_subtract(),
+            0x37 => self.ascii_adjust_after_add(),
+            0x3F => self.ascii_adjust_after_subtract(),
+
             // INC and DEC on a 16-bit register, named by the low three bits.
             0x40..=0x47 => {
                 let register = Reg16::from_encoding(opcode);
@@ -250,6 +257,16 @@ impl Cpu {
                 self.alu(AluOp::And, width, a, b);
             }
 
+            // XCHG swaps a register with a register or memory operand.
+            0x86 | 0x87 => {
+                let width = Width::from_opcode(opcode);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let from_operand = self.read_operand(mem, width, modrm.operand);
+                let from_register = self.reg(width, modrm.reg);
+                self.write_operand(mem, width, modrm.operand, from_register);
+                self.set_reg(width, modrm.reg, from_operand);
+            }
+
             // MOV between a register and a register or memory operand. Bit 0
             // of the opcode chooses bytes or words. Bit 1 chooses the
             // direction: clear moves the register out, set moves it in.
@@ -289,6 +306,17 @@ impl Cpu {
                 self.hold_off_interrupts();
             }
 
+            // LEA loads the offset of a memory operand, not what is there.
+            // It is the addressing arithmetic with the memory access left
+            // off, so a register operand has no meaning.
+            0x8D => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let Operand::Memory { offset, .. } = modrm.operand else {
+                    return Err(StepError::UnimplementedOpcode(opcode));
+                };
+                self.regs.set16(Reg16::from_encoding(modrm.reg), offset);
+            }
+
             // POP into a register or memory operand. Only reg 0 is defined.
             0x8F => {
                 let modrm = self.fetch_modrm(mem, segment_override);
@@ -301,6 +329,29 @@ impl Cpu {
 
             // NOP, which is really XCHG AX, AX.
             0x90 => {}
+
+            // XCHG AX with another 16-bit register. NOP above is the first
+            // of these, with AX swapping with itself.
+            0x91..=0x97 => {
+                let register = Reg16::from_encoding(opcode);
+                let ax = self.regs.get16(Reg16::AX);
+                self.regs.set16(Reg16::AX, self.regs.get16(register));
+                self.regs.set16(register, ax);
+            }
+
+            // CBW widens the signed byte in AL to a word in AX, and CWD
+            // widens the signed word in AX to DX and AX. Each fills the
+            // high half with copies of the sign bit, which is what IDIV
+            // needs in front of it.
+            0x98 => {
+                let al = self.regs.get8(Reg8::AL);
+                self.regs.set16(Reg16::AX, al as i8 as u16);
+            }
+            0x99 => {
+                let negative = self.regs.get16(Reg16::AX) & 0x8000 != 0;
+                self.regs
+                    .set16(Reg16::DX, if negative { 0xFFFF } else { 0 });
+            }
 
             // CALL a far address: an offset, then a segment. The return
             // address is pushed segment first, so the offset is on top.
@@ -391,6 +442,27 @@ impl Cpu {
                 self.regs.set16(Reg16::from_encoding(opcode), value);
             }
 
+            // LES and LDS load a far pointer from memory: the offset into
+            // a register and the segment into ES or DS. A register cannot
+            // hold a far pointer.
+            0xC4 | 0xC5 => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let Operand::Memory { segment, offset } = modrm.operand else {
+                    return Err(StepError::UnimplementedOpcode(opcode));
+                };
+                let pointer_offset = self.read_mem16(mem, segment, offset);
+                let pointer_segment = self.read_mem16(mem, segment, offset.wrapping_add(2));
+
+                self.regs
+                    .set16(Reg16::from_encoding(modrm.reg), pointer_offset);
+                let target = if opcode == 0xC4 {
+                    SegReg::ES
+                } else {
+                    SegReg::DS
+                };
+                self.regs.set_seg(target, pointer_segment);
+            }
+
             // MOV register or memory, immediate. The immediate comes after
             // any displacement. The reg field is unused, and the 8088 does
             // not care what it holds.
@@ -454,6 +526,58 @@ impl Cpu {
                 let value = self.read_operand(mem, width, modrm.operand);
                 let result = self.shift(op, width, value, count);
                 self.write_operand(mem, width, modrm.operand, result);
+            }
+
+            // AAM splits the binary number in AL into two decimal digits,
+            // the tens in AH and the ones in AL. It is a division of AL by
+            // the base in its second byte, and like any division it raises
+            // the divide error when that is zero.
+            0xD4 => {
+                let base = self.fetch_u8(mem);
+                let ax = self.regs.get16(Reg16::AX);
+                // Borrow AX for the division, with AL alone as the
+                // dividend, then put the answers where AAM wants them, the
+                // other way around from DIV.
+                self.regs.set16(Reg16::AX, ax & 0x00FF);
+                if self
+                    .divide(Width::Byte, u16::from(base), false, false)
+                    .is_ok()
+                {
+                    let quotient = self.regs.get8(Reg8::AL);
+                    let remainder = self.regs.get8(Reg8::AH);
+                    self.regs.set8(Reg8::AH, quotient);
+                    self.regs.set8(Reg8::AL, remainder);
+                    self.alu(AluOp::Or, Width::Byte, u16::from(remainder), 0);
+                } else {
+                    self.regs.set16(Reg16::AX, ax);
+                    self.interrupt(mem, interrupt::DIVIDE_ERROR);
+                }
+            }
+            // AAD is the reverse: two digits into one binary number.
+            0xD5 => {
+                let base = self.fetch_u8(mem);
+                self.ascii_adjust_before_divide(base);
+            }
+            // D6 is not documented. On the 8088 it fills AL with the carry
+            // flag: FF if it is set, 00 if not. It has picked up the name
+            // SALC.
+            0xD6 if self.model == CpuModel::Intel8088 => {
+                let carry = self.flags.contains(Flags::CF);
+                self.regs.set8(Reg8::AL, if carry { 0xFF } else { 0x00 });
+            }
+            // XLAT looks AL up in a 256-byte table at DS:BX and replaces
+            // it with what it finds.
+            0xD7 => {
+                let index = u16::from(self.regs.get8(Reg8::AL));
+                let offset = self.regs.get16(Reg16::BX).wrapping_add(index);
+                let value = self.read_mem8(mem, data_segment, offset);
+                self.regs.set8(Reg8::AL, value);
+            }
+            // ESC hands an instruction to a coprocessor. The processor's
+            // only part is to work out the operand's address. With no
+            // coprocessor fitted, nothing else happens.
+            0xD8..=0xDF => {
+                self.fetch_modrm(mem, segment_override);
             }
 
             // LOOPNE, LOOPE, and LOOP count CX down and jump while it is not
@@ -742,6 +866,18 @@ mod tests {
         cpu.ip = 0x0100;
         let mut mem = Memory::new();
         mem.load(0x10100, code);
+        (cpu, mem)
+    }
+
+    /// An 80186 about to execute `code` at `1000:0100`.
+    ///
+    /// Tests of what happens to an instruction the interpreter does not
+    /// handle use this, because the 8088 is nearly complete and has few
+    /// left. The 80186 model still has gaps, among them `0F`, which was
+    /// `POP CS` on the 8088 and means nothing on the 80186.
+    fn unimplemented_machine_with(code: &[u8]) -> (Cpu, Memory) {
+        let (mut cpu, mem) = machine_with(code);
+        cpu.model = CpuModel::Intel80186;
         (cpu, mem)
     }
 
@@ -2392,11 +2528,254 @@ mod tests {
     #[test]
     fn a_refused_instruction_does_not_use_up_a_hold_off() {
         // POP SS, then an opcode that is not implemented.
-        let (mut cpu, mut mem) = machine_with_stack(&[0x17, 0xD6]);
+        let (mut cpu, mut mem) = unimplemented_machine_with(&[0x17, 0x0F]);
+        cpu.regs.set_seg(SegReg::SS, 0x4000);
+        cpu.regs.set16(Reg16::SP, 0x0100);
         cpu.flags = Flags::IF;
 
         assert_eq!(cpu.step(&mut mem), Ok(()));
         let before = cpu.clone();
+        assert_eq!(
+            cpu.step(&mut mem),
+            Err(StepError::UnimplementedOpcode(0x0F))
+        );
+        assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn the_adjustments_sit_in_the_gaps_of_the_arithmetic_block() {
+        // DAA, DAS, AAA, and AAS, each fixing up AL = 0Ah.
+        let cases = [
+            (0x27, 0x0010),
+            (0x2F, 0x0004),
+            (0x37, 0x0100),
+            (0x3F, 0xFF04),
+        ];
+        for (opcode, ax) in cases {
+            let (mut cpu, mut mem) = machine_with(&[opcode]);
+            cpu.regs.set16(Reg16::AX, 0x000A);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::AX), ax, "{opcode:02X}");
+            // Each is a single byte with no operand.
+            assert_eq!(cpu.ip, 0x0101);
+        }
+    }
+
+    #[test]
+    fn xchg_swaps_a_register_with_a_register_or_memory_operand() {
+        // XCHG BL, CH (86 EB), then XCHG DX, [0010h] (87 16 10 00).
+        let (mut cpu, mut mem) = machine_with(&[0x86, 0xEB, 0x87, 0x16, 0x10, 0x00]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x0011);
+        cpu.regs.set16(Reg16::CX, 0x2200);
+        cpu.regs.set16(Reg16::DX, 0x3333);
+        mem.write_u16(0x20010, 0x4444);
+        cpu.flags = Flags::CF | Flags::ZF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0022);
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x1100);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x4444);
+        assert_eq!(mem.read_u16(0x20010), 0x3333);
+        assert_eq!(cpu.flags, Flags::CF | Flags::ZF);
+    }
+
+    #[test]
+    fn xchg_swaps_ax_with_each_other_register() {
+        // XCHG AX, CX through XCHG AX, DI.
+        for encoding in 1..8u8 {
+            let (mut cpu, mut mem) = machine_with(&[0x90 + encoding]);
+            let register = Reg16::from_encoding(encoding);
+            cpu.regs.set16(Reg16::AX, 0x1111);
+            cpu.regs.set16(register, 0x2222);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(Reg16::AX), 0x2222, "{register:?}");
+            assert_eq!(cpu.regs.get16(register), 0x1111, "{register:?}");
+        }
+    }
+
+    #[test]
+    fn lea_loads_the_address_and_not_what_is_there() {
+        // LEA AX, [BX+SI+12h] (8D 40 12).
+        let (mut cpu, mut mem) = machine_with(&[0x8D, 0x40, 0x12]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0x1000);
+        cpu.regs.set16(Reg16::SI, 0x0200);
+        mem.write_u16(0x21212, 0xDEAD);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1212);
+    }
+
+    #[test]
+    fn lea_wraps_as_the_address_arithmetic_does() {
+        // LEA DX, [BX+DI-1] (8D 51 FF) with BX+DI at zero.
+        let (mut cpu, mut mem) = machine_with(&[0x8D, 0x51, 0xFF]);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0xFFFF);
+    }
+
+    #[test]
+    fn les_and_lds_load_a_far_pointer_from_memory() {
+        // LES BX, [0010h] (C4 1E 10 00) and LDS SI, [0010h] (C5 36 10 00).
+        for (code, register, segment) in [
+            ([0xC4, 0x1E, 0x10, 0x00], Reg16::BX, SegReg::ES),
+            ([0xC5, 0x36, 0x10, 0x00], Reg16::SI, SegReg::DS),
+        ] {
+            let (mut cpu, mut mem) = machine_with(&code);
+            cpu.regs.set_seg(SegReg::DS, 0x2000);
+            // The pointer 5000:1234, offset first.
+            mem.write_u16(0x20010, 0x1234);
+            mem.write_u16(0x20012, 0x5000);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu.regs.get16(register), 0x1234);
+            assert_eq!(cpu.regs.seg(segment), 0x5000);
+            assert_eq!(cpu.ip, 0x0104);
+        }
+    }
+
+    #[test]
+    fn the_register_forms_of_lea_les_and_lds_are_refused_cleanly() {
+        for opcode in [0x8D, 0xC4, 0xC5] {
+            let (mut cpu, mut mem) = machine_with(&[opcode, 0xC3]);
+            let before = cpu.clone();
+
+            assert_eq!(
+                cpu.step(&mut mem),
+                Err(StepError::UnimplementedOpcode(opcode))
+            );
+            assert_eq!(cpu, before);
+        }
+    }
+
+    #[test]
+    fn cbw_and_cwd_fill_the_high_half_with_the_sign() {
+        // CBW (98), then CWD (99).
+        let (mut cpu, mut mem) = machine_with(&[0x98, 0x99]);
+        cpu.regs.set16(Reg16::AX, 0x1280);
+        cpu.regs.set16(Reg16::DX, 0x1234);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0xFF80);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0xFFFF);
+
+        let (mut cpu, mut mem) = machine_with(&[0x98, 0x99]);
+        cpu.regs.set16(Reg16::AX, 0xFF7F);
+        cpu.regs.set16(Reg16::DX, 0x1234);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x007F);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x0000);
+    }
+
+    #[test]
+    fn xlat_looks_al_up_in_the_table_at_bx() {
+        // XLAT (D7), then ES: XLAT (26 D7).
+        let (mut cpu, mut mem) = machine_with(&[0xD7, 0x26, 0xD7]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set_seg(SegReg::ES, 0x3000);
+        cpu.regs.set16(Reg16::BX, 0x0100);
+        cpu.regs.set16(Reg16::AX, 0x1205);
+        mem.write_u8(0x20105, 0x41);
+        mem.write_u8(0x30141, 0x7A);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // AH is not part of it.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1241);
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x127A);
+    }
+
+    #[test]
+    fn xlat_wraps_within_the_segment() {
+        let (mut cpu, mut mem) = machine_with(&[0xD7]);
+        cpu.regs.set_seg(SegReg::DS, 0x2000);
+        cpu.regs.set16(Reg16::BX, 0xFFFF);
+        cpu.regs.set16(Reg16::AX, 0x0002);
+        mem.write_u8(0x20001, 0x99);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get8(Reg8::AL), 0x99);
+    }
+
+    #[test]
+    fn aam_splits_al_into_two_decimal_digits() {
+        // AAM (D4 0A) on 42.
+        let (mut cpu, mut mem) = machine_with(&[0xD4, 0x0A]);
+        cpu.regs.set16(Reg16::AX, 0xFF00 | 42);
+        cpu.flags = Flags::CF | Flags::OF | Flags::AF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0402);
+        // The flags describe AL, and the 8088 clears the rest.
+        assert_eq!(cpu.flags, Flags::empty());
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn aam_uses_whatever_base_it_is_given() {
+        // D4 10 splits AL into its two hexadecimal digits.
+        let (mut cpu, mut mem) = machine_with(&[0xD4, 0x10]);
+        cpu.regs.set16(Reg16::AX, 0x00A7);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0A07);
+    }
+
+    #[test]
+    fn aam_with_a_base_of_zero_raises_the_divide_error() {
+        let (mut cpu, mut mem) = machine_with_stack(&[0xD4, 0x00]);
+        set_vector(&mut mem, 0, 0xF000, 0x0D00);
+        cpu.regs.set16(Reg16::AX, 0x1234);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0x0D00);
+        // AX is as it was, AH included.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1234);
+        let sp = cpu.regs.get16(Reg16::SP);
+        assert_eq!(cpu.read_mem16(&mem, SegReg::SS, sp), 0x0102);
+    }
+
+    #[test]
+    fn aad_reads_its_base_from_the_second_byte() {
+        // AAD (D5 0A) on the digits 4 and 2.
+        let (mut cpu, mut mem) = machine_with(&[0xD5, 0x0A]);
+        cpu.regs.set16(Reg16::AX, 0x0402);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 42);
+        assert_eq!(cpu.ip, 0x0102);
+    }
+
+    #[test]
+    fn d6_fills_al_with_the_carry_flag_on_the_8088() {
+        let (mut cpu, mut mem) = machine_with(&[0xD6, 0xD6]);
+        cpu.regs.set16(Reg16::AX, 0x1234);
+        cpu.flags = Flags::CF | Flags::ZF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x12FF);
+        assert_eq!(cpu.flags, Flags::CF | Flags::ZF);
+
+        cpu.flags = Flags::ZF;
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1200);
+    }
+
+    #[test]
+    fn d6_is_refused_on_the_80186() {
+        let (mut cpu, mut mem) = unimplemented_machine_with(&[0xD6]);
+        let before = cpu.clone();
+
         assert_eq!(
             cpu.step(&mut mem),
             Err(StepError::UnimplementedOpcode(0xD6))
@@ -2405,18 +2784,16 @@ mod tests {
     }
 
     #[test]
-    fn opcodes_between_the_arithmetic_blocks_are_not_arithmetic() {
-        // 27, 2F, 37, and 3F sit in the same range but are decimal and ASCII
-        // adjustment instructions.
-        for opcode in [0x27, 0x2F, 0x37, 0x3F] {
-            let (mut cpu, mut mem) = machine_with(&[opcode, 0xC0]);
-            let before = cpu.clone();
+    fn esc_skips_over_its_operand_and_does_nothing_else() {
+        // D8 through DF, each with a memory operand and a 16-bit
+        // displacement: four bytes in all.
+        for opcode in 0xD8..=0xDFu8 {
+            let (mut cpu, mut mem) = machine_with(&[opcode, 0x87, 0x34, 0x12]);
+            let mut expected = cpu.clone();
+            expected.ip = 0x0104;
 
-            assert_eq!(
-                cpu.step(&mut mem),
-                Err(StepError::UnimplementedOpcode(opcode))
-            );
-            assert_eq!(cpu, before);
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            assert_eq!(cpu, expected, "{opcode:02X}");
         }
     }
 
@@ -2656,12 +3033,12 @@ mod tests {
 
     #[test]
     fn an_unimplemented_opcode_behind_prefixes_is_named_and_undone() {
-        let (mut cpu, mut mem) = machine_with(&[0x2E, 0x36, 0xD6]);
+        let (mut cpu, mut mem) = unimplemented_machine_with(&[0x2E, 0x36, 0x0F]);
         let before = cpu.clone();
 
         assert_eq!(
             cpu.step(&mut mem),
-            Err(StepError::UnimplementedOpcode(0xD6))
+            Err(StepError::UnimplementedOpcode(0x0F))
         );
         assert_eq!(cpu, before);
     }
@@ -2681,13 +3058,12 @@ mod tests {
 
     #[test]
     fn an_unimplemented_opcode_leaves_the_processor_untouched() {
-        // D6 is an undocumented opcode, so it will be among the last added.
-        let (mut cpu, mut mem) = machine_with(&[0xD6]);
+        let (mut cpu, mut mem) = unimplemented_machine_with(&[0x0F]);
         let before = cpu.clone();
 
         assert_eq!(
             cpu.step(&mut mem),
-            Err(StepError::UnimplementedOpcode(0xD6))
+            Err(StepError::UnimplementedOpcode(0x0F))
         );
         assert_eq!(cpu, before);
     }

@@ -3,6 +3,7 @@
 //! The reset state comes from the description of the RESET signal in
 //! Intel's iAPX 86/88, 186/188 User's Manual.
 
+mod adjust;
 mod alu;
 mod control;
 mod exec;
