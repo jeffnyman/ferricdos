@@ -5,19 +5,32 @@ use crate::io::Ports;
 use crate::memory::Memory;
 
 /// How to build an [`Emulator`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     /// Which processor the machine has.
     pub cpu_model: CpuModel,
+    /// What one step of the processor costs, in cycles: an instruction,
+    /// an interrupt being accepted, or a halted processor waiting.
+    ///
+    /// A cycle is one period of the processor's clock, which on a PC
+    /// runs at 4.77 MHz. FerricDOS does not model how long each
+    /// instruction takes on a real processor, so every step is charged
+    /// the same. The default of 12 is a rough average for the 8088.
+    /// A lower number makes the processor faster against the machine's
+    /// timer and a higher one makes it slower.
+    ///
+    /// Zero is treated as one, since a step has to take some time.
+    pub cycles_per_step: u64,
 }
 
-/// What one step of the processor costs, in cycles.
-///
-/// A cycle is the machine's unit of time. FerricDOS does not model how
-/// long each instruction takes on a real processor, so for now every step
-/// costs the same: one cycle, whether it is an instruction, an interrupt
-/// being accepted, or a halted processor waiting.
-const CYCLES_PER_STEP: u64 = 1;
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            cpu_model: CpuModel::default(),
+            cycles_per_step: 12,
+        }
+    }
+}
 
 /// One emulated machine.
 ///
@@ -30,6 +43,7 @@ pub struct Emulator {
     mem: Memory,
     ports: Ports,
     cycles: u64,
+    cycles_per_step: u64,
 }
 
 impl Emulator {
@@ -40,6 +54,7 @@ impl Emulator {
             mem: Memory::new(),
             ports: Ports::new(),
             cycles: 0,
+            cycles_per_step: config.cycles_per_step.max(1),
         }
     }
 
@@ -63,7 +78,7 @@ impl Emulator {
     /// leaves the machine exactly as it was.
     pub fn step_instruction(&mut self) -> Result<(), StepError> {
         self.cpu.step_instruction(&mut self.mem, &mut self.ports)?;
-        self.cycles += CYCLES_PER_STEP;
+        self.cycles += self.cycles_per_step;
         Ok(())
     }
 
@@ -73,7 +88,8 @@ impl Emulator {
     /// This is how a frontend drives the machine: it decides how much
     /// emulated time should pass, asks for that many cycles, and gets
     /// control back when they are spent. The machine never runs on its
-    /// own.
+    /// own. A cycle is one period of the processor's 4.77 MHz clock, so
+    /// 4,772,727 of them are a second.
     ///
     /// An instruction is never cut short, so the last one may carry the
     /// machine past the budget. The return value says by how much, and a
@@ -138,6 +154,7 @@ mod tests {
     fn the_configured_processor_model_is_used() {
         let emu = Emulator::new(Config {
             cpu_model: CpuModel::Intel80186,
+            ..Config::default()
         });
         assert_eq!(emu.cpu().model(), CpuModel::Intel80186);
     }
@@ -169,12 +186,12 @@ mod tests {
     #[test]
     fn an_interrupt_request_reaches_the_processor() {
         let mut emu = Emulator::new(Config::default());
-        // Interrupt 8 leads to 2000:0010.
-        emu.mem_mut().write_u16(0x00020, 0x0010);
-        emu.mem_mut().write_u16(0x00022, 0x2000);
+        // Interrupt 9 leads to 2000:0010.
+        emu.mem_mut().write_u16(0x00024, 0x0010);
+        emu.mem_mut().write_u16(0x00026, 0x2000);
         emu.cpu_mut().flags = Flags::IF;
         set_up_interrupt_controller(&mut emu);
-        emu.ports.pic_mut().set_line(0, true);
+        emu.ports.pic_mut().set_line(1, true);
 
         assert_eq!(emu.step_instruction(), Ok(()));
         assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x2000);
@@ -183,20 +200,20 @@ mod tests {
 
     #[test]
     fn a_program_can_mask_and_end_interrupts_through_the_ports() {
-        // MOV AL, 01h / OUT 21h, AL masks line 0. Then MOV AL, 00h /
+        // MOV AL, 02h / OUT 21h, AL masks line 1. Then MOV AL, 00h /
         // OUT 21h, AL unmasks it again.
-        let mut emu = machine_running(&[0xB0, 0x01, 0xE6, 0x21, 0xB0, 0x00, 0xE6, 0x21]);
-        // Interrupt 8 leads to 2000:0010, which holds MOV AL, 20h /
+        let mut emu = machine_running(&[0xB0, 0x02, 0xE6, 0x21, 0xB0, 0x00, 0xE6, 0x21]);
+        // Interrupt 9 leads to 2000:0010, which holds MOV AL, 20h /
         // OUT 20h, AL: the end-of-interrupt command.
-        emu.mem_mut().write_u16(0x00020, 0x0010);
-        emu.mem_mut().write_u16(0x00022, 0x2000);
+        emu.mem_mut().write_u16(0x00024, 0x0010);
+        emu.mem_mut().write_u16(0x00026, 0x2000);
         emu.mem_mut().load(0x20010, &[0xB0, 0x20, 0xE6, 0x20]);
         emu.cpu_mut().flags = Flags::IF;
         set_up_interrupt_controller(&mut emu);
 
         // Mask the line, and a request on it has to wait.
         assert_eq!(emu.step_cycles(2), Ok(2));
-        emu.ports.pic_mut().set_line(0, true);
+        emu.ports.pic_mut().set_line(1, true);
         assert_eq!(emu.step_cycles(2), Ok(2));
         assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xFFFF);
 
@@ -206,8 +223,8 @@ mod tests {
 
         // Until the routine ends the interrupt, a second request on the
         // same line is held back, even with interrupts enabled.
-        emu.ports.pic_mut().set_line(0, false);
-        emu.ports.pic_mut().set_line(0, true);
+        emu.ports.pic_mut().set_line(1, false);
+        emu.ports.pic_mut().set_line(1, true);
         emu.cpu_mut().flags = Flags::IF;
         assert_eq!(emu.step_cycles(2), Ok(2));
         assert_eq!(emu.cpu().ip, 0x0014);
@@ -231,16 +248,21 @@ mod tests {
     }
 
     /// Sets the interrupt controller up as a PC's BIOS does, so that
-    /// request line 0 leads to interrupt 8.
+    /// request line 0, the timer's, leads to interrupt 8, and line 1,
+    /// which the tests here raise by hand, leads to interrupt 9.
     fn set_up_interrupt_controller(emu: &mut Emulator) {
         emu.ports.write_u8(0x20, 0x13);
         emu.ports.write_u8(0x21, 0x08);
         emu.ports.write_u8(0x21, 0x09);
     }
 
-    /// A machine about to run `code` at the reset address.
+    /// A machine about to run `code` at the reset address. Each step
+    /// costs one cycle, so that a test can count steps in cycles.
     fn machine_running(code: &[u8]) -> Emulator {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(Config {
+            cycles_per_step: 1,
+            ..Config::default()
+        });
         emu.mem_mut().load(0xFFFF0, code);
         emu
     }
@@ -290,18 +312,18 @@ mod tests {
 
     #[test]
     fn an_interrupt_wakes_a_halted_processor_partway_through_a_run() {
-        // HLT at the reset address, and interrupt 8 leading to INC AX
+        // HLT at the reset address, and interrupt 9 leading to INC AX
         // instructions at 2000:0010.
         let mut emu = machine_running(&[0xF4]);
-        emu.mem_mut().write_u16(0x00020, 0x0010);
-        emu.mem_mut().write_u16(0x00022, 0x2000);
+        emu.mem_mut().write_u16(0x00024, 0x0010);
+        emu.mem_mut().write_u16(0x00026, 0x2000);
         emu.mem_mut().load(0x20010, &[0x40; 4]);
         emu.cpu_mut().flags = Flags::IF;
 
         set_up_interrupt_controller(&mut emu);
 
         assert_eq!(emu.step_cycles(3), Ok(3));
-        emu.ports.pic_mut().set_line(0, true);
+        emu.ports.pic_mut().set_line(1, true);
         // One cycle to accept the interrupt, then two instructions.
         assert_eq!(emu.step_cycles(3), Ok(3));
         assert_eq!(emu.cpu().regs.get16(Reg16::AX), 2);
@@ -312,6 +334,7 @@ mod tests {
         // Two NOPs, then 0F, which the 80186 does not define.
         let mut emu = Emulator::new(Config {
             cpu_model: CpuModel::Intel80186,
+            cycles_per_step: 1,
         });
         emu.mem_mut().load(0xFFFF0, &[0x90, 0x90, 0x0F]);
 
@@ -332,6 +355,39 @@ mod tests {
         emu.reset();
 
         assert_eq!(emu.cycles(), 4);
+    }
+
+    #[test]
+    fn a_step_costs_twelve_cycles_unless_configured_otherwise() {
+        let mut emu = Emulator::new(Config::default());
+        emu.mem_mut().load(0xFFFF0, &[0x90; 4]);
+
+        assert_eq!(emu.step_instruction(), Ok(()));
+        assert_eq!(emu.cycles(), 12);
+    }
+
+    #[test]
+    fn the_last_step_of_a_run_can_go_past_the_budget() {
+        let mut emu = Emulator::new(Config::default());
+        emu.mem_mut().load(0xFFFF0, &[0x90; 4]);
+
+        // Twelve cycles is one step. One cycle more needs a second
+        // step, and steps are not cut short.
+        assert_eq!(emu.step_cycles(13), Ok(24));
+        assert_eq!(emu.cpu().ip, 2);
+        assert_eq!(emu.cycles(), 24);
+    }
+
+    #[test]
+    fn a_step_cost_of_zero_is_treated_as_one() {
+        let mut emu = Emulator::new(Config {
+            cycles_per_step: 0,
+            ..Config::default()
+        });
+        emu.mem_mut().load(0xFFFF0, &[0x90; 4]);
+
+        assert_eq!(emu.step_cycles(3), Ok(3));
+        assert_eq!(emu.cpu().ip, 3);
     }
 
     #[test]
