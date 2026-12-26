@@ -76,6 +76,22 @@ impl Cpu {
         self.flags.set(Flags::CF | Flags::OF, sum != 0);
     }
 
+    /// Multiplies two signed words and returns the low word of the
+    /// product, as the 80186's three-operand `IMUL` does.
+    ///
+    /// Carry and overflow are set together when the product does not fit
+    /// in a signed word, so that the low word alone is not the answer.
+    ///
+    /// Intel leaves the other arithmetic flags undefined, and there is no
+    /// record here of what the 80186 does with them. They are left as
+    /// they were.
+    pub(super) fn multiply_by_immediate(&mut self, value: u16, immediate: u16) -> u16 {
+        let product = i32::from(value as i16) * i32::from(immediate as i16);
+        let fits = product == i32::from(product as i16);
+        self.flags.set(Flags::CF | Flags::OF, !fits);
+        product as u16
+    }
+
     /// Divides the double-width accumulator by a value, as `DIV` and
     /// `IDIV` do. The quotient goes in the low half and the remainder in
     /// the high half. A signed quotient is rounded toward zero, so the

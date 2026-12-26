@@ -247,6 +247,23 @@ impl Cpu {
                 self.push16(mem, value);
             }
 
+            // IMUL with three operands: a register receives a register or
+            // memory operand times an immediate. 69 takes a word immediate
+            // and 6B a sign-extended byte. Unlike the one-operand IMUL,
+            // the product is a single word and the accumulator plays no
+            // part.
+            0x69 | 0x6B => {
+                let modrm = self.fetch_modrm(mem, segment_override);
+                let immediate = if opcode == 0x6B {
+                    self.fetch_u8(mem) as i8 as u16
+                } else {
+                    self.fetch_u16(mem)
+                };
+                let value = self.read_operand16(mem, modrm.operand);
+                let product = self.multiply_by_immediate(value, immediate);
+                self.regs.set16(Reg16::from_encoding(modrm.reg), product);
+            }
+
             // INS and OUTS, the string instructions for ports.
             0x6C..=0x6F => {
                 self.string_instruction(mem, io, opcode, data_segment, repeat, start_ip)?;
@@ -529,9 +546,11 @@ impl Cpu {
             0xCF => self.interrupt_return(mem),
 
             // Shifts and rotates. The ModR/M reg field picks which one. Bit
-            // 0 of the opcode chooses bytes or words. Bit 1 chooses how
-            // far: clear means one position, set means the count in CL.
-            0xD0..=0xD3 => {
+            // 0 of the opcode chooses bytes or words. For D0 to D3, bit 1
+            // chooses how far: clear means one position, set means the
+            // count in CL. C0 and C1 are the 80186's addition, with the
+            // count in a byte at the end of the instruction.
+            0xC0 | 0xC1 | 0xD0..=0xD3 => {
                 let width = Width::from_opcode(opcode);
                 let modrm = self.fetch_modrm(mem, segment_override);
                 let op = ShiftOp::from_encoding(modrm.reg);
@@ -540,10 +559,10 @@ impl Cpu {
                 if op == ShiftOp::Setmo && self.model != CpuModel::Intel8088 {
                     return Err(StepError::UnimplementedOpcode(opcode));
                 }
-                let count = if opcode & 2 == 0 {
-                    1
-                } else {
-                    self.regs.get8(Reg8::CL)
+                let count = match opcode {
+                    0xC0 | 0xC1 => self.fetch_u8(mem),
+                    0xD0 | 0xD1 => 1,
+                    _ => self.regs.get8(Reg8::CL),
                 };
 
                 let value = self.read_operand(mem, width, modrm.operand);
@@ -1609,6 +1628,20 @@ mod tests {
         // The operands are left alone.
         assert_eq!(cpu.regs.get16(Reg16::BX), 0x0006);
         assert_eq!(mem.read_u16(0x20010), 0x1000);
+    }
+
+    #[test]
+    fn imul_reads_the_same_bits_as_signed_numbers() {
+        // MUL BL (F6 E3) and IMUL BL (F6 EB) on the same operands.
+        for (code, product) in [([0xF6, 0xE3], 0x01FE), ([0xF6, 0xEB], 0xFFFE)] {
+            let (mut cpu, mut mem) = machine_with(&code);
+            cpu.regs.set16(Reg16::AX, 0x00FF);
+            cpu.regs.set16(Reg16::BX, 0x0002);
+
+            assert_eq!(cpu.step(&mut mem), Ok(()));
+            // 255 * 2 = 510 unsigned, but -1 * 2 = -2 signed.
+            assert_eq!(cpu.regs.get16(Reg16::AX), product, "{code:02X?}");
+        }
     }
 
     #[test]
@@ -3316,6 +3349,63 @@ mod tests {
     }
 
     #[test]
+    fn imul_multiplies_an_operand_by_a_word_immediate_into_a_register() {
+        // IMUL BX, CX, 0300h (69 D9 00 03).
+        let (mut cpu, mut mem) = machine_186_with(&[0x69, 0xD9, 0x00, 0x03]);
+        cpu.regs.set16(Reg16::AX, 0xAAAA);
+        cpu.regs.set16(Reg16::DX, 0xBBBB);
+        cpu.regs.set16(Reg16::CX, 0x0005);
+        cpu.flags = Flags::CF | Flags::OF;
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0F00);
+        // The source is unchanged, and so are AX and DX, which the
+        // one-operand form would have used.
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x0005);
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0xAAAA);
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0xBBBB);
+        assert!(!cpu.flags.intersects(Flags::CF | Flags::OF));
+        assert_eq!(cpu.ip, 0x0104);
+    }
+
+    #[test]
+    fn imul_sign_extends_a_byte_immediate() {
+        // IMUL DX, DX, -3 (6B D2 FD).
+        let (mut cpu, mut mem) = machine_186_with(&[0x6B, 0xD2, 0xFD]);
+        cpu.regs.set16(Reg16::DX, 0x0007);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::DX), (-21i16) as u16);
+        assert!(!cpu.flags.intersects(Flags::CF | Flags::OF));
+        assert_eq!(cpu.ip, 0x0103);
+    }
+
+    #[test]
+    fn imul_sets_carry_and_overflow_when_the_product_needs_more_than_a_word() {
+        // IMUL AX, AX, 0200h (69 C0 00 02).
+        let (mut cpu, mut mem) = machine_186_with(&[0x69, 0xC0, 0x00, 0x02]);
+        cpu.regs.set16(Reg16::AX, 0x0123);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // 0123h * 0200h = 24600h. The low word is all that is kept.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x4600);
+        assert!(cpu.flags.contains(Flags::CF | Flags::OF));
+    }
+
+    #[test]
+    fn imul_reads_its_immediate_after_the_displacement() {
+        // IMUL SI, [BX+10h], 10 (6B 77 10 0A).
+        let (mut cpu, mut mem) = machine_186_with(&[0x6B, 0x77, 0x10, 0x0A]);
+        cpu.regs.set16(Reg16::BX, 0x0200);
+        mem.write_u16(0x20210, 0x0064);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::SI), 1000);
+        assert_eq!(mem.read_u16(0x20210), 0x0064);
+        assert_eq!(cpu.ip, 0x0104);
+    }
+
+    #[test]
     fn enter_saves_bp_and_makes_room_for_locals() {
         // ENTER 8, 0 (C8 08 00 00).
         let (mut cpu, mut mem) = machine_186_with(&[0xC8, 0x08, 0x00, 0x00]);
@@ -3381,6 +3471,54 @@ mod tests {
         assert_eq!(cpu.regs.get16(Reg16::BP), 0x0180);
         assert_eq!(cpu.regs.get16(Reg16::SP), 0x0100);
         assert_eq!(cpu.ip, 0x0105);
+    }
+
+    #[test]
+    fn a_shift_takes_its_count_from_an_immediate() {
+        // SHL AL, 3 (C0 E0 03), then SAR BX, 4 (C1 FB 04).
+        let (mut cpu, mut mem) = machine_186_with(&[0xC0, 0xE0, 0x03, 0xC1, 0xFB, 0x04]);
+        cpu.regs.set16(Reg16::AX, 0x1211);
+        cpu.regs.set16(Reg16::BX, 0x8010);
+        cpu.regs.set16(Reg16::CX, 0x00FF);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x1288);
+        assert_eq!(cpu.ip, 0x0103);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0xF801);
+        assert_eq!(cpu.ip, 0x0106);
+        // CL has nothing to do with it.
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x00FF);
+    }
+
+    #[test]
+    fn a_shift_reads_its_count_after_the_displacement() {
+        // ROL BYTE [BX+10h], 4 (C0 47 10 04).
+        let (mut cpu, mut mem) = machine_186_with(&[0xC0, 0x47, 0x10, 0x04]);
+        cpu.regs.set16(Reg16::BX, 0x0200);
+        mem.write_u8(0x20210, 0x1F);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(mem.read_u8(0x20210), 0xF1);
+        assert_eq!(cpu.ip, 0x0104);
+    }
+
+    #[test]
+    fn an_immediate_shift_count_is_cut_to_five_bits() {
+        // SHR AX, 21h (C1 E8 21) shifts by one. SHR AX, 20h (C1 E8 20)
+        // shifts by none, and leaves the flags alone.
+        let (mut cpu, mut mem) = machine_186_with(&[0xC1, 0xE8, 0x21, 0xC1, 0xE8, 0x20]);
+        cpu.regs.set16(Reg16::AX, 0x0101);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0080);
+        assert!(cpu.flags.contains(Flags::CF));
+
+        let flags = cpu.flags;
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0080);
+        assert_eq!(cpu.flags, flags);
     }
 
     #[test]
