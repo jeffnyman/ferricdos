@@ -14,7 +14,7 @@
 use super::alu::AluOp;
 use super::modrm::Width;
 use super::{Cpu, Flags, Reg16, SegReg};
-use crate::io::IoBus;
+use crate::io::{InterruptLine, IoBus};
 use crate::memory::Memory;
 
 /// One of the string instructions.
@@ -95,7 +95,7 @@ impl Cpu {
     pub(super) fn string(
         &mut self,
         mem: &mut Memory,
-        io: &mut impl IoBus,
+        io: &mut (impl IoBus + InterruptLine),
         op: StringOp,
         width: Width,
         source_segment: SegReg,
@@ -127,7 +127,7 @@ impl Cpu {
             if count == 0 {
                 return StringOutcome::Finished;
             }
-            if self.interrupt_is_waiting() {
+            if self.interrupt_is_waiting(io) {
                 return StringOutcome::Interrupted;
             }
         }
@@ -231,7 +231,7 @@ impl Cpu {
 mod tests {
     use super::*;
     use crate::cpu::{CpuModel, Reg8};
-    use crate::io::Ports;
+    use crate::io::{Ports, RequestLine};
 
     use StringOp::*;
     use Width::{Byte, Word};
@@ -545,12 +545,20 @@ mod tests {
     fn a_waiting_interrupt_stops_a_repeat_between_elements() {
         let mut cpu = cpu();
         let mut mem = Memory::new();
+        let mut line = RequestLine::default();
         mem.load(SOURCE + 0x10, &[1, 2, 3]);
         cpu.regs.set16(Reg16::CX, 3);
         cpu.flags = Flags::IF;
-        cpu.request_interrupt(0x08);
+        line.request = Some(0x08);
 
-        let outcome = run(&mut cpu, &mut mem, Movs, Byte, Some(Repeat::WhileEqual));
+        let outcome = cpu.string(
+            &mut mem,
+            &mut line,
+            Movs,
+            Byte,
+            SegReg::DS,
+            Some(Repeat::WhileEqual),
+        );
 
         // One element was done, and the registers show where to resume.
         assert_eq!(outcome, StringOutcome::Interrupted);
@@ -559,8 +567,15 @@ mod tests {
         assert_eq!(cpu.regs.get16(Reg16::SI), 0x0011);
 
         // With the interrupt out of the way, the rest follows.
-        cpu.interrupt_request = None;
-        let outcome = run(&mut cpu, &mut mem, Movs, Byte, Some(Repeat::WhileEqual));
+        line.request = None;
+        let outcome = cpu.string(
+            &mut mem,
+            &mut line,
+            Movs,
+            Byte,
+            SegReg::DS,
+            Some(Repeat::WhileEqual),
+        );
 
         assert_eq!(outcome, StringOutcome::Finished);
         assert_eq!(mem.read_u16(DESTINATION + 0x11), 0x0302);
@@ -571,11 +586,19 @@ mod tests {
     fn a_repeat_that_is_done_is_not_reported_as_interrupted() {
         let mut cpu = cpu();
         let mut mem = Memory::new();
+        let mut line = RequestLine::default();
         cpu.regs.set16(Reg16::CX, 1);
         cpu.flags = Flags::IF;
-        cpu.request_interrupt(0x08);
+        line.request = Some(0x08);
 
-        let outcome = run(&mut cpu, &mut mem, Movs, Byte, Some(Repeat::WhileEqual));
+        let outcome = cpu.string(
+            &mut mem,
+            &mut line,
+            Movs,
+            Byte,
+            SegReg::DS,
+            Some(Repeat::WhileEqual),
+        );
 
         assert_eq!(outcome, StringOutcome::Finished);
         assert_eq!(cpu.regs.get16(Reg16::CX), 0);
@@ -585,10 +608,18 @@ mod tests {
     fn a_masked_interrupt_does_not_stop_a_repeat() {
         let mut cpu = cpu();
         let mut mem = Memory::new();
+        let mut line = RequestLine::default();
         cpu.regs.set16(Reg16::CX, 3);
-        cpu.request_interrupt(0x08);
+        line.request = Some(0x08);
 
-        let outcome = run(&mut cpu, &mut mem, Movs, Byte, Some(Repeat::WhileEqual));
+        let outcome = cpu.string(
+            &mut mem,
+            &mut line,
+            Movs,
+            Byte,
+            SegReg::DS,
+            Some(Repeat::WhileEqual),
+        );
 
         assert_eq!(outcome, StringOutcome::Finished);
         assert_eq!(cpu.regs.get16(Reg16::CX), 0);

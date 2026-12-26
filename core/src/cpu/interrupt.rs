@@ -11,8 +11,15 @@
 //! the processor answers between instructions. And the processor raises
 //! some itself, such as the single-step interrupt that follows every
 //! instruction while the trap flag is set.
+//!
+//! The hardware has two signals to raise. The ordinary one comes from the
+//! interrupt controller, which the processor sees as an
+//! [`InterruptLine`]. The interrupt flag decides whether the processor
+//! listens to it. The other is the non-maskable interrupt, which is wired
+//! straight to the processor and cannot be shut out.
 
 use super::{Cpu, Flags, SegReg};
+use crate::io::InterruptLine;
 use crate::memory::Memory;
 
 /// The interrupt the processor raises when a division has no answer it
@@ -37,19 +44,6 @@ pub(super) const OVERFLOW: u8 = 4;
 pub(super) const BOUND_RANGE: u8 = 5;
 
 impl Cpu {
-    /// Asks the processor for a maskable interrupt with the given number.
-    ///
-    /// The request waits until the interrupt flag is set and the processor
-    /// is between instructions. Only one request can wait at a time, so a
-    /// second one replaces the first.
-    ///
-    /// On a PC this signal comes from the interrupt controller, which also
-    /// supplies the number and does the queueing. Until that exists, this
-    /// stands in for it.
-    pub fn request_interrupt(&mut self, vector: u8) {
-        self.interrupt_request = Some(vector);
-    }
-
     /// Asks the processor for a non-maskable interrupt.
     ///
     /// The interrupt flag does not hold this one back.
@@ -59,24 +53,29 @@ impl Cpu {
 
     /// Whether there is a waiting interrupt request the processor is
     /// willing to take.
-    pub(super) fn interrupt_is_waiting(&self) -> bool {
-        self.nmi_request || (self.flags.contains(Flags::IF) && self.interrupt_request.is_some())
+    pub(super) fn interrupt_is_waiting(&self, line: &impl InterruptLine) -> bool {
+        self.nmi_request || (self.flags.contains(Flags::IF) && line.interrupt_pending())
     }
 
     /// Accepts a waiting interrupt request, if there is one the processor
     /// is willing to take. Returns whether it took one.
     ///
-    /// The non-maskable interrupt goes first.
-    pub(super) fn accept_interrupt_request(&mut self, mem: &mut Memory) -> bool {
+    /// The non-maskable interrupt goes first. For the other kind, the
+    /// processor acknowledges the request, and whatever raised it answers
+    /// with the number of the interrupt to take.
+    pub(super) fn accept_interrupt_request(
+        &mut self,
+        mem: &mut Memory,
+        line: &mut impl InterruptLine,
+    ) -> bool {
         if self.nmi_request {
             self.nmi_request = false;
             self.interrupt(mem, NON_MASKABLE);
             return true;
         }
 
-        if self.flags.contains(Flags::IF)
-            && let Some(vector) = self.interrupt_request.take()
-        {
+        if self.flags.contains(Flags::IF) && line.interrupt_pending() {
+            let vector = line.acknowledge();
             self.interrupt(mem, vector);
             return true;
         }
@@ -134,6 +133,7 @@ impl Cpu {
 mod tests {
     use super::*;
     use crate::cpu::{CpuModel, Reg16};
+    use crate::io::RequestLine;
 
     /// A processor running at `1000:0100` with its stack at `4000:0100`.
     fn running_cpu() -> Cpu {
@@ -225,69 +225,57 @@ mod tests {
     fn a_maskable_request_waits_for_the_interrupt_flag() {
         let mut cpu = running_cpu();
         let mut mem = Memory::new();
+        let mut line = RequestLine::default();
         set_vector(&mut mem, 0x08, 0xF000, 0x0800);
-        cpu.request_interrupt(0x08);
+        line.request = Some(0x08);
 
-        assert!(!cpu.accept_interrupt_request(&mut mem));
+        assert!(!cpu.accept_interrupt_request(&mut mem, &mut line));
         assert_eq!(cpu.ip, 0x0100);
 
         cpu.flags.insert(Flags::IF);
-        assert!(cpu.accept_interrupt_request(&mut mem));
+        assert!(cpu.accept_interrupt_request(&mut mem, &mut line));
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.ip, 0x0800);
 
         // Once accepted, the request is gone.
         cpu.flags.insert(Flags::IF);
-        assert!(!cpu.accept_interrupt_request(&mut mem));
+        assert!(!cpu.accept_interrupt_request(&mut mem, &mut line));
     }
 
     #[test]
     fn a_non_maskable_request_ignores_the_interrupt_flag() {
         let mut cpu = running_cpu();
         let mut mem = Memory::new();
+        let mut line = RequestLine::default();
         set_vector(&mut mem, 2, 0xF000, 0x0200);
         cpu.request_nmi();
 
-        assert!(cpu.accept_interrupt_request(&mut mem));
+        assert!(cpu.accept_interrupt_request(&mut mem, &mut line));
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.ip, 0x0200);
-        assert!(!cpu.accept_interrupt_request(&mut mem));
+        assert!(!cpu.accept_interrupt_request(&mut mem, &mut line));
     }
 
     #[test]
     fn a_non_maskable_request_goes_ahead_of_a_maskable_one() {
         let mut cpu = running_cpu();
         let mut mem = Memory::new();
+        let mut line = RequestLine::default();
         set_vector(&mut mem, 2, 0xF000, 0x0200);
         set_vector(&mut mem, 0x08, 0xF000, 0x0800);
         cpu.flags.insert(Flags::IF);
-        cpu.request_interrupt(0x08);
+        line.request = Some(0x08);
         cpu.request_nmi();
 
-        assert!(cpu.accept_interrupt_request(&mut mem));
+        assert!(cpu.accept_interrupt_request(&mut mem, &mut line));
         assert_eq!(cpu.ip, 0x0200);
 
         // Entering the routine cleared the interrupt flag, so the maskable
         // request keeps waiting until the routine allows it.
-        assert!(!cpu.accept_interrupt_request(&mut mem));
+        assert!(!cpu.accept_interrupt_request(&mut mem, &mut line));
         cpu.flags.insert(Flags::IF);
-        assert!(cpu.accept_interrupt_request(&mut mem));
+        assert!(cpu.accept_interrupt_request(&mut mem, &mut line));
         assert_eq!(cpu.ip, 0x0800);
-    }
-
-    #[test]
-    fn a_newer_maskable_request_replaces_one_still_waiting() {
-        let mut cpu = running_cpu();
-        let mut mem = Memory::new();
-        set_vector(&mut mem, 0x09, 0xF000, 0x0900);
-        cpu.request_interrupt(0x08);
-        cpu.request_interrupt(0x09);
-        cpu.flags.insert(Flags::IF);
-
-        assert!(cpu.accept_interrupt_request(&mut mem));
-        assert_eq!(cpu.ip, 0x0900);
-        cpu.flags.insert(Flags::IF);
-        assert!(!cpu.accept_interrupt_request(&mut mem));
     }
 
     #[test]
