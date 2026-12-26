@@ -20,6 +20,11 @@ pub enum StepError {
     /// The instruction starts with an opcode the interpreter does not
     /// handle yet. The processor is left exactly as it was.
     UnimplementedOpcode(u8),
+    /// Every byte of the code segment is a prefix, so there is no
+    /// instruction to execute and looking for one would never end. A real
+    /// processor in this state hangs. The processor is left exactly as it
+    /// was.
+    EndlessPrefixes,
 }
 
 impl fmt::Display for StepError {
@@ -28,11 +33,18 @@ impl fmt::Display for StepError {
             Self::UnimplementedOpcode(opcode) => {
                 write!(f, "opcode {opcode:02X} is not implemented")
             }
+            Self::EndlessPrefixes => {
+                write!(f, "the code segment holds nothing but prefixes")
+            }
         }
     }
 }
 
 impl std::error::Error for StepError {}
+
+/// The number of bytes in a segment, which is as far as `IP` can go before
+/// it is back where it started.
+const CODE_SEGMENT_SIZE: u32 = 0x1_0000;
 
 impl Cpu {
     /// Executes the instruction at `CS:IP`.
@@ -100,7 +112,17 @@ impl Cpu {
         let start_ip = self.ip;
         let mut segment_override = None;
         let mut repeat = None;
+        let mut prefixes = 0u32;
         let opcode = loop {
+            // The processor puts no limit on how many prefixes an
+            // instruction may have. But IP wraps within the code segment,
+            // so once a segment's worth of bytes have all been prefixes,
+            // the same bytes are about to come around again, forever.
+            if prefixes == CODE_SEGMENT_SIZE {
+                return Err(StepError::EndlessPrefixes);
+            }
+            prefixes += 1;
+
             match self.fetch_u8(mem) {
                 0x26 => segment_override = Some(SegReg::ES),
                 0x2E => segment_override = Some(SegReg::CS),
@@ -3699,6 +3721,35 @@ mod tests {
             Err(StepError::UnimplementedOpcode(0x0F))
         );
         assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn a_long_run_of_prefixes_still_reaches_its_instruction() {
+        // A code segment of nothing but segment overrides, with a single
+        // NOP as its very last byte to be reached.
+        let (mut cpu, mut mem) = machine_with(&[]);
+        mem.load(0x10000, &vec![0x2E; 0x1_0000]);
+        mem.write_u8(0x100FF, 0x90);
+
+        assert_eq!(cpu.step(&mut mem), Ok(()));
+        // IP went all the way around and stopped just past the NOP.
+        assert_eq!(cpu.ip, 0x0100);
+    }
+
+    #[test]
+    fn a_code_segment_of_nothing_but_prefixes_is_reported() {
+        let (mut cpu, mut mem) = machine_with(&[]);
+        mem.load(0x10000, &vec![0xF3; 0x1_0000]);
+        let before = cpu.clone();
+
+        assert_eq!(cpu.step(&mut mem), Err(StepError::EndlessPrefixes));
+        assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn the_error_describes_endless_prefixes() {
+        let message = StepError::EndlessPrefixes.to_string();
+        assert_eq!(message, "the code segment holds nothing but prefixes");
     }
 
     #[test]

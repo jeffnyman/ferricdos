@@ -11,6 +11,14 @@ pub struct Config {
     pub cpu_model: CpuModel,
 }
 
+/// What one step of the processor costs, in cycles.
+///
+/// A cycle is the machine's unit of time. FerricDOS does not model how
+/// long each instruction takes on a real processor, so for now every step
+/// costs the same: one cycle, whether it is an instruction, an interrupt
+/// being accepted, or a halted processor waiting.
+const CYCLES_PER_STEP: u64 = 1;
+
 /// One emulated machine.
 ///
 /// Everything the machine consists of lives inside this struct. Nothing is
@@ -21,6 +29,7 @@ pub struct Emulator {
     cpu: Cpu,
     mem: Memory,
     ports: Ports,
+    cycles: u64,
 }
 
 impl Emulator {
@@ -30,12 +39,14 @@ impl Emulator {
             cpu: Cpu::new(config.cpu_model),
             mem: Memory::new(),
             ports: Ports::new(),
+            cycles: 0,
         }
     }
 
     /// Resets the processor, as the reset button on a PC would.
     ///
-    /// Memory keeps its contents, as it does on real hardware.
+    /// Memory keeps its contents, as it does on real hardware. The cycle
+    /// count carries on too, since a reset does not turn time back.
     pub fn reset(&mut self) {
         self.cpu.reset();
     }
@@ -46,10 +57,44 @@ impl Emulator {
     /// interrupt routine is the whole step. If the processor is halted and
     /// no interrupt wakes it, nothing happens.
     ///
-    /// If the instruction is one the interpreter does not handle yet, this
-    /// returns an error and leaves the machine exactly as it was.
+    /// If the instruction cannot be executed, this returns an error and
+    /// leaves the machine exactly as it was.
     pub fn step_instruction(&mut self) -> Result<(), StepError> {
-        self.cpu.step_instruction(&mut self.mem, &mut self.ports)
+        self.cpu.step_instruction(&mut self.mem, &mut self.ports)?;
+        self.cycles += CYCLES_PER_STEP;
+        Ok(())
+    }
+
+    /// Runs the machine for at least `budget` cycles and returns how many
+    /// it ran for.
+    ///
+    /// This is how a frontend drives the machine: it decides how much
+    /// emulated time should pass, asks for that many cycles, and gets
+    /// control back when they are spent. The machine never runs on its
+    /// own.
+    ///
+    /// An instruction is never cut short, so the last one may carry the
+    /// machine past the budget. The return value says by how much, and a
+    /// frontend that wants a steady pace takes the extra off its next
+    /// request. A budget of zero runs nothing.
+    ///
+    /// Time passes for a halted processor as well, so a machine waiting
+    /// for an interrupt uses up its budget and returns.
+    ///
+    /// If an instruction cannot be executed, the machine stops in front of
+    /// it and this returns the error. [`cycles`](Self::cycles) still
+    /// counts whatever ran before that.
+    pub fn step_cycles(&mut self, budget: u64) -> Result<u64, StepError> {
+        let start = self.cycles;
+        while self.cycles - start < budget {
+            self.step_instruction()?;
+        }
+        Ok(self.cycles - start)
+    }
+
+    /// How many cycles the machine has run for since it was built.
+    pub fn cycles(&self) -> u64 {
+        self.cycles
     }
 
     /// The processor.
@@ -143,6 +188,100 @@ mod tests {
         assert_eq!(emu.step_instruction(), Ok(()));
         // Nothing is plugged in, so the port reads as all ones.
         assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0x12FF);
+    }
+
+    /// A machine about to run `code` at the reset address.
+    fn machine_running(code: &[u8]) -> Emulator {
+        let mut emu = Emulator::new(Config::default());
+        emu.mem_mut().load(0xFFFF0, code);
+        emu
+    }
+
+    #[test]
+    fn step_cycles_runs_until_the_budget_is_spent() {
+        // INC AX (40), eight times over.
+        let mut emu = machine_running(&[0x40; 8]);
+
+        assert_eq!(emu.step_cycles(5), Ok(5));
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 5);
+        assert_eq!(emu.cycles(), 5);
+
+        // The count carries on from one call to the next.
+        assert_eq!(emu.step_cycles(3), Ok(3));
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 8);
+        assert_eq!(emu.cycles(), 8);
+    }
+
+    #[test]
+    fn a_budget_of_zero_runs_nothing() {
+        let mut emu = machine_running(&[0x40]);
+        let before = emu.clone();
+
+        assert_eq!(emu.step_cycles(0), Ok(0));
+        assert_eq!(emu, before);
+    }
+
+    #[test]
+    fn single_steps_are_counted_as_cycles_too() {
+        let mut emu = machine_running(&[0x90, 0x90]);
+
+        assert_eq!(emu.step_instruction(), Ok(()));
+        assert_eq!(emu.step_instruction(), Ok(()));
+        assert_eq!(emu.cycles(), 2);
+    }
+
+    #[test]
+    fn a_halted_processor_still_uses_up_its_budget() {
+        // HLT (F4), with nothing to wake it.
+        let mut emu = machine_running(&[0xF4]);
+
+        assert_eq!(emu.step_cycles(100), Ok(100));
+        assert_eq!(emu.cpu().ip, 1);
+        assert_eq!(emu.cycles(), 100);
+    }
+
+    #[test]
+    fn an_interrupt_wakes_a_halted_processor_partway_through_a_run() {
+        // HLT at the reset address, and interrupt 8 leading to INC AX
+        // instructions at 2000:0010.
+        let mut emu = machine_running(&[0xF4]);
+        emu.mem_mut().write_u16(0x00020, 0x0010);
+        emu.mem_mut().write_u16(0x00022, 0x2000);
+        emu.mem_mut().load(0x20010, &[0x40; 4]);
+        emu.cpu_mut().flags = Flags::IF;
+
+        assert_eq!(emu.step_cycles(3), Ok(3));
+        emu.cpu_mut().request_interrupt(0x08);
+        // One cycle to accept the interrupt, then two instructions.
+        assert_eq!(emu.step_cycles(3), Ok(3));
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 2);
+    }
+
+    #[test]
+    fn step_cycles_stops_in_front_of_an_instruction_it_cannot_execute() {
+        // Two NOPs, then 0F, which the 80186 does not define.
+        let mut emu = Emulator::new(Config {
+            cpu_model: CpuModel::Intel80186,
+        });
+        emu.mem_mut().load(0xFFFF0, &[0x90, 0x90, 0x0F]);
+
+        assert_eq!(
+            emu.step_cycles(10),
+            Err(StepError::UnimplementedOpcode(0x0F))
+        );
+        assert_eq!(emu.cpu().ip, 2);
+        // The two that ran are counted. The one that did not is not.
+        assert_eq!(emu.cycles(), 2);
+    }
+
+    #[test]
+    fn reset_does_not_turn_the_cycle_count_back() {
+        let mut emu = machine_running(&[0x90; 4]);
+        assert_eq!(emu.step_cycles(4), Ok(4));
+
+        emu.reset();
+
+        assert_eq!(emu.cycles(), 4);
     }
 
     #[test]
