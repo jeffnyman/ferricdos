@@ -2,6 +2,8 @@
 
 use crate::bios;
 use crate::cpu::{Cpu, CpuModel, SegReg, StepError};
+use crate::dos::{self, Dos};
+use crate::host::{DosError, Host};
 use crate::io::Ports;
 use crate::memory::Memory;
 use crate::vga;
@@ -9,11 +11,16 @@ use crate::vga;
 /// What software a machine has built in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Firmware {
-    /// The FerricDOS BIOS, in ROM at the top of memory. It sets the
-    /// hardware up when the machine starts and answers the BIOS
-    /// interrupts afterward. This is what a PC has, and what a program
-    /// written for one expects.
+    /// The FerricDOS BIOS and, on top of it, DOS. The BIOS sets the
+    /// hardware up when the machine starts and then hands over to DOS,
+    /// which runs the program it is given with
+    /// [`Emulator::run_program`]. This is what a DOS program expects.
     #[default]
+    Dos,
+    /// The FerricDOS BIOS alone, in ROM at the top of memory. It sets
+    /// the hardware up when the machine starts and answers the BIOS
+    /// interrupts afterward. With no operating system to start, it
+    /// then waits. This is a PC with no disk in it.
     Bios,
     /// Nothing. All of memory is RAM, holding zeros, and the hardware
     /// is as it is at power-on. Whoever builds the machine loads what
@@ -58,11 +65,16 @@ impl Default for Config {
 /// Everything the machine consists of lives inside this struct. Nothing is
 /// global, so any number of emulators can exist side by side without
 /// affecting one another.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The one thing a machine reaches outside itself for is its [`Host`]:
+/// the drives and the clock it was built with.
+#[derive(Debug)]
 pub struct Emulator {
     cpu: Cpu,
     mem: Memory,
     ports: Ports,
+    dos: Dos,
+    host: Host,
     firmware: Firmware,
     cycles: u64,
     cycles_per_step: u64,
@@ -71,20 +83,35 @@ pub struct Emulator {
 impl Emulator {
     /// Builds a machine with its processor reset and its memory zeroed.
     ///
-    /// With [`Firmware::Bios`], the BIOS ROM is in place at the top of
-    /// memory, and that is all. Nothing has been set up yet. As on a
-    /// real PC, that happens when the machine runs: the processor
-    /// starts at the reset address, which leads into the BIOS.
+    /// The machine has no drives, and its clock is stopped at the start
+    /// of 1980. [`with_host`](Self::with_host) builds one that has
+    /// both.
+    ///
+    /// With a BIOS, the ROM is in place at the top of memory, and that
+    /// is all. Nothing has been set up yet. As on a real PC, that
+    /// happens when the machine runs: the processor starts at the reset
+    /// address, which leads into the BIOS.
     pub fn new(config: Config) -> Self {
+        Self::with_host(config, Host::default())
+    }
+
+    /// Builds a machine as [`new`](Self::new) does, with the drives and
+    /// the clock in `host`.
+    pub fn with_host(config: Config, host: Host) -> Self {
         let mut mem = Memory::new();
-        if config.firmware == Firmware::Bios {
+        if config.firmware != Firmware::None {
             bios::install(&mut mem);
+        }
+        if config.firmware == Firmware::Dos {
+            dos::install(&mut mem);
         }
 
         Self {
             cpu: Cpu::new(config.cpu_model),
             mem,
             ports: Ports::new(),
+            dos: Dos::default(),
+            host,
             firmware: config.firmware,
             cycles: 0,
             cycles_per_step: config.cycles_per_step.max(1),
@@ -101,8 +128,63 @@ impl Emulator {
     /// With a BIOS, that program is the BIOS. The processor starts over
     /// at the reset address, and the BIOS sets the machine up again as
     /// it did at power-on.
+    ///
+    /// With DOS, whatever program was running is gone. One that was
+    /// named with [`run_program`](Self::run_program) and had not
+    /// started yet still starts once the machine is up again.
     pub fn reset(&mut self) {
         self.cpu.reset();
+        self.dos.reset();
+    }
+
+    /// Names a program for DOS to run, and what to put on its command
+    /// line.
+    ///
+    /// `path` is a DOS path, such as `C:\GAMES\ROGUE.COM`. Either
+    /// slash will do, and so will either case. A path with no drive
+    /// letter is on drive C, or on the first drive there is if there is
+    /// no drive C. `arguments` is what would follow the program's name
+    /// at a DOS prompt, up to 125 characters of plain ASCII.
+    ///
+    /// The file is read from its drive during this call, so every way
+    /// this can fail is reported here. The program does not start
+    /// here. The machine has to run for that, and DOS starts the
+    /// program when it is next waiting with nothing else running: as
+    /// soon as the machine is up, or within a timer tick if it already
+    /// is.
+    ///
+    /// Only `.COM` programs can be run so far. A file is taken to be
+    /// one unless it starts with the `MZ` that marks an `.EXE`.
+    ///
+    /// Fails with:
+    ///
+    /// - [`DosError::InvalidFunction`] if the machine has no DOS.
+    /// - [`DosError::AccessDenied`] if a program is running, or the
+    ///   path names a directory.
+    /// - [`DosError::InvalidDrive`] if there is no such drive.
+    /// - [`DosError::PathNotFound`] or [`DosError::FileNotFound`] if
+    ///   there is no such file.
+    /// - [`DosError::InvalidFormat`] if the file is an `.EXE`.
+    /// - [`DosError::InsufficientMemory`] if the file is too big to be
+    ///   a `.COM` program.
+    /// - [`DosError::InvalidData`] if the arguments are too long or are
+    ///   not plain ASCII.
+    pub fn run_program(&mut self, path: &str, arguments: &str) -> Result<(), DosError> {
+        if self.firmware != Firmware::Dos {
+            return Err(DosError::InvalidFunction);
+        }
+        self.dos.run_program(&mut self.host, path, arguments)
+    }
+
+    /// The return code of the last program to end, or `None` if none
+    /// has ended since the machine started or since a program was last
+    /// named.
+    ///
+    /// This is how a frontend learns that the program it asked for is
+    /// done. A program that ends without giving a code has ended with
+    /// zero.
+    pub fn exit_code(&self) -> Option<u8> {
+        self.dos.exit_code()
     }
 
     /// Executes one instruction.
@@ -116,14 +198,14 @@ impl Emulator {
     /// for the next step to find. If the video adapter finishes a frame
     /// in that time, the picture is drawn.
     ///
-    /// When the processor has arrived at the entry point of a BIOS
-    /// service, the service runs in place of an instruction, and that
-    /// is the whole step.
+    /// When the processor has arrived at the entry point of a BIOS or
+    /// DOS service, the service runs in place of an instruction, and
+    /// that is the whole step.
     ///
     /// If the instruction cannot be executed, this returns an error and
     /// leaves the machine exactly as it was.
     pub fn step_instruction(&mut self) -> Result<(), StepError> {
-        if !self.run_bios_service() {
+        if !self.run_firmware_service() {
             self.cpu.step_instruction(&mut self.mem, &mut self.ports)?;
         }
         self.cycles += self.cycles_per_step;
@@ -136,8 +218,9 @@ impl Emulator {
         Ok(())
     }
 
-    /// Runs a BIOS service if the processor is at the entry point of
-    /// one, and moves the processor past it. Returns whether it did.
+    /// Runs a BIOS or DOS service if the processor is at the entry
+    /// point of one, and moves the processor past it. Returns whether
+    /// it did.
     ///
     /// An entry point is a one-byte instruction in the BIOS ROM that
     /// does nothing, so stepping past it by hand leaves the processor
@@ -145,20 +228,34 @@ impl Emulator {
     /// runs, because a service may send the processor somewhere else,
     /// and wherever that is has to return to the code after the entry
     /// point.
-    fn run_bios_service(&mut self) -> bool {
-        if self.firmware != Firmware::Bios
+    ///
+    /// The BIOS's entry point for starting an operating system is
+    /// where DOS comes in. The BIOS does nothing there itself, and if
+    /// the machine has DOS, DOS sets itself up.
+    fn run_firmware_service(&mut self) -> bool {
+        if self.firmware == Firmware::None
             || self.cpu.is_halted()
             || self.cpu.regs.seg(SegReg::CS) != bios::SEGMENT
         {
             return false;
         }
-        let Some(service) = bios::service_at(self.cpu.ip) else {
-            return false;
-        };
+        let has_dos = self.firmware == Firmware::Dos;
+        let entry = self.cpu.ip;
 
-        self.cpu.ip = self.cpu.ip.wrapping_add(1);
-        bios::run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
-        true
+        if let Some(service) = bios::service_at(entry) {
+            self.cpu.ip = entry.wrapping_add(1);
+            bios::run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
+            if has_dos && service == bios::Service::Bootstrap {
+                self.dos.boot(&mut self.cpu, &mut self.mem);
+            }
+            return true;
+        }
+        if has_dos && let Some(service) = dos::service_at(entry) {
+            self.cpu.ip = entry.wrapping_add(1);
+            self.dos.run(service, &mut self.cpu, &mut self.mem);
+            return true;
+        }
+        false
     }
 
     /// Runs the machine for at least `budget` cycles and returns how many
@@ -291,6 +388,7 @@ impl Emulator {
 mod tests {
     use super::*;
     use crate::cpu::{Flags, Reg16};
+    use crate::host::MemoryDrive;
     use crate::io::IoBus;
 
     /// A machine with no BIOS: empty memory and untouched hardware,
@@ -300,6 +398,28 @@ mod tests {
             firmware: Firmware::None,
             ..Config::default()
         }
+    }
+
+    /// A machine with the BIOS and no DOS, which has nothing to start
+    /// and waits in the BIOS.
+    fn bios_only() -> Config {
+        Config {
+            firmware: Firmware::Bios,
+            ..Config::default()
+        }
+    }
+
+    /// Everything inside a machine, for telling whether two machines
+    /// are in the same state. A machine cannot be compared whole,
+    /// because the drives it was handed cannot be.
+    fn state(emu: &Emulator) -> (Cpu, Memory, Ports, Dos, u64) {
+        (
+            emu.cpu.clone(),
+            emu.mem.clone(),
+            emu.ports.clone(),
+            emu.dos.clone(),
+            emu.cycles,
+        )
     }
 
     #[test]
@@ -446,10 +566,10 @@ mod tests {
     #[test]
     fn a_budget_of_zero_runs_nothing() {
         let mut emu = machine_running(&[0x40]);
-        let before = emu.clone();
+        let before = state(&emu);
 
         assert_eq!(emu.step_cycles(0), Ok(0));
-        assert_eq!(emu, before);
+        assert_eq!(state(&emu), before);
     }
 
     #[test]
@@ -655,7 +775,7 @@ mod tests {
                 .load(0xFFFF0, &[0xB0, 0x14, 0xE6, 0x43, 0xB0, 0x07, 0xE6, 0x40]);
             emu.mem_mut().load(0xFFFF8, &[0x40, 0xEB, 0xFD]);
             emu.step_cycles(50_000).unwrap();
-            emu
+            state(&emu)
         };
 
         assert_eq!(run(), run());
@@ -685,7 +805,7 @@ mod tests {
 
     #[test]
     fn the_bios_counts_timer_ticks_while_the_machine_idles() {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bios_only());
 
         // A tick is 65,536 pulses of the timer, which is 262,144
         // cycles. Starting the timer makes one tick at once, and three
@@ -757,7 +877,7 @@ mod tests {
         // Every interrupt was ended, and the machine is idle again.
         assert_eq!(emu.ports.read_u8(0x20), 0x00);
         assert!(emu.cpu().is_halted());
-        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x00FA);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
     }
 
     #[test]
@@ -922,7 +1042,7 @@ mod tests {
 
     #[test]
     fn with_nothing_to_start_the_bios_waits_for_interrupts() {
-        let mut emu = Emulator::new(Config::default());
+        let mut emu = Emulator::new(bios_only());
 
         emu.step_cycles(10_000).unwrap();
 
@@ -1066,7 +1186,7 @@ mod tests {
         let run = || {
             let mut emu = Emulator::new(Config::default());
             emu.step_cycles(50_000).unwrap();
-            emu
+            state(&emu)
         };
 
         assert_eq!(run(), run());
@@ -1264,5 +1384,237 @@ mod tests {
         // The cursor has moved on to the third cell.
         assert_eq!(picture[13 * 720 + 18], 0xFFAA_AAAA);
         assert_eq!(picture[13 * 720 + 9], 0xFF00_0000);
+    }
+
+    // --- DOS -------------------------------------------------------------
+
+    /// MOV AX, 4C2Ah / INT 21h: ends with a return code of 2Ah.
+    const ENDS_WITH_42: [u8; 5] = [0xB8, 0x2A, 0x4C, 0xCD, 0x21];
+
+    /// Prints "Hi" through the BIOS and returns.
+    const SAYS_HI: [u8; 13] = [
+        0xB4, 0x0E, // MOV AH, 0Eh
+        0xB0, 0x48, // MOV AL, 'H'
+        0xCD, 0x10, // INT 10h
+        0xB4, 0x0E, // MOV AH, 0Eh
+        0xB0, 0x69, // MOV AL, 'i'
+        0xCD, 0x10, // INT 10h
+        0xC3, // RET
+    ];
+
+    /// JMP to itself: never ends.
+    const SPINS: [u8; 2] = [0xEB, 0xFE];
+
+    /// A machine with DOS and a drive C holding the given files.
+    fn dos_machine(files: &[(&str, &[u8])]) -> Emulator {
+        let mut drive = MemoryDrive::new();
+        for (name, contents) in files {
+            drive.insert(name, contents).unwrap();
+        }
+        let mut host = Host::default();
+        host.mount('C', Box::new(drive)).unwrap();
+        Emulator::with_host(Config::default(), host)
+    }
+
+    /// Runs a machine until the program it was given ends, and returns
+    /// the program's return code. Gives up after about a second of
+    /// emulated time.
+    fn run_to_the_end(emu: &mut Emulator) -> Option<u8> {
+        for _ in 0..500 {
+            if emu.exit_code().is_some() {
+                break;
+            }
+            emu.step_cycles(10_000).unwrap();
+        }
+        emu.exit_code()
+    }
+
+    /// What is on a row of the screen, without the blanks at the end.
+    fn row(emu: &Emulator, row: u32) -> String {
+        let text: String = (0..80)
+            .map(|column| char::from(emu.mem().read_u8(0xB8000 + (row * 80 + column) * 2)))
+            .collect();
+        text.trim_end().to_string()
+    }
+
+    #[test]
+    fn a_machine_has_dos_unless_configured_otherwise() {
+        assert_eq!(Config::default().firmware, Firmware::Dos);
+    }
+
+    #[test]
+    fn with_no_program_named_dos_sets_itself_up_and_waits() {
+        let mut emu = Emulator::new(Config::default());
+
+        emu.step_cycles(10_000).unwrap();
+
+        // Halted in DOS's idle loop, with interrupts enabled.
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(emu.cpu().ip, 0xD003);
+        assert!(emu.cpu().flags.contains(Flags::IF));
+        assert_eq!(emu.cpu().regs.seg(SegReg::SS), 0x0030);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+        // Interrupt 21h leads to DOS, and all of memory is one free
+        // block.
+        assert_eq!(emu.mem().read_u16(0x21 * 4), 0xD020);
+        assert_eq!(emu.mem().read_u16(0x21 * 4 + 2), 0xF000);
+        assert_eq!(emu.mem().read_u8(0x01000), b'Z');
+        assert_eq!(emu.exit_code(), None);
+    }
+
+    #[test]
+    fn dos_keeps_waiting_through_timer_ticks() {
+        let mut emu = Emulator::new(Config::default());
+        emu.step_cycles(1_000_000).unwrap();
+        assert_eq!(tick_count(&emu), 4);
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().ip, 0xD003);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn a_machine_with_the_bios_alone_has_no_dos() {
+        let mut emu = Emulator::new(bios_only());
+        emu.step_cycles(10_000).unwrap();
+        assert_eq!(emu.mem().read_u16(0x21 * 4), 0);
+        assert_eq!(emu.mem().read_u8(0xFD020), 0);
+        assert_eq!(
+            emu.run_program("C:\\ANY.COM", ""),
+            Err(DosError::InvalidFunction)
+        );
+    }
+
+    #[test]
+    fn a_machine_with_no_firmware_cannot_run_a_program() {
+        let mut emu = Emulator::new(bare());
+        assert_eq!(
+            emu.run_program("C:\\ANY.COM", ""),
+            Err(DosError::InvalidFunction)
+        );
+    }
+
+    #[test]
+    fn a_named_program_runs_and_its_return_code_comes_back() {
+        let mut emu = dos_machine(&[("ANSWER.COM", &ENDS_WITH_42)]);
+        assert_eq!(emu.run_program("C:\\ANSWER.COM", ""), Ok(()));
+        assert_eq!(emu.exit_code(), None);
+
+        assert_eq!(run_to_the_end(&mut emu), Some(0x2A));
+
+        // DOS is waiting again, with all of memory free.
+        emu.step_cycles(1_000).unwrap();
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().ip, 0xD003);
+        assert_eq!(emu.mem().read_u16(0x01001), 0);
+    }
+
+    #[test]
+    fn a_program_starts_as_soon_as_the_machine_is_up() {
+        let mut emu = dos_machine(&[("SPINS.COM", &SPINS)]);
+        emu.run_program("SPINS.COM", "").unwrap();
+
+        // The BIOS sets the machine up, the first timer tick is
+        // counted, and interrupt 19h leads to DOS, which finds the
+        // program waiting. That is a few dozen steps.
+        for _ in 0..50 {
+            if emu.cpu().regs.seg(SegReg::CS) != 0xF000 && emu.cycles() > 0 {
+                break;
+            }
+            emu.step_instruction().unwrap();
+        }
+
+        assert_eq!(emu.cpu().ip, 0x0100);
+        let psp = emu.cpu().regs.seg(SegReg::CS);
+        assert_eq!(psp, 0x0104);
+        assert_eq!(emu.mem().read_u16(u32::from(psp) * 16), 0x20CD);
+    }
+
+    #[test]
+    fn a_program_that_just_returns_ends_through_its_psp() {
+        let mut emu = dos_machine(&[("HI.COM", &SAYS_HI)]);
+        emu.run_program("C:\\HI.COM", "").unwrap();
+
+        assert_eq!(run_to_the_end(&mut emu), Some(0));
+        assert_eq!(row(&emu, 0), "Hi");
+    }
+
+    #[test]
+    fn a_program_can_end_with_interrupt_20h() {
+        let mut emu = dos_machine(&[("QUIT.COM", &[0xCD, 0x20])]);
+        emu.run_program("QUIT.COM", "").unwrap();
+        assert_eq!(run_to_the_end(&mut emu), Some(0));
+    }
+
+    #[test]
+    fn a_program_named_while_dos_waits_starts_within_a_tick() {
+        let mut emu = dos_machine(&[("ANSWER.COM", &ENDS_WITH_42), ("QUIT.COM", &[0xCD, 0x20])]);
+        emu.step_cycles(100_000).unwrap();
+        assert!(emu.cpu().is_halted());
+
+        emu.run_program("ANSWER.COM", "").unwrap();
+        assert_eq!(run_to_the_end(&mut emu), Some(0x2A));
+
+        // And another after that.
+        emu.run_program("QUIT.COM", "").unwrap();
+        assert_eq!(emu.exit_code(), None);
+        assert_eq!(run_to_the_end(&mut emu), Some(0));
+    }
+
+    #[test]
+    fn a_program_cannot_be_named_while_another_runs() {
+        let mut emu = dos_machine(&[("SPINS.COM", &SPINS), ("QUIT.COM", &[0xCD, 0x20])]);
+        emu.run_program("SPINS.COM", "").unwrap();
+        emu.step_cycles(10_000).unwrap();
+        assert_eq!(emu.run_program("QUIT.COM", ""), Err(DosError::AccessDenied));
+        assert_eq!(emu.exit_code(), None);
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_reported_when_it_is_named() {
+        let mut emu = dos_machine(&[("QUIT.COM", &[0xCD, 0x20])]);
+        assert_eq!(
+            emu.run_program("MISSING.COM", ""),
+            Err(DosError::FileNotFound)
+        );
+        assert_eq!(
+            emu.run_program("D:QUIT.COM", ""),
+            Err(DosError::InvalidDrive)
+        );
+        assert_eq!(
+            Emulator::new(Config::default()).run_program("QUIT.COM", ""),
+            Err(DosError::InvalidDrive)
+        );
+    }
+
+    #[test]
+    fn a_reset_ends_the_running_program_without_a_return_code() {
+        let mut emu = dos_machine(&[("SPINS.COM", &SPINS), ("QUIT.COM", &[0xCD, 0x20])]);
+        emu.run_program("SPINS.COM", "").unwrap();
+        emu.step_cycles(10_000).unwrap();
+        assert_eq!(emu.cpu().ip, 0x0100);
+
+        emu.reset();
+        emu.step_cycles(10_000).unwrap();
+
+        // DOS is up again and waiting, and will take a new program.
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().ip, 0xD003);
+        assert_eq!(emu.exit_code(), None);
+        emu.run_program("QUIT.COM", "").unwrap();
+        assert_eq!(run_to_the_end(&mut emu), Some(0));
+    }
+
+    #[test]
+    fn the_same_program_run_twice_ends_in_the_same_state() {
+        let run = || {
+            let mut emu = dos_machine(&[("HI.COM", &SAYS_HI)]);
+            emu.run_program("HI.COM", "").unwrap();
+            emu.step_cycles(200_000).unwrap();
+            assert_eq!(emu.exit_code(), Some(0));
+            state(&emu)
+        };
+
+        assert_eq!(run(), run());
     }
 }

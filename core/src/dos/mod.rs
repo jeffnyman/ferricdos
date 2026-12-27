@@ -1,0 +1,587 @@
+//! DOS: the operating system.
+//!
+//! The BIOS knows about hardware. DOS is what knows about programs and
+//! files: it loads a program into memory, hands it a command line,
+//! gives it memory and files when it asks, and cleans up when it ends.
+//! A program asks through software interrupts 20h to 2Fh, and almost
+//! always through 21h.
+//!
+//! FerricDOS does not run Microsoft's DOS, and it is not a clone of it
+//! either. Like the BIOS here, it is the interface and not the
+//! insides: what a program puts in which register, what comes back,
+//! and what the program finds in memory. That interface is built from
+//! Ralf Brown's Interrupt List.
+//!
+//! It is also built the way the BIOS is. The services are Rust code,
+//! behind real entry points in the ROM (see [`rom`]) that the
+//! interrupt vectors point at. What a program can look at is kept in
+//! the machine's own memory, where it would be under a real DOS: the
+//! program segment prefix, the environment, and the chain of memory
+//! blocks. What is kept on the Rust side, in [`Dos`], is what a
+//! program has no business looking at.
+//!
+//! There is no command interpreter. Whoever owns the emulator names a
+//! program, and DOS runs it. When the machine starts, the BIOS raises
+//! interrupt 19h to start an operating system, which is where DOS sets
+//! itself up. Then it waits, and whenever it is waiting and a program
+//! has been named, it loads the program and lets it run. When the
+//! program ends, DOS goes back to waiting.
+
+mod arena;
+mod functions;
+mod program;
+mod rom;
+
+pub(crate) use rom::install;
+
+use crate::bios;
+use crate::cpu::{Cpu, Reg16, SegReg};
+use crate::host::{Access, DosError, DosPath, Drive, Host};
+use crate::memory::Memory;
+
+/// A piece of DOS that runs as Rust code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Service {
+    /// Waiting with no program running, and starting one if one has
+    /// been named.
+    Idle,
+    /// Interrupt 20h: ending a program.
+    Terminate,
+    /// Interrupt 21h: the DOS functions.
+    Functions,
+}
+
+/// The service whose entry point is at an offset into the ROM's
+/// segment, if there is one there.
+pub(crate) fn service_at(offset: u16) -> Option<Service> {
+    match offset {
+        rom::IDLE => Some(Service::Idle),
+        rom::TERMINATE => Some(Service::Terminate),
+        rom::FUNCTIONS => Some(Service::Functions),
+        _ => None,
+    }
+}
+
+/// The longest file DOS will read in as a program: all of conventional
+/// memory. Anything longer cannot fit, so there is no use reading it.
+const LARGEST_PROGRAM: u32 = 640 * 1024;
+
+/// What DOS keeps to itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Dos {
+    /// A program that has been named and not yet started.
+    waiting: Option<program::Program>,
+    /// The PSP of the program that is running, if one is.
+    current_psp: Option<u16>,
+    /// The return code of the last program to end.
+    exit_code: Option<u8>,
+}
+
+impl Dos {
+    /// Sets DOS up, as it is when the machine has just started: its
+    /// interrupt vectors in place, all of memory free, and no program
+    /// running. A program that was named and has not started yet is
+    /// still waiting. The processor is sent off to wait.
+    pub(crate) fn boot(&mut self, cpu: &mut Cpu, mem: &mut Memory) {
+        self.reset();
+        rom::set_up_vectors(mem);
+        arena::init(mem);
+        cpu.regs.set_seg(SegReg::CS, bios::SEGMENT);
+        cpu.ip = rom::IDLE;
+        // The interrupt that led here is never returned from, so what
+        // it left on the stack is dropped.
+        cpu.regs.set_seg(SegReg::SS, program::DOS_STACK_SEGMENT);
+        cpu.regs.set16(Reg16::SP, program::DOS_STACK_TOP);
+    }
+
+    /// Forgets the program that was running, for when the machine is
+    /// reset under it.
+    pub(crate) fn reset(&mut self) {
+        self.current_psp = None;
+        self.exit_code = None;
+    }
+
+    /// Runs a service against the machine. The caller has already
+    /// moved the processor past the entry point.
+    pub(crate) fn run(&mut self, service: Service, cpu: &mut Cpu, mem: &mut Memory) {
+        match service {
+            Service::Idle => self.start_waiting_program(cpu, mem),
+            Service::Terminate => self.end_program(cpu, mem, 0),
+            Service::Functions => functions::call(self, cpu, mem),
+        }
+    }
+
+    /// Names a program to run and what to put on its command line.
+    ///
+    /// The file is read from its drive here and now. The program
+    /// starts the next time DOS is waiting with nothing running, which
+    /// is at once if the machine has not started yet.
+    pub(crate) fn run_program(
+        &mut self,
+        host: &mut Host,
+        path: &str,
+        arguments: &str,
+    ) -> Result<(), DosError> {
+        if self.current_psp.is_some() {
+            return Err(DosError::AccessDenied);
+        }
+        let tail = command_tail(arguments)?;
+        let (letter, path) = split_drive(host, path)?;
+        let name = path
+            .name()
+            .ok_or(DosError::FileNotFound)?
+            .base()
+            .to_string();
+        let drive = host.drive(letter).ok_or(DosError::InvalidDrive)?;
+        let image = read_file(drive, &path)?;
+        program::check(&image)?;
+
+        self.exit_code = None;
+        self.waiting = Some(program::Program {
+            path: format!("{letter}:{path}"),
+            name,
+            image,
+            tail,
+        });
+        Ok(())
+    }
+
+    /// The return code of the last program to end, until another is
+    /// named.
+    pub(crate) fn exit_code(&self) -> Option<u8> {
+        self.exit_code
+    }
+
+    /// Starts the program that is waiting, if one is and nothing is
+    /// running.
+    fn start_waiting_program(&mut self, cpu: &mut Cpu, mem: &mut Memory) {
+        if self.current_psp.is_some() {
+            return;
+        }
+        let Some(program) = self.waiting.take() else {
+            return;
+        };
+        // Nothing stays in memory between programs, so each one starts
+        // with all of it, whatever state the last one left the chain
+        // of blocks in. With all of memory free, a program that passed
+        // the check when it was named always fits.
+        arena::init(mem);
+        rom::set_up_vectors(mem);
+        if let Ok(psp) = program::load(cpu, mem, &program, None) {
+            self.current_psp = Some(psp);
+        }
+    }
+
+    /// Ends the program that is running and notes its return code.
+    fn end_program(&mut self, cpu: &mut Cpu, mem: &mut Memory, code: u8) {
+        let Some(psp) = self.current_psp else {
+            return;
+        };
+        self.current_psp = program::end(cpu, mem, psp);
+        if self.current_psp.is_none() {
+            self.exit_code = Some(code);
+        }
+    }
+}
+
+/// Splits a path into its drive letter and the path on that drive. A
+/// path with no letter is on drive C if there is one, and otherwise on
+/// the first drive there is.
+fn split_drive(host: &Host, path: &str) -> Result<(char, DosPath), DosError> {
+    let mut characters = path.chars();
+    let (letter, rest) = match (characters.next(), characters.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+            (letter.to_ascii_uppercase(), characters.as_str())
+        }
+        _ => {
+            let letters = host.letters();
+            let default = if letters.contains(&'C') {
+                Some('C')
+            } else {
+                letters.first().copied()
+            };
+            (default.ok_or(DosError::InvalidDrive)?, path)
+        }
+    };
+    Ok((letter, DosPath::parse(rest)?))
+}
+
+/// What goes in the PSP for a command line: the arguments, led by a
+/// space as they are when typed after a program's name.
+fn command_tail(arguments: &str) -> Result<Vec<u8>, DosError> {
+    let plain = arguments
+        .bytes()
+        .all(|byte| byte.is_ascii() && byte != b'\r' && byte != b'\n' && byte != 0);
+    if !plain {
+        return Err(DosError::InvalidData);
+    }
+    let mut tail = Vec::new();
+    if !arguments.is_empty() && !arguments.starts_with(' ') {
+        tail.push(b' ');
+    }
+    tail.extend_from_slice(arguments.as_bytes());
+    if tail.len() > program::TAIL_LIMIT {
+        return Err(DosError::InvalidData);
+    }
+    Ok(tail)
+}
+
+/// Reads a whole file from a drive.
+fn read_file(drive: &mut dyn Drive, path: &DosPath) -> Result<Vec<u8>, DosError> {
+    let size = drive.entry(path)?.size;
+    let file = drive.open(path, Access::Read)?;
+    if size > LARGEST_PROGRAM {
+        drive.close(file);
+        return Err(DosError::InsufficientMemory);
+    }
+    let mut image = vec![0; size as usize];
+    let mut filled = 0;
+    let result = loop {
+        match drive.read(file, &mut image[filled..]) {
+            Ok(0) => break Ok(()),
+            Ok(count) => filled += count,
+            Err(error) => break Err(error),
+        }
+    };
+    drive.close(file);
+    image.truncate(filled);
+    result.map(|()| image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::CpuModel;
+    use crate::host::MemoryDrive;
+
+    /// A program that does nothing but end.
+    const IMAGE: [u8; 5] = [0xB8, 0x2A, 0x4C, 0xCD, 0x21];
+
+    /// A host with a drive C holding a program in a directory, and a
+    /// drive A holding another.
+    fn host() -> Host {
+        let mut c = MemoryDrive::new();
+        c.insert("GAMES\\ROGUE.COM", &IMAGE).unwrap();
+        c.insert("NOTES.TXT", b"not a program, but DOS cannot tell")
+            .unwrap();
+        c.insert("WINDOWS.EXE", b"MZ\x90\x00").unwrap();
+        c.insert("HUGE.COM", &vec![0x90; 70_000]).unwrap();
+        let mut a = MemoryDrive::new();
+        a.insert("FLOPPY.COM", &IMAGE).unwrap();
+
+        let mut host = Host::default();
+        host.mount('C', Box::new(c)).unwrap();
+        host.mount('A', Box::new(a)).unwrap();
+        host
+    }
+
+    fn booted() -> (Dos, Cpu, Memory) {
+        let mut cpu = Cpu::new(CpuModel::Intel8088);
+        let mut mem = Memory::new();
+        let mut dos = Dos::default();
+        dos.boot(&mut cpu, &mut mem);
+        (dos, cpu, mem)
+    }
+
+    #[test]
+    fn the_entry_points_are_where_the_rom_puts_them() {
+        assert_eq!(service_at(0xD000), Some(Service::Idle));
+        assert_eq!(service_at(0xD010), Some(Service::Terminate));
+        assert_eq!(service_at(0xD020), Some(Service::Functions));
+        assert_eq!(service_at(0xD030), None);
+        assert_eq!(service_at(0xD001), None);
+    }
+
+    #[test]
+    fn booting_sets_up_the_vectors_and_the_arena_and_waits() {
+        let (dos, cpu, mem) = booted();
+        assert_eq!(mem.read_u16(0x21 * 4), 0xD020);
+        assert_eq!(mem.read_u16(0x21 * 4 + 2), 0xF000);
+        assert_eq!(arena::blocks(&mem).unwrap().len(), 1);
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0xD000);
+        assert_eq!(cpu.regs.seg(SegReg::SS), 0x0030);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0100);
+        assert_eq!(dos.exit_code(), None);
+    }
+
+    #[test]
+    fn with_no_program_named_waiting_changes_nothing() {
+        let (mut dos, mut cpu, mut mem) = booted();
+        let before = (dos.clone(), cpu.clone(), mem.clone());
+        dos.run(Service::Idle, &mut cpu, &mut mem);
+        assert_eq!((dos, cpu, mem), before);
+    }
+
+    #[test]
+    fn a_named_program_starts_when_dos_is_next_waiting() {
+        let (mut dos, mut cpu, mut mem) = booted();
+        let mut host = host();
+        assert_eq!(
+            dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "/A"),
+            Ok(())
+        );
+        // Naming it loads nothing.
+        assert_eq!(arena::blocks(&mem).unwrap().len(), 1);
+
+        dos.run(Service::Idle, &mut cpu, &mut mem);
+
+        let psp = dos.current_psp.unwrap();
+        assert_eq!(cpu.regs.seg(SegReg::CS), psp);
+        assert_eq!(cpu.ip, 0x0100);
+        assert_eq!(mem.read_u8(u32::from(psp) * 16 + 0x100), 0xB8);
+        assert_eq!(mem.read_u8(u32::from(psp) * 16 + 0x80), 3);
+        assert_eq!(dos.waiting, None);
+    }
+
+    #[test]
+    fn a_program_named_before_the_machine_starts_waits_through_the_boot() {
+        let mut dos = Dos::default();
+        let mut host = host();
+        dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
+            .unwrap();
+        let mut cpu = Cpu::new(CpuModel::Intel8088);
+        let mut mem = Memory::new();
+        dos.boot(&mut cpu, &mut mem);
+        assert!(dos.waiting.is_some());
+    }
+
+    #[test]
+    fn the_program_knows_the_path_it_came_from_in_capitals() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        dos.run_program(&mut host, "c:/games/rogue.com", "")
+            .unwrap();
+        let waiting = dos.waiting.unwrap();
+        assert_eq!(waiting.path, "C:\\GAMES\\ROGUE.COM");
+        assert_eq!(waiting.name, "ROGUE");
+        assert_eq!(waiting.image, IMAGE);
+    }
+
+    #[test]
+    fn a_path_with_no_drive_is_on_drive_c() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        assert_eq!(dos.run_program(&mut host, "\\GAMES\\ROGUE.COM", ""), Ok(()));
+        assert_eq!(dos.waiting.unwrap().path, "C:\\GAMES\\ROGUE.COM");
+    }
+
+    #[test]
+    fn with_no_drive_c_a_path_with_no_drive_is_on_the_first_drive() {
+        let (mut dos, _, _) = booted();
+        let mut drive = MemoryDrive::new();
+        drive.insert("FLOPPY.COM", &IMAGE).unwrap();
+        let mut host = Host::default();
+        host.mount('B', Box::new(drive)).unwrap();
+        assert_eq!(dos.run_program(&mut host, "FLOPPY.COM", ""), Ok(()));
+        assert_eq!(dos.waiting.unwrap().path, "B:\\FLOPPY.COM");
+    }
+
+    #[test]
+    fn a_program_can_come_from_any_drive() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        assert_eq!(dos.run_program(&mut host, "a:floppy.com", ""), Ok(()));
+        assert_eq!(dos.waiting.unwrap().path, "A:\\FLOPPY.COM");
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_found_is_not_named() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        let mut run = |path| dos.run_program(&mut host, path, "");
+        assert_eq!(run("C:\\MISSING.COM"), Err(DosError::FileNotFound));
+        assert_eq!(run("C:\\NOWHERE\\ROGUE.COM"), Err(DosError::PathNotFound));
+        assert_eq!(run("D:\\ROGUE.COM"), Err(DosError::InvalidDrive));
+        assert_eq!(run("C:\\"), Err(DosError::FileNotFound));
+        assert_eq!(run(""), Err(DosError::FileNotFound));
+        assert_eq!(run("C:\\GAMES"), Err(DosError::AccessDenied));
+        assert_eq!(run("C:\\GAMES\\..\\NOTES.TXT"), Err(DosError::PathNotFound));
+        assert_eq!(dos.waiting, None);
+    }
+
+    #[test]
+    fn with_no_drives_at_all_there_is_nothing_to_run() {
+        let (mut dos, _, _) = booted();
+        let mut host = Host::default();
+        assert_eq!(
+            dos.run_program(&mut host, "ROGUE.COM", ""),
+            Err(DosError::InvalidDrive)
+        );
+    }
+
+    #[test]
+    fn a_file_dos_cannot_load_is_not_named() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        assert_eq!(
+            dos.run_program(&mut host, "C:\\WINDOWS.EXE", ""),
+            Err(DosError::InvalidFormat)
+        );
+        assert_eq!(
+            dos.run_program(&mut host, "C:\\HUGE.COM", ""),
+            Err(DosError::InsufficientMemory)
+        );
+    }
+
+    #[test]
+    fn a_file_far_too_big_to_be_a_program_is_not_even_read() {
+        let (mut dos, _, _) = booted();
+        let mut drive = MemoryDrive::new();
+        drive.insert("VAST.COM", &vec![0; 700_000]).unwrap();
+        let mut host = Host::default();
+        host.mount('C', Box::new(drive)).unwrap();
+        assert_eq!(
+            dos.run_program(&mut host, "VAST.COM", ""),
+            Err(DosError::InsufficientMemory)
+        );
+        // The file was closed again: it can be deleted.
+        let path = DosPath::parse("VAST.COM").unwrap();
+        assert_eq!(host.drive('C').unwrap().delete(&path), Ok(()));
+    }
+
+    #[test]
+    fn any_file_that_is_not_an_exe_loads_as_a_com_program() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        assert_eq!(dos.run_program(&mut host, "C:\\NOTES.TXT", ""), Ok(()));
+    }
+
+    #[test]
+    fn the_file_is_closed_once_it_has_been_read() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
+            .unwrap();
+        let path = DosPath::parse("GAMES\\ROGUE.COM").unwrap();
+        assert_eq!(host.drive('C').unwrap().delete(&path), Ok(()));
+    }
+
+    #[test]
+    fn arguments_become_a_command_tail_led_by_a_space() {
+        assert_eq!(command_tail(""), Ok(b"".to_vec()));
+        assert_eq!(command_tail("/A file"), Ok(b" /A file".to_vec()));
+        assert_eq!(command_tail(" /A file"), Ok(b" /A file".to_vec()));
+        assert_eq!(command_tail("  two"), Ok(b"  two".to_vec()));
+    }
+
+    #[test]
+    fn arguments_must_fit_and_be_plain_text() {
+        assert!(command_tail(&"x".repeat(125)).is_ok());
+        assert_eq!(command_tail(&"x".repeat(126)), Err(DosError::InvalidData));
+        assert!(command_tail(&format!(" {}", "x".repeat(125))).is_ok());
+        assert_eq!(command_tail("caf\u{e9}"), Err(DosError::InvalidData));
+        assert_eq!(command_tail("one\rtwo"), Err(DosError::InvalidData));
+        assert_eq!(command_tail("one\ntwo"), Err(DosError::InvalidData));
+        assert_eq!(command_tail("one\0two"), Err(DosError::InvalidData));
+    }
+
+    #[test]
+    fn bad_arguments_keep_a_program_from_being_named() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        assert_eq!(
+            dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "one\rtwo"),
+            Err(DosError::InvalidData)
+        );
+        assert_eq!(dos.waiting, None);
+    }
+
+    #[test]
+    fn a_program_cannot_be_named_while_another_runs() {
+        let (mut dos, mut cpu, mut mem) = booted();
+        let mut host = host();
+        dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
+            .unwrap();
+        dos.run(Service::Idle, &mut cpu, &mut mem);
+        assert_eq!(
+            dos.run_program(&mut host, "A:\\FLOPPY.COM", ""),
+            Err(DosError::AccessDenied)
+        );
+    }
+
+    #[test]
+    fn naming_a_second_program_before_the_first_starts_replaces_it() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
+            .unwrap();
+        dos.run_program(&mut host, "A:\\FLOPPY.COM", "").unwrap();
+        assert_eq!(dos.waiting.unwrap().name, "FLOPPY");
+    }
+
+    #[test]
+    fn interrupt_20h_ends_the_program_with_a_return_code_of_zero() {
+        let (mut dos, mut cpu, mut mem) = booted();
+        let mut host = host();
+        dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
+            .unwrap();
+        dos.run(Service::Idle, &mut cpu, &mut mem);
+        assert_eq!(dos.exit_code(), None);
+
+        dos.run(Service::Terminate, &mut cpu, &mut mem);
+
+        assert_eq!(dos.exit_code(), Some(0));
+        assert_eq!(dos.current_psp, None);
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0xD000);
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0100);
+    }
+
+    #[test]
+    fn ending_a_program_when_none_is_running_does_nothing() {
+        let (mut dos, mut cpu, mut mem) = booted();
+        cpu.ip = 0xD011;
+        dos.run(Service::Terminate, &mut cpu, &mut mem);
+        assert_eq!(dos.exit_code(), None);
+        assert_eq!(cpu.ip, 0xD011);
+    }
+
+    #[test]
+    fn a_second_program_can_run_after_the_first_ends() {
+        let (mut dos, mut cpu, mut mem) = booted();
+        let mut host = host();
+        dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
+            .unwrap();
+        dos.run(Service::Idle, &mut cpu, &mut mem);
+        let first = dos.current_psp;
+        dos.run(Service::Terminate, &mut cpu, &mut mem);
+
+        assert_eq!(dos.run_program(&mut host, "A:\\FLOPPY.COM", ""), Ok(()));
+        // Naming a program forgets the last one's return code.
+        assert_eq!(dos.exit_code(), None);
+        dos.run(Service::Idle, &mut cpu, &mut mem);
+        assert_eq!(dos.current_psp, first);
+        assert_eq!(cpu.ip, 0x0100);
+    }
+
+    #[test]
+    fn a_program_starts_with_all_of_memory_even_after_one_that_wrecked_it() {
+        let (mut dos, mut cpu, mut mem) = booted();
+        let mut host = host();
+        mem.write_u8(0x01000, 0x00);
+        mem.write_u16(0x22 * 4, 0x1234);
+        dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
+            .unwrap();
+        dos.run(Service::Idle, &mut cpu, &mut mem);
+        assert!(dos.current_psp.is_some());
+        assert_eq!(arena::blocks(&mem).unwrap().len(), 2);
+        // The program will come back to DOS when it ends.
+        let psp = u32::from(dos.current_psp.unwrap()) * 16;
+        assert_eq!(mem.read_u16(psp + 0x0A), 0xD000);
+    }
+
+    #[test]
+    fn a_reset_forgets_the_running_program_and_keeps_one_that_is_waiting() {
+        let (mut dos, mut cpu, mut mem) = booted();
+        let mut host = host();
+        dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
+            .unwrap();
+        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.reset();
+        assert_eq!(dos.current_psp, None);
+        assert_eq!(dos.run_program(&mut host, "A:\\FLOPPY.COM", ""), Ok(()));
+        dos.reset();
+        assert!(dos.waiting.is_some());
+    }
+}

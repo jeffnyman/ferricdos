@@ -48,6 +48,10 @@ use crate::memory::{Memory, physical_address};
 pub(crate) enum Service {
     /// Setting the machine up after power-on or a reset.
     PowerOn,
+    /// Interrupt 19h: starting an operating system. The BIOS has
+    /// nothing to do here itself. The entry point is where the
+    /// emulator lets DOS set itself up, if the machine has DOS.
+    Bootstrap,
     /// Interrupt 9: taking a byte from the keyboard.
     KeyPressed,
     /// Interrupt 16h: giving a program the keys that were typed.
@@ -71,6 +75,7 @@ pub(crate) enum Service {
 pub(crate) fn service_at(offset: u16) -> Option<Service> {
     match offset {
         rom::POWER_ON => Some(Service::PowerOn),
+        rom::BOOTSTRAP => Some(Service::Bootstrap),
         rom::KEY_PRESSED => Some(Service::KeyPressed),
         rom::KEYBOARD_SERVICE => Some(Service::Keyboard),
         rom::VIDEO => Some(Service::Video),
@@ -93,6 +98,7 @@ pub(crate) fn service_at(offset: u16) -> Option<Service> {
 pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     match service {
         Service::PowerOn => post::power_on(cpu, mem, ports),
+        Service::Bootstrap => {}
         Service::KeyPressed => keyboard::key_pressed(cpu, mem, ports),
         Service::Keyboard => keyboard::keyboard_service(cpu, mem),
         Service::Video => video::video_service(cpu, mem, ports),
@@ -112,7 +118,7 @@ pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut
 /// a flag, as many do with the carry flag, has to change the saved
 /// copy. Changing the processor's own flags would be undone by the
 /// return.
-fn set_returned_flags(cpu: &Cpu, mem: &mut Memory, flags: Flags, on: bool) {
+pub(crate) fn set_returned_flags(cpu: &Cpu, mem: &mut Memory, flags: Flags, on: bool) {
     // Above the stack pointer: the return offset, the return segment,
     // and then the flags.
     let saved = physical_address(
