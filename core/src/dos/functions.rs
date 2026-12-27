@@ -57,7 +57,9 @@
 //! 48h  allocate memory
 //! 49h  free memory
 //! 4Ah  resize a block of memory
+//! 4Bh  load a program, and run it     (in `exec`)
 //! 4Ch  end the program with a return code
+//! 4Dh  get a program's return code     (in `exec`)
 //! 4Eh  find the first file that fits   (in `search`)
 //! 4Fh  find the next                   (in `search`)
 //! 50h  set the current PSP
@@ -75,6 +77,7 @@
 //! missing are functions a real DOS does have, and a program told
 //! plainly that one failed has a chance of coping.
 
+use super::exec::{self, Ending};
 use super::{Dos, arena, clock, console, directories, files, program, rom, search};
 use crate::bios::set_returned_flags;
 use crate::cpu::{Cpu, Flags, Reg8, Reg16, SegReg};
@@ -109,12 +112,12 @@ pub(super) fn call(
 
     let result = match cpu.regs.get8(Reg8::AH) {
         0x00 => {
-            dos.end_program(cpu, mem, host, 0);
+            dos.end_program(cpu, mem, host, 0, Ending::Normal);
             return;
         }
         0x4C => {
             let code = cpu.regs.get8(Reg8::AL);
-            dos.end_program(cpu, mem, host, code);
+            dos.end_program(cpu, mem, host, code, Ending::Normal);
             return;
         }
         // These report in their own ways, and may send the processor
@@ -162,6 +165,12 @@ pub(super) fn call(
         0x48 => allocate(dos, cpu, mem),
         0x49 => arena::free(mem, cpu.regs.seg(SegReg::ES)),
         0x4A => resize(cpu, mem),
+        // A program that is started has nothing reported to it.
+        0x4B => match exec::call(dos, cpu, mem, host) {
+            Some(result) => result,
+            None => return,
+        },
+        0x4D => return exec::return_code(dos, cpu),
         0x4E => search::find_first(dos, cpu, mem, host),
         0x4F => search::find_next(dos, mem, host),
         0x50 => {
@@ -280,6 +289,8 @@ mod tests {
             name: "TEST".into(),
             image: vec![0x90],
             tail: Vec::new(),
+            variables: None,
+            fcbs: None,
         };
         let psp = program::load(&mut cpu, &mut mem, &image, None).unwrap();
         dos.current_psp = Some(psp);
@@ -432,7 +443,7 @@ mod tests {
     #[test]
     fn a_damaged_chain_of_blocks_is_reported() {
         let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
-        mem.write_u8(0x01000, 0x00);
+        mem.write_u8(0x10000, 0x00);
         cpu.regs.set16(Reg16::BX, 0x0010);
         function(&mut dos, &mut cpu, &mut mem, 0x48);
         assert!(returned(&cpu, &mem).contains(Flags::CF));
@@ -456,7 +467,7 @@ mod tests {
         assert_eq!(dos.current_psp, None);
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.ip, 0xD000);
-        assert_eq!(arena::largest_free(&mut mem), Ok(0x9EFF));
+        assert_eq!(arena::largest_free(&mut mem), Ok(0x8FFF));
     }
 
     #[test]

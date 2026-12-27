@@ -111,6 +111,22 @@ impl Searches {
         }
     }
 
+    /// Where the disk transfer area is, as a segment and an offset.
+    pub fn dta(&self) -> (u16, u16) {
+        self.dta
+    }
+
+    /// Puts the disk transfer area where a program that has just
+    /// started finds it, in its PSP.
+    pub fn set_dta(&mut self, psp: u16) {
+        self.dta = (psp, DEFAULT_DTA);
+    }
+
+    /// Puts the disk transfer area back where it was.
+    pub fn restore_dta(&mut self, dta: (u16, u16)) {
+        self.dta = dta;
+    }
+
     /// The address of a byte of the disk transfer area.
     fn at(&self, offset: u16) -> u32 {
         physical_address(self.dta.0, self.dta.1.wrapping_add(offset))

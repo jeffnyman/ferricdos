@@ -31,6 +31,7 @@ mod arena;
 mod clock;
 mod console;
 mod directories;
+mod exec;
 mod files;
 mod functions;
 mod paths;
@@ -42,6 +43,7 @@ mod testing;
 
 pub(crate) use rom::install;
 
+use self::exec::Ending;
 use crate::bios;
 use crate::cpu::{Cpu, Reg16, SegReg};
 use crate::host::{Access, DosError, DosPath, Drive, Host};
@@ -110,6 +112,9 @@ pub(crate) struct Dos {
     /// Whether a program has asked for Ctrl-C to be watched for during
     /// every function. It is remembered and has no effect yet.
     break_checking: bool,
+    /// How the last program to end ended and its return code, as
+    /// function 4Dh gives them, until one that started it has asked.
+    child_ended: u16,
 }
 
 impl Dos {
@@ -140,6 +145,7 @@ impl Dos {
         self.directories = paths::Directories::at_start(host);
         self.searches = search::Searches::default();
         self.break_checking = false;
+        self.child_ended = 0;
     }
 
     /// Runs a service against the machine. The caller has already
@@ -154,10 +160,10 @@ impl Dos {
     ) {
         match service {
             Service::Idle => self.start_waiting_program(cpu, mem, host),
-            Service::Terminate => self.end_program(cpu, mem, host, 0),
+            Service::Terminate => self.end_program(cpu, mem, host, 0, Ending::Normal),
             Service::Functions => functions::call(self, cpu, mem, ports, host),
             Service::BreakReturned => console::break_returned(self, cpu, mem, host),
-            Service::BreakDefault => self.end_program(cpu, mem, host, 0),
+            Service::BreakDefault => self.end_program(cpu, mem, host, 0, Ending::CtrlC),
             Service::FastOutput => console::fast_output(cpu, mem, ports),
         }
     }
@@ -196,6 +202,8 @@ impl Dos {
             name,
             image,
             tail,
+            variables: None,
+            fcbs: None,
         });
         Ok(())
     }
@@ -231,14 +239,29 @@ impl Dos {
     }
 
     /// Ends the program that is running and notes its return code.
-    fn end_program(&mut self, cpu: &mut Cpu, mem: &mut Memory, host: &mut Host, code: u8) {
+    ///
+    /// If another program started it, that one carries on from where
+    /// it asked. If not, the machine has nothing left to run.
+    fn end_program(
+        &mut self,
+        cpu: &mut Cpu,
+        mem: &mut Memory,
+        host: &mut Host,
+        code: u8,
+        ending: Ending,
+    ) {
         let Some(psp) = self.current_psp else {
             return;
         };
         let now = Some(self.clock.now(mem));
         self.files.close_handles(mem, host, psp, now);
         self.current_psp = program::end(cpu, mem, psp);
-        if self.current_psp.is_none() {
+        self.child_ended = u16::from_be_bytes([ending as u8, code]);
+        self.console = console::Console::default();
+        if let Some(parent) = self.current_psp {
+            let dta = program::resume(cpu, mem, parent);
+            self.searches.restore_dta(dta);
+        } else {
             self.exit_code = Some(code);
             // With no program left, nothing has a use for a file that
             // was left open some other way.

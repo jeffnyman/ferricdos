@@ -31,18 +31,24 @@ controller, a timer, a keyboard, a video adapter that draws 80 columns of
 text, and a BIOS that sets them up, keeps the time of day, turns key
 presses into typing, and puts text on the screen.
 
-On top of that there is the start of a DOS. It can load a `.COM` program
+On top of that there is a DOS. It can load a `.COM` or an `.EXE` program
 from a drive, hand it a command line and memory, and take the machine back
-when the program ends. The program can print, read keys, and read a line
+when the program ends. A program can start another and wait for it. The
+program can print, read keys, and read a line
 of typing through DOS, and Ctrl-C stops it. It can open, create, read,
 write, rename, and delete files on its drives, make and list
 directories, and ask the date and time. A drive is either a directory on
 the host or a set of files held in memory. The clock is set once from a
 time the frontend supplies and then keeps the machine's own time.
 
-What it cannot do yet is run a program you would recognize, because only
-`.COM` programs load, and nearly everything worth running is an `.EXE`.
-Those come next, along with a program starting another.
+That is enough DOS for a program that keeps to text. Everything so far
+has been tested with small programs written for the purpose, and no
+program from the period has been run yet, so expect the first real one to
+find something missing. Known gaps are the old file control block
+functions, programs that stay in memory after they end, and a command
+interpreter: the frontend names the program to run.
+
+What comes next is graphics, the modes games draw in, and the PC speaker.
 
 ## A clean-room implementation
 

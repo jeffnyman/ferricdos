@@ -67,6 +67,7 @@
 
 use std::collections::VecDeque;
 
+use super::exec::Ending;
 use super::{Dos, rom};
 use crate::bios::console as bios;
 use crate::bios::set_returned_flags;
@@ -449,7 +450,7 @@ pub(super) fn break_returned(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, hos
     }
     cpu.regs.set16(Reg16::SP, stack);
     if cpu.flags.contains(Flags::CF) {
-        dos.end_program(cpu, mem, host, 0);
+        dos.end_program(cpu, mem, host, 0, Ending::CtrlC);
     }
 }
 

@@ -29,9 +29,21 @@
 use crate::host::DosError;
 use crate::memory::{Memory, physical_address};
 
-/// The segment of the first header. Below it are the interrupt
-/// vectors, the BIOS data area, and room set aside for DOS's own data.
-pub(super) const START: u16 = 0x0100;
+/// The segment of the first header, at 64 KB. Below it are the
+/// interrupt vectors, the BIOS data area, and the room a real DOS
+/// takes up itself.
+///
+/// This DOS needs none of that room, since it is not in the machine's
+/// memory at all. The room is left anyway, for two reasons. A real
+/// DOS 5 leaves a program about this much memory, so a program that
+/// measures what it has sees a familiar number. And a great many
+/// programs were packed with Microsoft's EXEPACK, whose unpacker
+/// goes wrong when it is loaded in the first 64 KB: it reaches back
+/// from where it sits by a full segment and wraps around the bottom
+/// of memory. Those programs print "Packed file is corrupt" on a real
+/// machine with too little loaded below them, which is what the
+/// `LOADFIX` command was for. Starting here, nothing loads that low.
+pub(super) const START: u16 = 0x1000;
 
 /// The segment where conventional memory ends, at 640 KB.
 pub(super) const END: u16 = 0xA000;
@@ -310,38 +322,38 @@ mod tests {
     #[test]
     fn a_new_arena_is_one_free_block_up_to_640_kb() {
         let mut mem = arena();
-        assert_eq!(chain(&mem), [(0x0101, 0, 0x9EFF)]);
-        assert_eq!(largest_free(&mut mem), Ok(0x9EFF));
+        assert_eq!(chain(&mem), [(0x1001, 0, 0x8FFF)]);
+        assert_eq!(largest_free(&mut mem), Ok(0x8FFF));
         // The header itself, as a program would read it.
-        assert_eq!(mem.read_u8(0x01000), b'Z');
+        assert_eq!(mem.read_u8(0x10000), b'Z');
         assert_eq!(mem.read_u16(0x01001), 0);
-        assert_eq!(mem.read_u16(0x01003), 0x9EFF);
+        assert_eq!(mem.read_u16(0x10003), 0x8FFF);
         // The block ends where conventional memory does.
-        assert_eq!(0x0101 + 0x9EFF, 0xA000);
+        assert_eq!(0x1001 + 0x8FFF, 0xA000);
     }
 
     #[test]
     fn an_allocation_takes_the_front_of_the_free_block() {
         let mut mem = arena();
-        assert_eq!(allocate(&mut mem, 0x10, PROGRAM), Ok(0x0101));
-        assert_eq!(chain(&mem), [(0x0101, PROGRAM, 0x10), (0x0112, 0, 0x9EEE)]);
-        assert_eq!(mem.read_u8(0x01000), b'M');
-        assert_eq!(mem.read_u8(0x01110), b'Z');
+        assert_eq!(allocate(&mut mem, 0x10, PROGRAM), Ok(0x1001));
+        assert_eq!(chain(&mem), [(0x1001, PROGRAM, 0x10), (0x1012, 0, 0x8FEE)]);
+        assert_eq!(mem.read_u8(0x10000), b'M');
+        assert_eq!(mem.read_u8(0x10110), b'Z');
     }
 
     #[test]
     fn allocations_follow_one_another() {
         let mut mem = arena();
-        assert_eq!(allocate(&mut mem, 0x10, PROGRAM), Ok(0x0101));
-        assert_eq!(allocate(&mut mem, 0x20, PROGRAM), Ok(0x0112));
-        assert_eq!(allocate(&mut mem, 0x00, PROGRAM), Ok(0x0133));
+        assert_eq!(allocate(&mut mem, 0x10, PROGRAM), Ok(0x1001));
+        assert_eq!(allocate(&mut mem, 0x20, PROGRAM), Ok(0x1012));
+        assert_eq!(allocate(&mut mem, 0x00, PROGRAM), Ok(0x1033));
         assert_eq!(
             chain(&mem),
             [
-                (0x0101, PROGRAM, 0x10),
-                (0x0112, PROGRAM, 0x20),
-                (0x0133, PROGRAM, 0x00),
-                (0x0134, 0, 0x9ECC),
+                (0x1001, PROGRAM, 0x10),
+                (0x1012, PROGRAM, 0x20),
+                (0x1033, PROGRAM, 0x00),
+                (0x1034, 0, 0x8FCC),
             ]
         );
     }
@@ -349,16 +361,16 @@ mod tests {
     #[test]
     fn an_allocation_can_take_a_whole_block() {
         let mut mem = arena();
-        assert_eq!(allocate(&mut mem, 0x9EFF, PROGRAM), Ok(0x0101));
-        assert_eq!(chain(&mem), [(0x0101, PROGRAM, 0x9EFF)]);
+        assert_eq!(allocate(&mut mem, 0x8FFF, PROGRAM), Ok(0x1001));
+        assert_eq!(chain(&mem), [(0x1001, PROGRAM, 0x8FFF)]);
         assert_eq!(largest_free(&mut mem), Ok(0));
     }
 
     #[test]
     fn an_allocation_one_short_of_a_block_leaves_an_empty_block_behind() {
         let mut mem = arena();
-        assert_eq!(allocate(&mut mem, 0x9EFE, PROGRAM), Ok(0x0101));
-        assert_eq!(chain(&mem), [(0x0101, PROGRAM, 0x9EFE), (0xA000, 0, 0)]);
+        assert_eq!(allocate(&mut mem, 0x8FFE, PROGRAM), Ok(0x1001));
+        assert_eq!(chain(&mem), [(0x1001, PROGRAM, 0x8FFE), (0xA000, 0, 0)]);
     }
 
     #[test]
@@ -369,7 +381,7 @@ mod tests {
             allocate(&mut mem, 0xA000, PROGRAM),
             Err(Shortage {
                 error: DosError::InsufficientMemory,
-                largest: 0x9EEE,
+                largest: 0x8FEE,
             })
         );
         assert_eq!(chain(&mem).len(), 2);
@@ -381,17 +393,17 @@ mod tests {
         let first = allocate(&mut mem, 0x10, PROGRAM).unwrap();
         let second = allocate(&mut mem, 0x10, PROGRAM).unwrap();
         assert_eq!(free(&mut mem, first), Ok(()));
-        assert_eq!(chain(&mem)[0], (0x0101, 0, 0x10));
+        assert_eq!(chain(&mem)[0], (0x1001, 0, 0x10));
         // First fit: the hole at the front is big enough, so it is
         // used, and it is cut to size.
         assert_eq!(allocate(&mut mem, 0x08, PROGRAM), Ok(first));
         assert_eq!(
             chain(&mem),
             [
-                (0x0101, PROGRAM, 0x08),
-                (0x010A, 0, 0x07),
+                (0x1001, PROGRAM, 0x08),
+                (0x100A, 0, 0x07),
                 (second, PROGRAM, 0x10),
-                (0x0123, 0, 0x9EDD),
+                (0x1023, 0, 0x8FDD),
             ]
         );
     }
@@ -402,7 +414,7 @@ mod tests {
         let first = allocate(&mut mem, 0x10, PROGRAM).unwrap();
         allocate(&mut mem, 0x10, PROGRAM).unwrap();
         free(&mut mem, first).unwrap();
-        assert_eq!(allocate(&mut mem, 0x11, PROGRAM), Ok(0x0123));
+        assert_eq!(allocate(&mut mem, 0x11, PROGRAM), Ok(0x1023));
     }
 
     #[test]
@@ -417,8 +429,8 @@ mod tests {
         assert_eq!(allocate(&mut mem, 0x21, PROGRAM), Ok(first));
         free(&mut mem, first).unwrap();
         free(&mut mem, third).unwrap();
-        assert_eq!(largest_free(&mut mem), Ok(0x9EFF));
-        assert_eq!(chain(&mem), [(0x0101, 0, 0x9EFF)]);
+        assert_eq!(largest_free(&mut mem), Ok(0x8FFF));
+        assert_eq!(chain(&mem), [(0x1001, 0, 0x8FFF)]);
     }
 
     #[test]
@@ -466,11 +478,11 @@ mod tests {
         assert_eq!(resize(&mut mem, block, 0x1000), Ok(()));
         assert_eq!(
             chain(&mem),
-            [(block, PROGRAM, 0x1000), (block + 0x1001, 0, 0x8EFE)]
+            [(block, PROGRAM, 0x1000), (block + 0x1001, 0, 0x7FFE)]
         );
         // All the way to the end, too.
-        assert_eq!(resize(&mut mem, block, 0x9EFF), Ok(()));
-        assert_eq!(chain(&mem), [(block, PROGRAM, 0x9EFF)]);
+        assert_eq!(resize(&mut mem, block, 0x8FFF), Ok(()));
+        assert_eq!(chain(&mem), [(block, PROGRAM, 0x8FFF)]);
     }
 
     #[test]
@@ -538,7 +550,7 @@ mod tests {
 
         set_name(&mut mem, block, "ROGUE");
         let name: Vec<u8> = (8..16)
-            .map(|offset| mem.read_u8(0x01000 + offset))
+            .map(|offset| mem.read_u8(0x10000 + offset))
             .collect();
         assert_eq!(name, b"ROGUE\0\0\0");
     }
@@ -568,8 +580,8 @@ mod tests {
     fn a_chain_that_runs_off_the_end_of_memory_is_noticed() {
         let mut mem = arena();
         // A header that claims its block reaches past segment FFFFh.
-        mem.write_u8(0x01000, b'M');
-        mem.write_u16(0x01003, 0xFFFF);
+        mem.write_u8(0x10000, b'M');
+        mem.write_u16(0x10003, 0xFFFF);
         assert_eq!(blocks(&mem), Err(DosError::ArenaTrashed));
     }
 
@@ -577,8 +589,8 @@ mod tests {
     fn setting_the_arena_up_again_forgets_everything() {
         let mut mem = arena();
         allocate(&mut mem, 0x10, PROGRAM).unwrap();
-        mem.write_u8(0x01000, 0x00);
+        mem.write_u8(0x10000, 0x00);
         init(&mut mem);
-        assert_eq!(chain(&mem), [(0x0101, 0, 0x9EFF)]);
+        assert_eq!(chain(&mem), [(0x1001, 0, 0x8FFF)]);
     }
 }
