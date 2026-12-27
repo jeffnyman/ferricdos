@@ -1475,7 +1475,7 @@ mod tests {
         // block.
         assert_eq!(emu.mem().read_u16(0x21 * 4), 0xD020);
         assert_eq!(emu.mem().read_u16(0x21 * 4 + 2), 0xF000);
-        assert_eq!(emu.mem().read_u8(0x01000), b'Z');
+        assert_eq!(emu.mem().read_u8(0x10000), b'Z');
         assert_eq!(emu.exit_code(), None);
     }
 
@@ -1569,7 +1569,7 @@ mod tests {
 
         assert_eq!(emu.cpu().ip, 0x0100);
         let psp = emu.cpu().regs.seg(SegReg::CS);
-        assert_eq!(psp, 0x0104);
+        assert_eq!(psp, 0x1004);
         assert_eq!(emu.mem().read_u16(u32::from(psp) * 16), 0x20CD);
     }
 

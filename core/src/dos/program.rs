@@ -345,9 +345,9 @@ mod tests {
         // bottom. The program's block follows and runs to the top.
         let chain = arena::blocks(&mem).unwrap();
         assert_eq!(chain.len(), 2);
-        assert_eq!((chain[0].segment(), chain[0].size), (0x0101, 2));
+        assert_eq!((chain[0].segment(), chain[0].size), (0x1001, 2));
         assert_eq!(chain[0].owner, psp);
-        assert_eq!(psp, 0x0104);
+        assert_eq!(psp, 0x1004);
         assert_eq!((chain[1].segment(), chain[1].size), (psp, 0xA000 - psp));
         assert_eq!(chain[1].owner, psp);
         assert!(chain[1].last);
@@ -360,7 +360,7 @@ mod tests {
         let (_, mem, psp) = loaded(b"");
 
         let environment = word(&mem, psp, 0x2C);
-        assert_eq!(environment, 0x0101);
+        assert_eq!(environment, 0x1001);
         let expected = b"PATH=C:\\\0\0\x01\0C:\\GAMES\\ROGUE.COM\0";
         assert_eq!(bytes(&mem, environment, 0, expected.len() as u16), expected);
     }
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn the_psp_is_cleared_of_whatever_was_in_memory() {
         let (mut cpu, mut mem) = machine();
-        for address in 0x01000..0x02000 {
+        for address in 0x10000..0x11000 {
             mem.write_u8(address, 0xEE);
         }
         arena::init(&mut mem);
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn a_program_cannot_be_loaded_into_a_damaged_arena() {
         let (mut cpu, mut mem) = machine();
-        mem.write_u8(0x01000, 0x00);
+        mem.write_u8(0x10000, 0x00);
         let result = load(&mut cpu, &mut mem, &program(&IMAGE, b""), None);
         assert_eq!(result, Err(DosError::ArenaTrashed));
     }
@@ -543,7 +543,7 @@ mod tests {
     fn ending_a_program_frees_its_memory() {
         let (mut cpu, mut mem, psp) = loaded(b"");
         assert_eq!(end(&mut cpu, &mut mem, psp), None);
-        assert_eq!(arena::largest_free(&mut mem), Ok(0x9EFF));
+        assert_eq!(arena::largest_free(&mut mem), Ok(0x8FFF));
     }
 
     #[test]
@@ -587,7 +587,7 @@ mod tests {
     #[test]
     fn a_program_that_damaged_the_arena_still_ends() {
         let (mut cpu, mut mem, psp) = loaded(b"");
-        mem.write_u8(0x01000, 0x00);
+        mem.write_u8(0x10000, 0x00);
         assert_eq!(end(&mut cpu, &mut mem, psp), None);
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.ip, 0xD000);

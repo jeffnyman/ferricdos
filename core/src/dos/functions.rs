@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn a_damaged_chain_of_blocks_is_reported() {
         let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
-        mem.write_u8(0x01000, 0x00);
+        mem.write_u8(0x10000, 0x00);
         cpu.regs.set16(Reg16::BX, 0x0010);
         function(&mut dos, &mut cpu, &mut mem, 0x48);
         assert!(returned(&cpu, &mem).contains(Flags::CF));
@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(dos.current_psp, None);
         assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
         assert_eq!(cpu.ip, 0xD000);
-        assert_eq!(arena::largest_free(&mut mem), Ok(0x9EFF));
+        assert_eq!(arena::largest_free(&mut mem), Ok(0x8FFF));
     }
 
     #[test]
