@@ -33,12 +33,12 @@ presses into typing, and puts text on the screen.
 
 On top of that there is the start of a DOS. It can load a `.COM` program
 from a drive, hand it a command line and memory, and take the machine back
-when the program ends. A drive is either a directory on the host or a set
-of files held in memory.
+when the program ends. The program can print, read keys, and read a line
+of typing through DOS, and Ctrl-C stops it. A drive is either a directory
+on the host or a set of files held in memory.
 
 What it cannot do yet is run a program you would recognize. A program has
-no way to ask DOS for a key, print a line, or open a file. Those come
-next, and `.EXE` programs after them.
+no way to open a file. That comes next, and `.EXE` programs after it.
 
 ## A clean-room implementation
 
