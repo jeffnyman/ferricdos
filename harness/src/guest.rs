@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 
-use ferricdos::host::{DosError, Host, MemoryDrive};
+use ferricdos::host::{Access, DosError, DosPath, Host, MemoryDrive};
 use ferricdos::{Config, Emulator};
 
 /// How many frames a program gets before the test gives up on it:
@@ -170,6 +170,21 @@ impl Guest {
         rows
     }
 
+    /// What a file on drive C holds, or `None` if there is no such
+    /// file. This looks at the drive from outside the machine, so it
+    /// is for after a program has ended.
+    pub fn file(&mut self, path: &str) -> Option<Vec<u8>> {
+        let path = DosPath::parse(path).ok()?;
+        let drive = self.emu.host_mut().drive('C')?;
+        let size = drive.entry(&path).ok()?.size as usize;
+        let file = drive.open(&path, Access::Read).ok()?;
+        let mut contents = vec![0; size];
+        let read = drive.read(file, &mut contents);
+        drive.close(file);
+        contents.truncate(read.ok()?);
+        Some(contents)
+    }
+
     /// The machine itself, for a test that wants to look closer.
     pub fn emulator(&self) -> &Emulator {
         &self.emu
@@ -285,6 +300,14 @@ mod tests {
         let mut guest = Guest::new(&[("KEY.COM", &reads_a_key)]);
         guest.type_text("k");
         assert_eq!(guest.run("KEY.COM", ""), Ok(Some(b'k')));
+    }
+
+    #[test]
+    fn a_file_on_the_drive_can_be_read_from_outside() {
+        let mut guest = Guest::new(&[("DIR\\NOTES.TXT", b"some notes")]);
+        assert_eq!(guest.file("DIR\\NOTES.TXT").unwrap(), b"some notes");
+        assert_eq!(guest.file("MISSING.TXT"), None);
+        assert_eq!(guest.file("DIR"), None);
     }
 
     #[test]

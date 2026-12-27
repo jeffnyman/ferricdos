@@ -29,9 +29,13 @@
 
 mod arena;
 mod console;
+mod files;
 mod functions;
+mod paths;
 mod program;
 mod rom;
+#[cfg(test)]
+mod testing;
 
 pub(crate) use rom::install;
 
@@ -91,6 +95,10 @@ pub(crate) struct Dos {
     /// What the console functions have to remember from one call to
     /// the next.
     console: console::Console,
+    /// The files that are open.
+    files: files::Files,
+    /// The current drive, and the current directory of each drive.
+    directories: paths::Directories,
 }
 
 impl Dos {
@@ -98,8 +106,8 @@ impl Dos {
     /// interrupt vectors in place, all of memory free, and no program
     /// running. A program that was named and has not started yet is
     /// still waiting. The processor is sent off to wait.
-    pub(crate) fn boot(&mut self, cpu: &mut Cpu, mem: &mut Memory) {
-        self.reset();
+    pub(crate) fn boot(&mut self, cpu: &mut Cpu, mem: &mut Memory, host: &mut Host) {
+        self.reset(host);
         rom::set_up_vectors(mem);
         arena::init(mem);
         cpu.regs.set_seg(SegReg::CS, bios::SEGMENT);
@@ -111,11 +119,13 @@ impl Dos {
     }
 
     /// Forgets the program that was running, for when the machine is
-    /// reset under it.
-    pub(crate) fn reset(&mut self) {
+    /// reset under it. Whatever files it had open are closed.
+    pub(crate) fn reset(&mut self, host: &mut Host) {
         self.current_psp = None;
         self.exit_code = None;
         self.console = console::Console::default();
+        self.files.close_all(host);
+        self.directories = paths::Directories::at_start(host);
     }
 
     /// Runs a service against the machine. The caller has already
@@ -126,13 +136,14 @@ impl Dos {
         cpu: &mut Cpu,
         mem: &mut Memory,
         ports: &mut Ports,
+        host: &mut Host,
     ) {
         match service {
-            Service::Idle => self.start_waiting_program(cpu, mem),
-            Service::Terminate => self.end_program(cpu, mem, 0),
-            Service::Functions => functions::call(self, cpu, mem, ports),
-            Service::BreakReturned => console::break_returned(self, cpu, mem),
-            Service::BreakDefault => self.end_program(cpu, mem, 0),
+            Service::Idle => self.start_waiting_program(cpu, mem, host),
+            Service::Terminate => self.end_program(cpu, mem, host, 0),
+            Service::Functions => functions::call(self, cpu, mem, ports, host),
+            Service::BreakReturned => console::break_returned(self, cpu, mem, host),
+            Service::BreakDefault => self.end_program(cpu, mem, host, 0),
             Service::FastOutput => console::fast_output(cpu, mem, ports),
         }
     }
@@ -152,7 +163,10 @@ impl Dos {
             return Err(DosError::AccessDenied);
         }
         let tail = command_tail(arguments)?;
-        let (letter, path) = split_drive(host, path)?;
+        // No program is running, so the path counts from where DOS
+        // starts: the root of drive C, or of the first drive there is.
+        let location = paths::Directories::at_start(host).resolve(path.as_bytes())?;
+        let (letter, path) = (location.letter(), location.path);
         let name = path
             .name()
             .ok_or(DosError::FileNotFound)?
@@ -180,7 +194,7 @@ impl Dos {
 
     /// Starts the program that is waiting, if one is and nothing is
     /// running.
-    fn start_waiting_program(&mut self, cpu: &mut Cpu, mem: &mut Memory) {
+    fn start_waiting_program(&mut self, cpu: &mut Cpu, mem: &mut Memory, host: &mut Host) {
         if self.current_psp.is_some() {
             return;
         }
@@ -196,41 +210,25 @@ impl Dos {
         if let Ok(psp) = program::load(cpu, mem, &program, None) {
             self.current_psp = Some(psp);
             self.console = console::Console::default();
+            self.files.close_all(host);
+            self.files.open_standard(mem, psp);
         }
     }
 
     /// Ends the program that is running and notes its return code.
-    fn end_program(&mut self, cpu: &mut Cpu, mem: &mut Memory, code: u8) {
+    fn end_program(&mut self, cpu: &mut Cpu, mem: &mut Memory, host: &mut Host, code: u8) {
         let Some(psp) = self.current_psp else {
             return;
         };
+        self.files.close_handles(mem, host, psp);
         self.current_psp = program::end(cpu, mem, psp);
         if self.current_psp.is_none() {
             self.exit_code = Some(code);
+            // With no program left, nothing has a use for a file that
+            // was left open some other way.
+            self.files.close_all(host);
         }
     }
-}
-
-/// Splits a path into its drive letter and the path on that drive. A
-/// path with no letter is on drive C if there is one, and otherwise on
-/// the first drive there is.
-fn split_drive(host: &Host, path: &str) -> Result<(char, DosPath), DosError> {
-    let mut characters = path.chars();
-    let (letter, rest) = match (characters.next(), characters.next()) {
-        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
-            (letter.to_ascii_uppercase(), characters.as_str())
-        }
-        _ => {
-            let letters = host.letters();
-            let default = if letters.contains(&'C') {
-                Some('C')
-            } else {
-                letters.first().copied()
-            };
-            (default.ok_or(DosError::InvalidDrive)?, path)
-        }
-    };
-    Ok((letter, DosPath::parse(rest)?))
 }
 
 /// What goes in the PSP for a command line: the arguments, led by a
@@ -306,7 +304,7 @@ mod tests {
         let mut cpu = Cpu::new(CpuModel::Intel8088);
         let mut mem = Memory::new();
         let mut dos = Dos::default();
-        dos.boot(&mut cpu, &mut mem);
+        dos.boot(&mut cpu, &mut mem, &mut Host::default());
         (dos, cpu, mem)
     }
 
@@ -339,8 +337,15 @@ mod tests {
     #[test]
     fn with_no_program_named_waiting_changes_nothing() {
         let (mut dos, mut cpu, mut mem) = booted();
+        let mut host = host();
         let before = (dos.clone(), cpu.clone(), mem.clone());
-        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Idle,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
         assert_eq!((dos, cpu, mem), before);
     }
 
@@ -355,7 +360,13 @@ mod tests {
         // Naming it loads nothing.
         assert_eq!(arena::blocks(&mem).unwrap().len(), 1);
 
-        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Idle,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
 
         let psp = dos.current_psp.unwrap();
         assert_eq!(cpu.regs.seg(SegReg::CS), psp);
@@ -373,7 +384,7 @@ mod tests {
             .unwrap();
         let mut cpu = Cpu::new(CpuModel::Intel8088);
         let mut mem = Memory::new();
-        dos.boot(&mut cpu, &mut mem);
+        dos.boot(&mut cpu, &mut mem, &mut Host::default());
         assert!(dos.waiting.is_some());
     }
 
@@ -425,10 +436,21 @@ mod tests {
         assert_eq!(run("C:\\NOWHERE\\ROGUE.COM"), Err(DosError::PathNotFound));
         assert_eq!(run("D:\\ROGUE.COM"), Err(DosError::InvalidDrive));
         assert_eq!(run("C:\\"), Err(DosError::FileNotFound));
-        assert_eq!(run(""), Err(DosError::FileNotFound));
+        assert_eq!(run(""), Err(DosError::PathNotFound));
         assert_eq!(run("C:\\GAMES"), Err(DosError::AccessDenied));
-        assert_eq!(run("C:\\GAMES\\..\\NOTES.TXT"), Err(DosError::PathNotFound));
+        assert_eq!(run("C:\\..\\NOTES.TXT"), Err(DosError::PathNotFound));
         assert_eq!(dos.waiting, None);
+    }
+
+    #[test]
+    fn a_program_can_be_named_the_long_way_round() {
+        let (mut dos, _, _) = booted();
+        let mut host = host();
+        assert_eq!(
+            dos.run_program(&mut host, "c:/games/../GAMES/./rogue.com", ""),
+            Ok(())
+        );
+        assert_eq!(dos.waiting.unwrap().path, "C:\\GAMES\\ROGUE.COM");
     }
 
     #[test]
@@ -524,7 +546,13 @@ mod tests {
         let mut host = host();
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Idle,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
         assert_eq!(
             dos.run_program(&mut host, "A:\\FLOPPY.COM", ""),
             Err(DosError::AccessDenied)
@@ -547,10 +575,22 @@ mod tests {
         let mut host = host();
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Idle,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
         assert_eq!(dos.exit_code(), None);
 
-        dos.run(Service::Terminate, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Terminate,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
 
         assert_eq!(dos.exit_code(), Some(0));
         assert_eq!(dos.current_psp, None);
@@ -562,8 +602,15 @@ mod tests {
     #[test]
     fn ending_a_program_when_none_is_running_does_nothing() {
         let (mut dos, mut cpu, mut mem) = booted();
+        let mut host = host();
         cpu.ip = 0xD011;
-        dos.run(Service::Terminate, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Terminate,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
         assert_eq!(dos.exit_code(), None);
         assert_eq!(cpu.ip, 0xD011);
     }
@@ -574,14 +621,32 @@ mod tests {
         let mut host = host();
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Idle,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
         let first = dos.current_psp;
-        dos.run(Service::Terminate, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Terminate,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
 
         assert_eq!(dos.run_program(&mut host, "A:\\FLOPPY.COM", ""), Ok(()));
         // Naming a program forgets the last one's return code.
         assert_eq!(dos.exit_code(), None);
-        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Idle,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
         assert_eq!(dos.current_psp, first);
         assert_eq!(cpu.ip, 0x0100);
     }
@@ -594,7 +659,13 @@ mod tests {
         mem.write_u16(0x22 * 4, 0x1234);
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
+        dos.run(
+            Service::Idle,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
         assert!(dos.current_psp.is_some());
         assert_eq!(arena::blocks(&mem).unwrap().len(), 2);
         // The program will come back to DOS when it ends.
@@ -608,11 +679,17 @@ mod tests {
         let mut host = host();
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
-        dos.reset();
+        dos.run(
+            Service::Idle,
+            &mut cpu,
+            &mut mem,
+            &mut Ports::new(),
+            &mut host,
+        );
+        dos.reset(&mut host);
         assert_eq!(dos.current_psp, None);
         assert_eq!(dos.run_program(&mut host, "A:\\FLOPPY.COM", ""), Ok(()));
-        dos.reset();
+        dos.reset(&mut host);
         assert!(dos.waiting.is_some());
     }
 }

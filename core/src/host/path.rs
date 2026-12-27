@@ -183,6 +183,13 @@ impl DosPath {
     }
 }
 
+impl FromIterator<DosName> for DosPath {
+    /// The path made of the given names, outermost first.
+    fn from_iter<I: IntoIterator<Item = DosName>>(names: I) -> Self {
+        DosPath(names.into_iter().collect())
+    }
+}
+
 impl fmt::Display for DosPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_root() {
@@ -361,6 +368,14 @@ mod tests {
         let games = DosPath::root().join(name("GAMES"));
         assert_eq!(games, path("\\GAMES"));
         assert_eq!(games.join(name("ROGUE.EXE")), path("\\GAMES\\ROGUE.EXE"));
+    }
+
+    #[test]
+    fn a_path_can_be_collected_from_names() {
+        let rogue: DosPath = [name("GAMES"), name("ROGUE.EXE")].into_iter().collect();
+        assert_eq!(rogue, path("\\GAMES\\ROGUE.EXE"));
+        let root: DosPath = std::iter::empty().collect();
+        assert!(root.is_root());
     }
 
     #[test]

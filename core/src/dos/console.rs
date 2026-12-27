@@ -53,16 +53,25 @@
 //! rubs out a character and Esc throws the line away. When the buffer
 //! is full, further keys are refused.
 //!
+//! **The console as a file.** A program can also read and write the
+//! console through a file handle, and a program written in C usually
+//! does. Reading that way reads a line too, with the same editing, and
+//! hands it over with a carriage return and a line feed on the end, as
+//! many bytes at a time as the program asked for.
+//!
 //! Left out for now: the editing keys that recall the previous line
 //! (F1 to F5 and friends), Ctrl-S to pause output and Ctrl-P to copy
 //! it to the printer, and input or output that has been redirected to
 //! a file. A tab rubbed out of a line being typed takes one column
 //! with it, however many it filled.
 
+use std::collections::VecDeque;
+
 use super::{Dos, rom};
 use crate::bios::console as bios;
 use crate::bios::set_returned_flags;
 use crate::cpu::{Cpu, Flags, Reg8, Reg16, SegReg};
+use crate::host::Host;
 use crate::io::Ports;
 use crate::memory::{Memory, physical_address};
 
@@ -81,15 +90,18 @@ const END_OF_STRING: u8 = b'$';
 const TAB_WIDTH: u8 = 8;
 
 /// What the console functions remember between calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Console {
     /// The scan code of a key with no character, once the zero that
     /// announces it has been returned and until the program asks for
     /// the rest.
     scan_code: Option<u8>,
-    /// How many characters of a line have been typed, while function
-    /// 0Ah is waiting for more.
-    line_length: Option<u8>,
+    /// The characters of a line that have been typed so far, while a
+    /// function that reads a line is waiting for the rest.
+    line: Vec<u8>,
+    /// What is left of a line read through a file handle, for a
+    /// program that did not ask for all of it at once.
+    input: VecDeque<u8>,
     /// Where the stack pointer was when interrupt 23h was raised, for
     /// telling how the program's routine returned.
     break_stack: Option<u16>,
@@ -102,7 +114,8 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
     if function == 0x0C {
         bios::discard_keys(mem);
         dos.console.scan_code = None;
-        dos.console.line_length = None;
+        dos.console.line.clear();
+        dos.console.input.clear();
         function = cpu.regs.get8(Reg8::AL);
         if !matches!(function, 0x01 | 0x06 | 0x07 | 0x08 | 0x0A) {
             return;
@@ -141,7 +154,7 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
         0x09 => print_string(cpu, mem, ports),
         0x0A => read_line(dos, cpu, mem, ports),
         0x0B => {
-            let waiting = dos.console.scan_code.is_some() || bios::next_key(mem).is_some();
+            let waiting = has_input(dos, mem);
             cpu.regs.set8(Reg8::AL, if waiting { 0xFF } else { 0x00 });
         }
         _ => {}
@@ -187,34 +200,54 @@ fn print_string(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
 fn read_line(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     let segment = cpu.regs.seg(SegReg::DS);
     let buffer = cpu.regs.get16(Reg16::DX);
-    let at = |offset: u8| physical_address(segment, buffer.wrapping_add(u16::from(offset)));
+    let at = |offset: usize| physical_address(segment, buffer.wrapping_add(offset as u16));
 
     let capacity = mem.read_u8(at(0));
     if capacity == 0 {
         return;
     }
-    // The characters typed so far are in the buffer. How many there
-    // are is kept here, since the buffer's own count is only filled
-    // in at the end.
-    let mut length = dos.console.line_length.take().unwrap_or(0);
+    // One place is kept for the carriage return.
+    match type_line(dos, mem, ports, usize::from(capacity) - 1) {
+        Typed::Waiting => wait(cpu),
+        Typed::Break => raise_break(dos, cpu, mem, ports),
+        Typed::Line(line) => {
+            mem.write_u8(at(1), line.len() as u8);
+            for (place, character) in line.iter().enumerate() {
+                mem.write_u8(at(2 + place), *character);
+            }
+            mem.write_u8(at(2 + line.len()), CARRIAGE_RETURN);
+            print(mem, ports, CARRIAGE_RETURN);
+        }
+    }
+}
 
+/// How an attempt to read a line from the keyboard came out.
+enum Typed {
+    /// Enter was pressed. These are the characters before it.
+    Line(Vec<u8>),
+    /// The keys typed so far are not a whole line yet. They have been
+    /// kept, and the next attempt carries on from them.
+    Waiting,
+    /// Ctrl-C was typed.
+    Break,
+}
+
+/// Takes keys from the keyboard into a line of at most `capacity`
+/// characters, showing them as they come, until Enter is pressed or
+/// the keys run out.
+///
+/// Backspace rubs out a character and Esc throws the line away. When
+/// the line is full, further keys are refused.
+fn type_line(dos: &mut Dos, mem: &mut Memory, ports: &mut Ports, capacity: usize) -> Typed {
     loop {
         let Some(character) = read(dos, mem) else {
-            dos.console.line_length = Some(length);
-            return wait(cpu);
+            return Typed::Waiting;
         };
         match character {
-            CTRL_C => return raise_break(dos, cpu, mem, ports),
-            CARRIAGE_RETURN => {
-                mem.write_u8(at(2).wrapping_add(u32::from(length)), CARRIAGE_RETURN);
-                mem.write_u8(at(1), length);
-                print(mem, ports, CARRIAGE_RETURN);
-                return;
-            }
+            CTRL_C => return Typed::Break,
+            CARRIAGE_RETURN => return Typed::Line(std::mem::take(&mut dos.console.line)),
             BACKSPACE => {
-                if length > 0 {
-                    length -= 1;
-                    let erased = mem.read_u8(at(2).wrapping_add(u32::from(length)));
+                if let Some(erased) = dos.console.line.pop() {
                     for _ in 0..width(erased) {
                         for step in [BACKSPACE, b' ', BACKSPACE] {
                             bios::print(mem, ports, step);
@@ -226,7 +259,7 @@ fn read_line(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
                 for step in [b'\\', CARRIAGE_RETURN, LINE_FEED] {
                     bios::print(mem, ports, step);
                 }
-                length = 0;
+                dos.console.line.clear();
             }
             // A key with no character: take its scan code too, and
             // ignore it.
@@ -234,10 +267,8 @@ fn read_line(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
                 read(dos, mem);
             }
             LINE_FEED => {}
-            // One place is kept for the carriage return.
-            _ if length < capacity - 1 => {
-                mem.write_u8(at(2).wrapping_add(u32::from(length)), character);
-                length += 1;
+            _ if dos.console.line.len() < capacity => {
+                dos.console.line.push(character);
                 if width(character) == 2 {
                     bios::print(mem, ports, b'^');
                     bios::print(mem, ports, character + b'@');
@@ -248,6 +279,86 @@ fn read_line(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
             _ => bios::print(mem, ports, BELL),
         }
     }
+}
+
+/// The most characters a line read through a file handle can hold.
+const HANDLE_LINE_LIMIT: usize = 127;
+
+/// What marks the end of a file of text. Typed at the start of a
+/// line, Ctrl-Z says there is no more input.
+const END_OF_FILE: u8 = 0x1A;
+
+/// Reads from the console as a file: up to `count` bytes of the line
+/// being read, which ends with a carriage return and a line feed.
+///
+/// A program that asks for less than a whole line gets the rest the
+/// next time it asks. A line that starts with Ctrl-Z reads as nothing
+/// at all, which is how a program is told the input has ended.
+///
+/// Returns `None` if the processor has been sent elsewhere, to wait
+/// for more keys or to answer a Ctrl-C.
+pub(super) fn read_as_file(
+    dos: &mut Dos,
+    cpu: &mut Cpu,
+    mem: &mut Memory,
+    ports: &mut Ports,
+    count: usize,
+) -> Option<Vec<u8>> {
+    if dos.console.input.is_empty() {
+        if break_typed(mem) {
+            raise_break(dos, cpu, mem, ports);
+            return None;
+        }
+        match type_line(dos, mem, ports, HANDLE_LINE_LIMIT) {
+            Typed::Waiting => {
+                wait(cpu);
+                return None;
+            }
+            Typed::Break => {
+                raise_break(dos, cpu, mem, ports);
+                return None;
+            }
+            Typed::Line(line) => {
+                print(mem, ports, CARRIAGE_RETURN);
+                print(mem, ports, LINE_FEED);
+                if line.first() == Some(&END_OF_FILE) {
+                    return Some(Vec::new());
+                }
+                dos.console.input.extend(line);
+                dos.console.input.extend([CARRIAGE_RETURN, LINE_FEED]);
+            }
+        }
+    }
+    let count = count.min(dos.console.input.len());
+    Some(dos.console.input.drain(..count).collect())
+}
+
+/// Writes to the console as a file: prints the bytes.
+///
+/// Returns `None` if Ctrl-C was typed and the processor has been sent
+/// to answer it.
+pub(super) fn write_as_file(
+    dos: &mut Dos,
+    cpu: &mut Cpu,
+    mem: &mut Memory,
+    ports: &mut Ports,
+    bytes: &[u8],
+) -> Option<usize> {
+    if break_typed(mem) {
+        raise_break(dos, cpu, mem, ports);
+        return None;
+    }
+    for &character in bytes {
+        print(mem, ports, character);
+    }
+    Some(bytes.len())
+}
+
+/// Whether a key is waiting to be read.
+pub(super) fn has_input(dos: &Dos, mem: &Memory) -> bool {
+    !dos.console.input.is_empty()
+        || dos.console.scan_code.is_some()
+        || bios::next_key(mem).is_some()
 }
 
 /// How many columns a character of a typed line takes on the screen.
@@ -315,7 +426,8 @@ fn raise_break(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports
         bios::print(mem, ports, character);
     }
     dos.console.scan_code = None;
-    dos.console.line_length = None;
+    dos.console.line.clear();
+    dos.console.input.clear();
     dos.console.break_stack = Some(cpu.regs.get16(Reg16::SP));
     cpu.ip = rom::BREAK;
 }
@@ -328,7 +440,7 @@ fn raise_break(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports
 /// return leaves the flags on the stack. Those are dropped, and what
 /// the routine left in the carry flag decides: set ends the program,
 /// clear starts the function over.
-pub(super) fn break_returned(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory) {
+pub(super) fn break_returned(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, host: &mut Host) {
     let Some(stack) = dos.console.break_stack.take() else {
         return;
     };
@@ -337,145 +449,14 @@ pub(super) fn break_returned(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory) {
     }
     cpu.regs.set16(Reg16::SP, stack);
     if cpu.flags.contains(Flags::CF) {
-        dos.end_program(cpu, mem, 0);
+        dos.end_program(cpu, mem, host, 0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bios as firmware;
-    use crate::cpu::CpuModel;
-    use crate::dos::{functions, program};
-
-    /// Where the tests' program has its stack when it calls DOS.
-    const STACK: u16 = 0x8000;
-
-    /// A machine the BIOS has set up, with DOS and a small program
-    /// loaded, and the processor as the program's `INT 21h` leaves it.
-    struct Machine {
-        dos: Dos,
-        cpu: Cpu,
-        mem: Memory,
-        ports: Ports,
-        psp: u16,
-    }
-
-    impl Machine {
-        fn new() -> Machine {
-            let mut cpu = Cpu::new(CpuModel::Intel8088);
-            let mut mem = Memory::new();
-            let mut ports = Ports::new();
-            firmware::install(&mut mem);
-            rom::install(&mut mem);
-            firmware::run(firmware::Service::PowerOn, &mut cpu, &mut mem, &mut ports);
-            let mut dos = Dos::default();
-            dos.boot(&mut cpu, &mut mem);
-            let image = program::Program {
-                path: "C:\\TEST.COM".into(),
-                name: "TEST".into(),
-                image: vec![0x90],
-                tail: Vec::new(),
-            };
-            let psp = program::load(&mut cpu, &mut mem, &image, None).unwrap();
-            dos.current_psp = Some(psp);
-
-            let mut machine = Machine {
-                dos,
-                cpu,
-                mem,
-                ports,
-                psp,
-            };
-            machine.enter();
-            machine
-        }
-
-        /// Puts the processor where an `INT 21h` from the program
-        /// leaves it: past the entry point, with the return address
-        /// and flags on the program's stack.
-        fn enter(&mut self) {
-            self.cpu.regs.set_seg(SegReg::SS, self.psp);
-            self.cpu.regs.set16(Reg16::SP, STACK);
-            self.cpu.regs.set_seg(SegReg::CS, 0xF000);
-            self.cpu.ip = rom::FUNCTIONS_ENTRY + 1;
-            let stack = physical_address(self.psp, STACK);
-            self.mem.write_u16(stack, 0x0102);
-            self.mem.write_u16(stack + 2, self.psp);
-            self.mem.write_u16(stack + 4, 0);
-        }
-
-        /// Calls a function with a value in `DL`.
-        fn call(&mut self, ah: u8, dl: u8) {
-            self.cpu.regs.set8(Reg8::AH, ah);
-            self.cpu.regs.set8(Reg8::DL, dl);
-            self.again();
-        }
-
-        /// Runs the function over, as the processor does after waiting.
-        fn again(&mut self) {
-            self.cpu.ip = rom::FUNCTIONS_ENTRY + 1;
-            functions::call(&mut self.dos, &mut self.cpu, &mut self.mem, &mut self.ports);
-        }
-
-        /// Types a key with a character.
-        fn key(&mut self, character: u8) {
-            bios::type_key(&mut self.mem, u16::from(character) | 0x1E00);
-        }
-
-        fn keys(&mut self, text: &[u8]) {
-            for &character in text {
-                self.key(character);
-            }
-        }
-
-        fn al(&self) -> u8 {
-            self.cpu.regs.get8(Reg8::AL)
-        }
-
-        fn is_waiting(&self) -> bool {
-            self.cpu.ip == rom::FUNCTIONS_WAIT
-        }
-
-        /// The flags the program gets back.
-        fn returned(&self) -> Flags {
-            Flags::from_image(self.mem.read_u16(physical_address(self.psp, STACK + 4)))
-        }
-
-        /// A row of the screen, without the blanks at its end.
-        fn row(&self, row: u32) -> String {
-            let text: String = (0..80)
-                .map(|column| char::from(self.mem.read_u8(0xB8000 + (row * 80 + column) * 2)))
-                .collect();
-            text.trim_end().to_string()
-        }
-
-        /// Where the cursor is, as (row, column).
-        fn cursor(&self) -> (u8, u8) {
-            let [column, row] = self.mem.read_u16(0x00450).to_le_bytes();
-            (row, column)
-        }
-
-        /// Puts bytes in the program's memory at an offset.
-        fn poke(&mut self, offset: u16, bytes: &[u8]) {
-            self.mem.load(physical_address(self.psp, offset), bytes);
-        }
-
-        fn peek(&self, offset: u16, count: u16) -> Vec<u8> {
-            (0..count)
-                .map(|i| self.mem.read_u8(physical_address(self.psp, offset + i)))
-                .collect()
-        }
-
-        /// Calls function 0Ah with a buffer at 0200h that holds
-        /// `capacity` characters.
-        fn read_line(&mut self, capacity: u8) {
-            self.poke(0x0200, &[capacity, 0xEE]);
-            self.cpu.regs.set_seg(SegReg::DS, self.psp);
-            self.cpu.regs.set16(Reg16::DX, 0x0200);
-            self.call(0x0A, 0);
-        }
-    }
+    use crate::dos::testing::{Machine, STACK};
 
     // --- Printing ----------------------------------------------------------
 
@@ -963,7 +944,7 @@ mod tests {
         machine.read_line(10);
         assert!(is_breaking(&machine));
         assert_eq!(machine.row(0), "di^C");
-        assert_eq!(machine.dos.console.line_length, None);
+        assert!(machine.dos.console.line.is_empty());
     }
 
     #[test]
@@ -992,7 +973,12 @@ mod tests {
     #[test]
     fn a_routine_that_returns_with_iret_lets_the_function_start_over() {
         let mut machine = breaking();
-        break_returned(&mut machine.dos, &mut machine.cpu, &mut machine.mem);
+        break_returned(
+            &mut machine.dos,
+            &mut machine.cpu,
+            &mut machine.mem,
+            &mut machine.host,
+        );
         assert_eq!(machine.cpu.regs.get16(Reg16::SP), STACK);
         assert_eq!(machine.cpu.ip, rom::BREAK_RETURNED + 1);
         assert!(machine.dos.current_psp.is_some());
@@ -1005,7 +991,12 @@ mod tests {
         // A far return leaves the flags from the interrupt on the stack.
         machine.cpu.regs.set16(Reg16::SP, STACK - 2);
         machine.cpu.flags.remove(Flags::CF);
-        break_returned(&mut machine.dos, &mut machine.cpu, &mut machine.mem);
+        break_returned(
+            &mut machine.dos,
+            &mut machine.cpu,
+            &mut machine.mem,
+            &mut machine.host,
+        );
         assert_eq!(machine.cpu.regs.get16(Reg16::SP), STACK);
         assert!(machine.dos.current_psp.is_some());
     }
@@ -1015,7 +1006,12 @@ mod tests {
         let mut machine = breaking();
         machine.cpu.regs.set16(Reg16::SP, STACK - 2);
         machine.cpu.flags.insert(Flags::CF);
-        break_returned(&mut machine.dos, &mut machine.cpu, &mut machine.mem);
+        break_returned(
+            &mut machine.dos,
+            &mut machine.cpu,
+            &mut machine.mem,
+            &mut machine.host,
+        );
         assert_eq!(machine.dos.current_psp, None);
         assert_eq!(machine.dos.exit_code(), Some(0));
         assert_eq!(machine.cpu.ip, rom::IDLE);
@@ -1025,7 +1021,12 @@ mod tests {
     fn the_entry_point_after_a_break_does_nothing_when_there_was_no_break() {
         let mut machine = Machine::new();
         machine.cpu.regs.set16(Reg16::SP, 0x1234);
-        break_returned(&mut machine.dos, &mut machine.cpu, &mut machine.mem);
+        break_returned(
+            &mut machine.dos,
+            &mut machine.cpu,
+            &mut machine.mem,
+            &mut machine.host,
+        );
         assert_eq!(machine.cpu.regs.get16(Reg16::SP), 0x1234);
         assert!(machine.dos.current_psp.is_some());
     }
