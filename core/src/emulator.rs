@@ -153,8 +153,11 @@ impl Emulator {
     /// soon as the machine is up, or within a timer tick if it already
     /// is.
     ///
-    /// Only `.COM` programs can be run so far. A file is taken to be
-    /// one unless it starts with the `MZ` that marks an `.EXE`.
+    /// A file that starts with `MZ` is loaded as an `.EXE` program,
+    /// and any other as a `.COM` program, whatever the file is called.
+    /// The path has to name the file exactly. There is no command
+    /// interpreter to try `.COM` and `.EXE` on a bare name or to look
+    /// through other directories.
     ///
     /// Fails with:
     ///
@@ -164,9 +167,11 @@ impl Emulator {
     /// - [`DosError::InvalidDrive`] if there is no such drive.
     /// - [`DosError::PathNotFound`] or [`DosError::FileNotFound`] if
     ///   there is no such file.
-    /// - [`DosError::InvalidFormat`] if the file is an `.EXE`.
+    /// - [`DosError::InvalidFormat`] if the file is an `.EXE` whose
+    ///   header makes no sense.
     /// - [`DosError::InsufficientMemory`] if the file is too big to be
-    ///   a `.COM` program.
+    ///   a `.COM` program, or is an `.EXE` that needs more memory than
+    ///   there is.
     /// - [`DosError::InvalidData`] if the arguments are too long or are
     ///   not plain ASCII.
     pub fn run_program(&mut self, path: &str, arguments: &str) -> Result<(), DosError> {

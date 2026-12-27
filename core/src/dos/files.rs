@@ -185,6 +185,23 @@ impl Files {
         }
     }
 
+    /// Gives a program that is starting the handles of the one that
+    /// started it. Each stands for the same open file as the handle it
+    /// was copied from, so the two programs share a position in it.
+    pub fn inherit(&mut self, mem: &mut Memory, parent: u16, child: u16) {
+        let from = HandleTable::of(mem, parent);
+        let to = HandleTable::of(mem, child);
+        for handle in 0..to.count {
+            let Some(number) = from.get(mem, handle) else {
+                continue;
+            };
+            if let Some(file) = self.get(number) {
+                file.handles += 1;
+                to.set(mem, handle, number);
+            }
+        }
+    }
+
     /// Closes every handle a program has.
     pub fn close_handles(
         &mut self,
