@@ -605,6 +605,90 @@ mod tests {
         emu
     }
 
+    /// The same, with the timer's interrupt masked afterward, for
+    /// tests that count steps and want no tick arriving among them.
+    fn started_without_ticks() -> Emulator {
+        let mut emu = started();
+        emu.ports.write_u8(0x21, 0xFF);
+        emu
+    }
+
+    /// The BIOS's count of timer ticks since midnight.
+    fn tick_count(emu: &Emulator) -> u32 {
+        u32::from(emu.mem().read_u16(0x0046C)) | u32::from(emu.mem().read_u16(0x0046E)) << 16
+    }
+
+    #[test]
+    fn the_bios_counts_timer_ticks_while_the_machine_idles() {
+        let mut emu = Emulator::new(Config::default());
+
+        // A tick is 65,536 pulses of the timer, which is 262,144
+        // cycles. Starting the timer makes one tick at once, and three
+        // more come due in a million cycles.
+        emu.step_cycles(1_000_000).unwrap();
+
+        assert_eq!(tick_count(&emu), 4);
+        // Between ticks the machine is back in its idle loop, with
+        // nothing left on the stack but the call to interrupt 19h.
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().ip, 0xE002);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x00FA);
+    }
+
+    #[test]
+    fn a_program_sets_the_time_and_reads_it_back_as_it_moves_on() {
+        let mut emu = started();
+        // The program sets the count to 0001:0000, then spins:
+        //   MOV AH, 1 / MOV CX, 1 / XOR DX, DX / INT 1Ah
+        //   JMP $
+        run_from_ram(
+            &mut emu,
+            &[
+                0xB4, 0x01, 0xB9, 0x01, 0x00, 0x31, 0xD2, 0xCD, 0x1A, 0xEB, 0xFE,
+            ],
+        );
+        emu.step_cycles(1_000_000).unwrap();
+
+        // Then it asks: MOV AH, 0 / INT 1Ah
+        run_from_ram(&mut emu, &[0xB4, 0x00, 0xCD, 0x1A, 0xEB, 0xFE]);
+        emu.step_cycles(120).unwrap();
+
+        // Three ticks came due after the count was set.
+        assert_eq!(emu.cpu().regs.get16(Reg16::CX), 0x0001);
+        assert_eq!(emu.cpu().regs.get16(Reg16::DX), 0x0003);
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0x0000);
+    }
+
+    #[test]
+    fn each_tick_calls_interrupt_1c_for_a_program_to_use() {
+        let mut emu = started();
+        // The program points interrupt 1Ch at its own routine, then
+        // spins:
+        //   MOV WORD PTR [0070h], 0020h / MOV WORD PTR [0072h], 1000h
+        //   JMP $
+        run_from_ram(
+            &mut emu,
+            &[
+                0xC7, 0x06, 0x70, 0x00, 0x20, 0x00, 0xC7, 0x06, 0x72, 0x00, 0x00, 0x10, 0xEB, 0xFE,
+            ],
+        );
+        // The routine at 1000:0020 counts in BX: INC BX / IRET
+        emu.mem_mut().load(0x10020, &[0x43, 0xCF]);
+
+        emu.step_cycles(1_000_000).unwrap();
+
+        // The tick made by starting the timer is taken before the
+        // program has set its vector, so the program sees one fewer
+        // than the BIOS counts.
+        assert_eq!(tick_count(&emu), 4);
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 3);
+        // The program is back in its loop with its registers as they
+        // were, AX included.
+        assert_eq!(emu.cpu().ip, 12);
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
     /// Points a started machine at `code`, placed at 1000:0000.
     fn run_from_ram(emu: &mut Emulator, code: &[u8]) {
         emu.mem_mut().load(0x10000, code);
@@ -667,7 +751,7 @@ mod tests {
 
     #[test]
     fn a_program_cannot_write_to_the_bios() {
-        let mut emu = started();
+        let mut emu = started_without_ticks();
         // MOV AX, F000h / MOV DS, AX / MOV BYTE PTR [FFFEh], 00h
         run_from_ram(
             &mut emu,
@@ -682,7 +766,7 @@ mod tests {
 
     #[test]
     fn an_unhandled_interrupt_returns_to_the_program() {
-        let mut emu = started();
+        let mut emu = started_without_ticks();
         // INT 1Ch / INC AX
         run_from_ram(&mut emu, &[0xCD, 0x1C, 0x40]);
 
@@ -697,7 +781,7 @@ mod tests {
 
     #[test]
     fn a_program_asks_the_bios_what_the_machine_has() {
-        let mut emu = started();
+        let mut emu = started_without_ticks();
         // INT 12h / MOV BX, AX / INT 11h
         run_from_ram(&mut emu, &[0xCD, 0x12, 0x89, 0xC3, 0xCD, 0x11]);
 
@@ -713,7 +797,7 @@ mod tests {
 
     #[test]
     fn a_service_that_fails_returns_with_the_carry_flag_set() {
-        let mut emu = started();
+        let mut emu = started_without_ticks();
         // CLC / MOV AH, 88h / INT 15h
         run_from_ram(&mut emu, &[0xF8, 0xB4, 0x88, 0xCD, 0x15]);
 
@@ -728,7 +812,7 @@ mod tests {
 
     #[test]
     fn a_program_can_take_over_a_service_and_pass_calls_on() {
-        let mut emu = started();
+        let mut emu = started_without_ticks();
         // The program points interrupt 12h at its own routine, then
         // calls it:
         //   MOV WORD PTR [0048h], 0020h / MOV WORD PTR [004Ah], 1000h
@@ -760,7 +844,7 @@ mod tests {
 
     #[test]
     fn a_halted_processor_at_an_entry_point_does_not_run_the_service() {
-        let mut emu = started();
+        let mut emu = started_without_ticks();
         emu.mem_mut().write_u16(0x00413, 0);
         // HLT, placed so that the byte after it is the power-on entry.
         emu.mem_mut().load(0xFE05A, &[0xF4]);
@@ -777,7 +861,7 @@ mod tests {
 
     #[test]
     fn a_reset_has_the_bios_set_the_machine_up_again() {
-        let mut emu = started();
+        let mut emu = started_without_ticks();
         emu.mem_mut().write_u16(0x00413, 0x1234);
         emu.mem_mut().write_u16(0x21 * 4, 0x5678);
         emu.ports.write_u8(0x21, 0x00);
@@ -787,7 +871,7 @@ mod tests {
 
         assert_eq!(emu.mem().read_u16(0x00413), 640);
         assert_eq!(emu.mem().read_u16(0x21 * 4), 0);
-        assert_eq!(emu.ports.read_u8(0x21), 0xFF);
+        assert_eq!(emu.ports.read_u8(0x21), 0xFE);
     }
 
     #[test]

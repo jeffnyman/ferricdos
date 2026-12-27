@@ -39,6 +39,14 @@ pub(super) const KEYBOARD_BUFFER: u16 = 0x001E;
 /// One past the end of the keyboard buffer.
 pub(super) const KEYBOARD_BUFFER_END: u16 = 0x003E;
 
+/// The time of day, as the number of timer ticks since midnight. This
+/// is a 32-bit count, low word first.
+pub(super) const TICK_COUNT: u16 = 0x006C;
+
+/// Set to one when the tick count passes midnight and starts over, so
+/// that whoever keeps the date knows to move it on.
+pub(super) const MIDNIGHT_FLAG: u16 = 0x0070;
+
 /// Where the keyboard buffer starts, for programs that would rather
 /// look it up than assume.
 pub(super) const KEYBOARD_BUFFER_START_POINTER: u16 = 0x0080;

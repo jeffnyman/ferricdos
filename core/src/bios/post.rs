@@ -86,13 +86,14 @@ fn set_up_data_area(mem: &mut Memory) {
 /// Programs the interrupt controller: edge-triggered, on its own, with
 /// request lines 0 to 7 leading to interrupts 8 to 15.
 ///
-/// Every line is left masked. A line is unmasked when the BIOS has a
-/// routine that answers it, and none does yet.
+/// Only line 0, the timer's, is unmasked. A line is unmasked when the
+/// BIOS has a routine that answers it, and so far that is the only
+/// one.
 fn set_up_interrupt_controller(ports: &mut Ports) {
     ports.write_u8(0x20, 0x13);
     ports.write_u8(0x21, 0x08);
     ports.write_u8(0x21, 0x09);
-    ports.write_u8(0x21, 0xFF);
+    ports.write_u8(0x21, 0xFE);
 }
 
 /// Starts the timer's first counter as the system clock: a square wave
@@ -151,7 +152,9 @@ mod tests {
 
         assert_eq!(vector(&mem, 0x02), (0xF000, 0xE2C3));
         assert_eq!(vector(&mem, 0x05), (0xF000, 0xFF54));
+        assert_eq!(vector(&mem, 0x08), (0xF000, 0xFEA5));
         assert_eq!(vector(&mem, 0x19), (0xF000, 0xE6F2));
+        assert_eq!(vector(&mem, 0x1A), (0xF000, 0xFE6E));
         assert_eq!(vector(&mem, 0x00), (0xF000, 0xFF53));
         assert_eq!(vector(&mem, 0x1C), (0xF000, 0xFF53));
     }
@@ -220,10 +223,10 @@ mod tests {
     }
 
     #[test]
-    fn the_interrupt_controller_is_set_up_with_every_line_masked() {
+    fn the_interrupt_controller_is_set_up_with_only_the_timer_unmasked() {
         let (_, _, mut ports) = set_up();
 
-        assert_eq!(ports.read_u8(0x21), 0xFF);
+        assert_eq!(ports.read_u8(0x21), 0xFE);
 
         // Unmasked, a request on line 2 leads to interrupt 10, which
         // shows the controller was given 8 as its first interrupt.
@@ -231,6 +234,17 @@ mod tests {
         ports.pic_mut().set_line(2, true);
         assert!(ports.interrupt_pending());
         assert_eq!(ports.acknowledge(), 0x0A);
+    }
+
+    #[test]
+    fn starting_the_timer_makes_the_first_tick_at_once() {
+        let (_, _, mut ports) = set_up();
+
+        // The timer's output goes high as its mode is set, and that
+        // rise is a request on line 0, which leads to interrupt 8.
+        ports.advance(4);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x08);
     }
 
     #[test]
