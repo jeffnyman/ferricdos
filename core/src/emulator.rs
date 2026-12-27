@@ -252,7 +252,8 @@ impl Emulator {
         }
         if has_dos && let Some(service) = dos::service_at(entry) {
             self.cpu.ip = entry.wrapping_add(1);
-            self.dos.run(service, &mut self.cpu, &mut self.mem);
+            self.dos
+                .run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
             return true;
         }
         false

@@ -28,6 +28,7 @@
 //! program ends, DOS goes back to waiting.
 
 mod arena;
+mod console;
 mod functions;
 mod program;
 mod rom;
@@ -37,6 +38,7 @@ pub(crate) use rom::install;
 use crate::bios;
 use crate::cpu::{Cpu, Reg16, SegReg};
 use crate::host::{Access, DosError, DosPath, Drive, Host};
+use crate::io::Ports;
 use crate::memory::Memory;
 
 /// A piece of DOS that runs as Rust code.
@@ -49,6 +51,14 @@ pub(crate) enum Service {
     Terminate,
     /// Interrupt 21h: the DOS functions.
     Functions,
+    /// A program's routine for interrupt 23h has returned, after
+    /// Ctrl-C was typed.
+    BreakReturned,
+    /// Interrupt 23h, when no program has replaced it: Ctrl-C ends
+    /// the program.
+    BreakDefault,
+    /// Interrupt 29h: printing a character.
+    FastOutput,
 }
 
 /// The service whose entry point is at an offset into the ROM's
@@ -57,7 +67,10 @@ pub(crate) fn service_at(offset: u16) -> Option<Service> {
     match offset {
         rom::IDLE => Some(Service::Idle),
         rom::TERMINATE => Some(Service::Terminate),
-        rom::FUNCTIONS => Some(Service::Functions),
+        rom::FUNCTIONS_ENTRY => Some(Service::Functions),
+        rom::BREAK_RETURNED => Some(Service::BreakReturned),
+        rom::BREAK_DEFAULT => Some(Service::BreakDefault),
+        rom::FAST_OUTPUT => Some(Service::FastOutput),
         _ => None,
     }
 }
@@ -75,6 +88,9 @@ pub(crate) struct Dos {
     current_psp: Option<u16>,
     /// The return code of the last program to end.
     exit_code: Option<u8>,
+    /// What the console functions have to remember from one call to
+    /// the next.
+    console: console::Console,
 }
 
 impl Dos {
@@ -99,15 +115,25 @@ impl Dos {
     pub(crate) fn reset(&mut self) {
         self.current_psp = None;
         self.exit_code = None;
+        self.console = console::Console::default();
     }
 
     /// Runs a service against the machine. The caller has already
     /// moved the processor past the entry point.
-    pub(crate) fn run(&mut self, service: Service, cpu: &mut Cpu, mem: &mut Memory) {
+    pub(crate) fn run(
+        &mut self,
+        service: Service,
+        cpu: &mut Cpu,
+        mem: &mut Memory,
+        ports: &mut Ports,
+    ) {
         match service {
             Service::Idle => self.start_waiting_program(cpu, mem),
             Service::Terminate => self.end_program(cpu, mem, 0),
-            Service::Functions => functions::call(self, cpu, mem),
+            Service::Functions => functions::call(self, cpu, mem, ports),
+            Service::BreakReturned => console::break_returned(self, cpu, mem),
+            Service::BreakDefault => self.end_program(cpu, mem, 0),
+            Service::FastOutput => console::fast_output(cpu, mem, ports),
         }
     }
 
@@ -169,6 +195,7 @@ impl Dos {
         rom::set_up_vectors(mem);
         if let Ok(psp) = program::load(cpu, mem, &program, None) {
             self.current_psp = Some(psp);
+            self.console = console::Console::default();
         }
     }
 
@@ -287,7 +314,11 @@ mod tests {
     fn the_entry_points_are_where_the_rom_puts_them() {
         assert_eq!(service_at(0xD000), Some(Service::Idle));
         assert_eq!(service_at(0xD010), Some(Service::Terminate));
-        assert_eq!(service_at(0xD020), Some(Service::Functions));
+        assert_eq!(service_at(0xD021), Some(Service::Functions));
+        assert_eq!(service_at(0xD042), Some(Service::BreakReturned));
+        assert_eq!(service_at(0xD050), Some(Service::BreakDefault));
+        assert_eq!(service_at(0xD060), Some(Service::FastOutput));
+        assert_eq!(service_at(0xD020), None);
         assert_eq!(service_at(0xD030), None);
         assert_eq!(service_at(0xD001), None);
     }
@@ -309,7 +340,7 @@ mod tests {
     fn with_no_program_named_waiting_changes_nothing() {
         let (mut dos, mut cpu, mut mem) = booted();
         let before = (dos.clone(), cpu.clone(), mem.clone());
-        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
         assert_eq!((dos, cpu, mem), before);
     }
 
@@ -324,7 +355,7 @@ mod tests {
         // Naming it loads nothing.
         assert_eq!(arena::blocks(&mem).unwrap().len(), 1);
 
-        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
 
         let psp = dos.current_psp.unwrap();
         assert_eq!(cpu.regs.seg(SegReg::CS), psp);
@@ -493,7 +524,7 @@ mod tests {
         let mut host = host();
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
         assert_eq!(
             dos.run_program(&mut host, "A:\\FLOPPY.COM", ""),
             Err(DosError::AccessDenied)
@@ -516,10 +547,10 @@ mod tests {
         let mut host = host();
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
         assert_eq!(dos.exit_code(), None);
 
-        dos.run(Service::Terminate, &mut cpu, &mut mem);
+        dos.run(Service::Terminate, &mut cpu, &mut mem, &mut Ports::new());
 
         assert_eq!(dos.exit_code(), Some(0));
         assert_eq!(dos.current_psp, None);
@@ -532,7 +563,7 @@ mod tests {
     fn ending_a_program_when_none_is_running_does_nothing() {
         let (mut dos, mut cpu, mut mem) = booted();
         cpu.ip = 0xD011;
-        dos.run(Service::Terminate, &mut cpu, &mut mem);
+        dos.run(Service::Terminate, &mut cpu, &mut mem, &mut Ports::new());
         assert_eq!(dos.exit_code(), None);
         assert_eq!(cpu.ip, 0xD011);
     }
@@ -543,14 +574,14 @@ mod tests {
         let mut host = host();
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
         let first = dos.current_psp;
-        dos.run(Service::Terminate, &mut cpu, &mut mem);
+        dos.run(Service::Terminate, &mut cpu, &mut mem, &mut Ports::new());
 
         assert_eq!(dos.run_program(&mut host, "A:\\FLOPPY.COM", ""), Ok(()));
         // Naming a program forgets the last one's return code.
         assert_eq!(dos.exit_code(), None);
-        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
         assert_eq!(dos.current_psp, first);
         assert_eq!(cpu.ip, 0x0100);
     }
@@ -563,7 +594,7 @@ mod tests {
         mem.write_u16(0x22 * 4, 0x1234);
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
         assert!(dos.current_psp.is_some());
         assert_eq!(arena::blocks(&mem).unwrap().len(), 2);
         // The program will come back to DOS when it ends.
@@ -577,7 +608,7 @@ mod tests {
         let mut host = host();
         dos.run_program(&mut host, "C:\\GAMES\\ROGUE.COM", "")
             .unwrap();
-        dos.run(Service::Idle, &mut cpu, &mut mem);
+        dos.run(Service::Idle, &mut cpu, &mut mem, &mut Ports::new());
         dos.reset();
         assert_eq!(dos.current_psp, None);
         assert_eq!(dos.run_program(&mut host, "A:\\FLOPPY.COM", ""), Ok(()));

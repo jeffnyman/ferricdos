@@ -9,11 +9,20 @@
 //! the carry flag clear. The older functions inherited from CP/M each
 //! have their own convention, usually a value in `AL`.
 //!
-//! What is here so far is what a program needs to start, look around
-//! and end:
+//! What is here so far is what a program needs to start, look around,
+//! talk to the person at the keyboard, and end:
 //!
 //! ```text
 //! 00h  end the program
+//! 01h  read a key and show it          \
+//! 02h  print a character                |
+//! 06h  read a key or print a character  |
+//! 07h  read a key                       |  the console functions,
+//! 08h  read a key                       |  described in `console`
+//! 09h  print a string                   |
+//! 0Ah  read a line                      |
+//! 0Bh  ask whether a key is waiting     |
+//! 0Ch  forget typed keys, then read    /
 //! 25h  set an interrupt vector
 //! 30h  get the DOS version
 //! 35h  get an interrupt vector
@@ -32,10 +41,11 @@
 //! missing are functions a real DOS does have, and a program told
 //! plainly that one failed has a chance of coping.
 
-use super::{Dos, arena, program, rom};
+use super::{Dos, arena, console, program, rom};
 use crate::bios::set_returned_flags;
 use crate::cpu::{Cpu, Flags, Reg8, Reg16, SegReg};
 use crate::host::DosError;
+use crate::io::Ports;
 use crate::memory::{Memory, physical_address};
 
 /// The version of DOS this says it is: 5.0.
@@ -48,7 +58,7 @@ const VERSION_MINOR: u8 = 0;
 const MANUFACTURER: u8 = 0xFF;
 
 /// Runs the function a program asked for.
-pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory) {
+pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     // DOS notes where the program's stack was on the way in, for
     // getting back to a program that has started another.
     if let Some(psp) = dos.current_psp {
@@ -67,6 +77,9 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory) {
             dos.end_program(cpu, mem, code);
             return;
         }
+        // These report in their own ways, and may send the processor
+        // off to wait.
+        0x01 | 0x02 | 0x06..=0x0C => return console::call(dos, cpu, mem, ports),
         // These three have no way to fail and leave the flags alone.
         0x25 => return set_vector(cpu, mem),
         0x30 => return version(cpu),
@@ -192,7 +205,7 @@ mod tests {
 
     fn function(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ah: u8) {
         cpu.regs.set8(Reg8::AH, ah);
-        call(dos, cpu, mem);
+        call(dos, cpu, mem, &mut Ports::new());
     }
 
     #[test]
