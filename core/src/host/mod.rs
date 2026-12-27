@@ -43,6 +43,16 @@ pub struct Host {
     clock: Box<dyn Clock>,
 }
 
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A drive or a clock need not be able to describe itself, so
+        // this says which letters have drives and leaves it there.
+        f.debug_struct("Host")
+            .field("drives", &self.letters())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Host {
     /// No drives, and a clock stopped at the start of 1980.
     fn default() -> Self {
@@ -120,6 +130,13 @@ mod tests {
         assert_eq!(host.letters(), []);
         assert!(host.drive('C').is_none());
         assert_eq!(host.now(), DateTime::EARLIEST);
+    }
+
+    #[test]
+    fn a_host_describes_itself_by_its_drive_letters() {
+        let mut host = Host::default();
+        host.mount('C', drive_holding("A")).unwrap();
+        assert_eq!(format!("{host:?}"), "Host { drives: ['C'], .. }");
     }
 
     #[test]
