@@ -13,6 +13,7 @@ use crate::keyboard::Keyboard;
 use crate::pic::Pic;
 use crate::pit::Pit;
 use crate::ppi::Ppi;
+use crate::vga::Vga;
 
 /// What the processor reads and writes ports through.
 ///
@@ -82,6 +83,11 @@ const CYCLES_PER_TIMER_PULSE: u64 = 4;
 /// The first of the peripheral interface's four ports.
 const PPI_BASE: u16 = 0x0060;
 
+/// The video adapter's ports. It does not answer on all of them, and
+/// which it does answer on depends on how it has been set.
+const VGA_BASE: u16 = 0x03B0;
+const VGA_LAST: u16 = 0x03DF;
+
 /// The interrupt controller's request line that the timer's first
 /// counter is wired to.
 const TIMER_REQUEST_LINE: u8 = 0;
@@ -96,15 +102,16 @@ const SPEAKER_COUNTER: usize = 2;
 
 /// The ports of one machine, and the devices behind them.
 ///
-/// So far the devices are the interrupt controller, the timer, and the
-/// peripheral interface with the keyboard behind it. Every other port is
-/// unconnected: reads give [`UNCONNECTED`] and writes go nowhere. Devices
+/// So far the devices are the interrupt controller, the timer, the
+/// peripheral interface with the keyboard behind it, and the video
+/// adapter. Every other port is unconnected: reads give [`UNCONNECTED`] and writes go nowhere. Devices
 /// will be added here as they are built.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ports {
     pic: Pic,
     pit: Pit,
     ppi: Ppi,
+    vga: Vga,
     /// Not behind any port: the keyboard is on the end of a cable, and
     /// the machine only sees what it sends to the peripheral interface.
     keyboard: Keyboard,
@@ -198,6 +205,7 @@ impl IoBus for Ports {
                 let timer_output = self.pit.output(SPEAKER_COUNTER);
                 self.ppi.read((port - PPI_BASE) as u8, timer_output)
             }
+            VGA_BASE..=VGA_LAST => self.vga.read(port),
             _ => UNCONNECTED,
         }
     }
@@ -207,6 +215,7 @@ impl IoBus for Ports {
             PIC_BASE..=0x0021 => self.pic.write((port - PIC_BASE) as u8, value),
             PIT_BASE..=0x0043 => self.pit.write((port - PIT_BASE) as u8, value),
             PPI_BASE..=0x0063 => self.write_ppi((port - PPI_BASE) as u8, value),
+            VGA_BASE..=VGA_LAST => self.vga.write(port, value),
             _ => {}
         }
     }
@@ -551,6 +560,23 @@ mod tests {
 
         ports.advance(40);
         assert_eq!(ports.read_u8(0x62) & 0x20, 0x20);
+    }
+
+    #[test]
+    fn the_video_adapter_is_at_ports_3c0_to_3da() {
+        let mut ports = Ports::new();
+        // Put the CRT controller at its color address, then set the
+        // cursor's place with a word write: the register number and its
+        // value in one go.
+        ports.write_u8(0x3C2, 0x01);
+        ports.write_u16(0x3D4, 0x340F);
+
+        assert_eq!(ports.read_u8(0x3CC), 0x01);
+        assert_eq!(ports.read_u8(0x3D4), 0x0F);
+        assert_eq!(ports.read_u8(0x3D5), 0x34);
+        // The ports on either side are still unconnected.
+        assert_eq!(ports.read_u8(0x3AF), 0xFF);
+        assert_eq!(ports.read_u8(0x3E0), 0xFF);
     }
 
     #[test]
