@@ -108,6 +108,32 @@ impl Directories {
         self.current.get(&drive).cloned().unwrap_or_default()
     }
 
+    /// Makes a directory the current one of its drive.
+    pub fn set_directory(&mut self, drive: u8, path: DosPath) {
+        if path.is_root() {
+            self.current.remove(&drive);
+        } else {
+            self.current.insert(drive, path);
+        }
+    }
+
+    /// Splits what a program is searching for into the directory to
+    /// search and the pattern to look for there, which is whatever
+    /// follows the last slash or colon and may have `?` and `*` in it.
+    pub fn resolve_pattern<'a>(&self, text: &'a [u8]) -> Result<(Location, &'a [u8]), DosError> {
+        let split = text
+            .iter()
+            .rposition(|byte| matches!(byte, b'\\' | b'/' | b':'))
+            .map_or(0, |place| place + 1);
+        let (directory, pattern) = text.split_at(split);
+        let location = if directory.is_empty() {
+            self.resolve(b".")?
+        } else {
+            self.resolve(directory)?
+        };
+        Ok((location, pattern))
+    }
+
     /// Works out the drive and whole path that a program's path means.
     ///
     /// Fails with [`DosError::PathNotFound`] if the path is empty, or
@@ -352,6 +378,40 @@ mod tests {
     fn a_colon_anywhere_else_is_a_bad_name() {
         assert_eq!(resolve("1:\\FILE"), Err(DosError::PathNotFound));
         assert_eq!(resolve("\\A:B"), Err(DosError::FileNotFound));
+    }
+
+    #[test]
+    fn the_current_directory_of_a_drive_can_be_changed() {
+        let mut directories = Directories::default();
+        directories.set_directory(2, DosPath::parse("WORK").unwrap());
+        assert_eq!(
+            directories.resolve(b"FILE").unwrap().path.to_string(),
+            "\\WORK\\FILE"
+        );
+        directories.set_directory(2, DosPath::root());
+        assert_eq!(directories, Directories::default());
+    }
+
+    #[test]
+    fn a_search_is_split_into_where_to_look_and_what_for() {
+        let split = |text: &'static str| {
+            let (location, pattern) = in_a_directory().resolve_pattern(text.as_bytes()).unwrap();
+            (
+                location.letter(),
+                location.path.to_string(),
+                std::str::from_utf8(pattern).unwrap(),
+            )
+        };
+        assert_eq!(split("*.*"), ('C', "\\GAMES\\ROGUE".into(), "*.*"));
+        assert_eq!(split("\\*.EXE"), ('C', "\\".into(), "*.EXE"));
+        assert_eq!(split("A:*.SAV"), ('A', "\\SAVES".into(), "*.SAV"));
+        assert_eq!(split("A:\\X\\FILE.?"), ('A', "\\X".into(), "FILE.?"));
+        assert_eq!(split("..\\HACK"), ('C', "\\GAMES".into(), "HACK"));
+        assert_eq!(split("C:\\"), ('C', "\\".into(), ""));
+        assert_eq!(
+            in_a_directory().resolve_pattern(b"BAD*\\FILE").unwrap_err(),
+            DosError::PathNotFound
+        );
     }
 
     #[test]

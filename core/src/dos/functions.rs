@@ -10,7 +10,8 @@
 //! have their own convention, usually a value in `AL`.
 //!
 //! What is here so far is what a program needs to start, look around,
-//! talk to the person at the keyboard, work with files, and end:
+//! talk to the person at the keyboard, work with files and
+//! directories, ask the time, and end:
 //!
 //! ```text
 //! 00h  end the program
@@ -23,9 +24,24 @@
 //! 0Ah  read a line                      |
 //! 0Bh  ask whether a key is waiting     |
 //! 0Ch  forget typed keys, then read    /
+//! 0Dh  write everything to disk (there is nothing waiting)
+//! 0Eh  make a drive the current one    (in `directories`)
+//! 19h  get the current drive           (in `directories`)
+//! 1Ah  set the disk transfer area      (in `search`)
 //! 25h  set an interrupt vector
+//! 2Ah  get the date                    \
+//! 2Bh  set the date                     |  described in `clock`
+//! 2Ch  get the time                     |
+//! 2Dh  set the time                    /
+//! 2Eh  turn verifying of writes on or off (it changes nothing)
+//! 2Fh  get the disk transfer area      (in `search`)
 //! 30h  get the DOS version
+//! 33h  get or set whether Ctrl-C is watched for everywhere
 //! 35h  get an interrupt vector
+//! 36h  get the free space on a drive   \
+//! 39h  make a directory                 |  described in
+//! 3Ah  remove a directory               |  `directories`
+//! 3Bh  change the current directory    /
 //! 3Ch  create a file                   \
 //! 3Dh  open a file                      |
 //! 3Eh  close a handle                   |
@@ -37,12 +53,16 @@
 //! 44h  ask about a handle               |
 //! 45h  duplicate a handle               |
 //! 46h  point a handle at another's file /
+//! 47h  get the current directory       (in `directories`)
 //! 48h  allocate memory
 //! 49h  free memory
 //! 4Ah  resize a block of memory
 //! 4Ch  end the program with a return code
+//! 4Eh  find the first file that fits   (in `search`)
+//! 4Fh  find the next                   (in `search`)
 //! 50h  set the current PSP
 //! 51h  get the current PSP
+//! 54h  ask whether writes are verified (they are not)
 //! 56h  rename a file
 //! 57h  get or set the time on an open file
 //! 5Bh  create a file that is not there yet
@@ -55,7 +75,7 @@
 //! missing are functions a real DOS does have, and a program told
 //! plainly that one failed has a chance of coping.
 
-use super::{Dos, arena, console, files, program, rom};
+use super::{Dos, arena, clock, console, directories, files, program, rom, search};
 use crate::bios::set_returned_flags;
 use crate::cpu::{Cpu, Flags, Reg8, Reg16, SegReg};
 use crate::host::{DosError, Host};
@@ -101,9 +121,24 @@ pub(super) fn call(
         // off to wait.
         0x01 | 0x02 | 0x06..=0x0C => return console::call(dos, cpu, mem, ports),
         // These three have no way to fail and leave the flags alone.
+        0x0D | 0x2E => return,
+        0x0E => return directories::select_drive(dos, cpu, host),
+        0x19 => return directories::current_drive(dos, cpu),
+        0x1A => return search::set_dta(dos, cpu),
+        0x2A => return clock::get_date(dos, cpu, mem),
+        0x2B => return clock::set_date(dos, cpu, mem),
+        0x2C => return clock::get_time(dos, cpu, mem),
+        0x2D => return clock::set_time(dos, cpu, mem),
+        0x2F => return search::get_dta(dos, cpu),
+        0x33 => return break_checking(dos, cpu),
+        0x36 => return directories::free_space(dos, cpu, host),
+        0x54 => return cpu.regs.set8(Reg8::AL, 0),
         0x25 => return set_vector(cpu, mem),
         0x30 => return version(cpu),
         0x35 => return get_vector(cpu, mem),
+        0x39 => directories::make(dos, cpu, mem, host),
+        0x3A => directories::remove(dos, cpu, mem, host),
+        0x3B => directories::change(dos, cpu, mem, host),
         0x3C => files::create(dos, cpu, mem, host),
         0x3D => files::open_existing(dos, cpu, mem, host),
         0x3E => files::close(dos, cpu, mem, host),
@@ -123,9 +158,12 @@ pub(super) fn call(
         0x44 => files::device_control(dos, cpu, mem, host),
         0x45 => files::duplicate(dos, cpu, mem),
         0x46 => files::duplicate_onto(dos, cpu, mem, host),
+        0x47 => directories::current(dos, cpu, mem, host),
         0x48 => allocate(dos, cpu, mem),
         0x49 => arena::free(mem, cpu.regs.seg(SegReg::ES)),
         0x4A => resize(cpu, mem),
+        0x4E => search::find_first(dos, cpu, mem, host),
+        0x4F => search::find_next(dos, mem, host),
         0x50 => {
             let psp = cpu.regs.get16(Reg16::BX);
             dos.current_psp = (psp != 0).then_some(psp);
@@ -145,6 +183,20 @@ pub(super) fn call(
         cpu.regs.set16(Reg16::AX, error.code());
     }
     set_returned_flags(cpu, mem, Flags::CF, result.is_err());
+}
+
+/// Function 33h: with `AL` 0, returns in `DL` whether Ctrl-C is
+/// watched for during every function. With `AL` 1, sets that from
+/// `DL`. Anything else returns FFh in `AL`.
+///
+/// The setting is kept and given back, and changes nothing yet: Ctrl-C
+/// is watched for by the console functions either way.
+fn break_checking(dos: &mut Dos, cpu: &mut Cpu) {
+    match cpu.regs.get8(Reg8::AL) {
+        0 => cpu.regs.set8(Reg8::DL, u8::from(dos.break_checking)),
+        1 => dos.break_checking = cpu.regs.get8(Reg8::DL) & 1 != 0,
+        _ => cpu.regs.set8(Reg8::AL, 0xFF),
+    }
 }
 
 /// Function 25h: points interrupt `AL` at `DS:DX`.
@@ -414,5 +466,33 @@ mod tests {
         function(&mut dos, &mut cpu, &mut mem, 0x00);
         assert_eq!(dos.exit_code, Some(0));
         assert_eq!(dos.current_psp, None);
+    }
+
+    #[test]
+    fn the_ctrl_c_setting_is_kept_and_given_back() {
+        let mut machine = crate::dos::testing::Machine::new();
+        machine.cpu.regs.set8(Reg8::DL, 0xEE);
+        machine.function(0x3300);
+        assert_eq!(machine.cpu.regs.get8(Reg8::DL), 0);
+
+        machine.cpu.regs.set8(Reg8::DL, 1);
+        machine.function(0x3301);
+        machine.cpu.regs.set8(Reg8::DL, 0xEE);
+        machine.function(0x3300);
+        assert_eq!(machine.cpu.regs.get8(Reg8::DL), 1);
+
+        machine.function(0x3309);
+        assert_eq!(machine.al(), 0xFF);
+    }
+
+    #[test]
+    fn the_disk_functions_with_nothing_to_do_succeed_quietly() {
+        let mut machine = crate::dos::testing::Machine::new();
+        let before = machine.returned();
+        machine.function(0x0D00);
+        machine.function(0x2E01);
+        machine.function(0x54EE);
+        assert_eq!(machine.al(), 0);
+        assert_eq!(machine.returned(), before);
     }
 }

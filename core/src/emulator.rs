@@ -1480,10 +1480,37 @@ mod tests {
     }
 
     #[test]
+    fn dos_takes_the_time_from_the_clock_it_is_given() {
+        use crate::host::{DateTime, FixedClock};
+        let noon = DateTime {
+            year: 1991,
+            month: 4,
+            day: 9,
+            hour: 12,
+            minute: 0,
+            second: 0,
+            hundredths: 0,
+        };
+        let mut emu = Emulator::with_host(Config::default(), Host::new(Box::new(FixedClock(noon))));
+        emu.step_frame().unwrap();
+        // Noon is tick 786,520 of the day, and a frame is too short
+        // for more than one more.
+        assert!((786_520..=786_521).contains(&tick_count(&emu)));
+
+        // The clock is asked once. A second of the machine running is
+        // a second on its clock, whatever the host's says.
+        emu.step_cycles(4_772_727).unwrap();
+        assert!((786_538..=786_540).contains(&tick_count(&emu)));
+    }
+
+    #[test]
     fn dos_keeps_waiting_through_timer_ticks() {
         let mut emu = Emulator::new(Config::default());
         emu.step_cycles(1_000_000).unwrap();
-        assert_eq!(tick_count(&emu), 4);
+        // Four ticks in all. One came while the BIOS was starting, and
+        // DOS set the count from the clock after it, which is at
+        // midnight when no clock is supplied.
+        assert_eq!(tick_count(&emu), 3);
         assert!(emu.cpu().is_halted());
         assert_eq!(emu.cpu().ip, 0xD003);
         assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);

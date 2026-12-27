@@ -23,7 +23,7 @@ use crate::memory::Memory;
 /// How many ticks there are in 24 hours. The timer divides its clock
 /// of 1,193,182 Hz by 65,536, which gives 18.2065 ticks a second, and
 /// IBM's BIOS takes a day of those to be this many.
-const TICKS_PER_DAY: u32 = 0x0018_00B0;
+pub(super) const TICKS_PER_DAY: u32 = 0x0018_00B0;
 
 /// Interrupt 8: counts one tick of the timer.
 ///
@@ -74,14 +74,22 @@ pub(super) fn time_of_day(cpu: &mut Cpu, mem: &mut Memory) {
 }
 
 /// Reads the 32-bit tick count, which is stored low word first.
-fn tick_count(mem: &Memory) -> u32 {
+pub(super) fn tick_count(mem: &Memory) -> u32 {
     let low = mem.read_u16(data_area::address(data_area::TICK_COUNT));
     let high = mem.read_u16(data_area::address(data_area::TICK_COUNT + 2));
     u32::from(high) << 16 | u32::from(low)
 }
 
+/// Whether midnight has passed since this was last asked.
+pub(super) fn take_midnight(mem: &mut Memory) -> bool {
+    let flag = data_area::address(data_area::MIDNIGHT_FLAG);
+    let passed = mem.read_u8(flag) != 0;
+    mem.write_u8(flag, 0);
+    passed
+}
+
 /// Writes the 32-bit tick count.
-fn set_tick_count(mem: &mut Memory, count: u32) {
+pub(super) fn set_tick_count(mem: &mut Memory, count: u32) {
     mem.write_u16(data_area::address(data_area::TICK_COUNT), count as u16);
     mem.write_u16(
         data_area::address(data_area::TICK_COUNT + 2),

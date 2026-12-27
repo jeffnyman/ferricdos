@@ -28,12 +28,15 @@
 //! program ends, DOS goes back to waiting.
 
 mod arena;
+mod clock;
 mod console;
+mod directories;
 mod files;
 mod functions;
 mod paths;
 mod program;
 mod rom;
+mod search;
 #[cfg(test)]
 mod testing;
 
@@ -99,6 +102,14 @@ pub(crate) struct Dos {
     files: files::Files,
     /// The current drive, and the current directory of each drive.
     directories: paths::Directories,
+    /// The date, as far as DOS knows it.
+    clock: clock::Clock,
+    /// Where the disk transfer area is, and the directories that have
+    /// been searched.
+    searches: search::Searches,
+    /// Whether a program has asked for Ctrl-C to be watched for during
+    /// every function. It is remembered and has no effect yet.
+    break_checking: bool,
 }
 
 impl Dos {
@@ -108,6 +119,7 @@ impl Dos {
     /// still waiting. The processor is sent off to wait.
     pub(crate) fn boot(&mut self, cpu: &mut Cpu, mem: &mut Memory, host: &mut Host) {
         self.reset(host);
+        self.clock.start(mem, host.now());
         rom::set_up_vectors(mem);
         arena::init(mem);
         cpu.regs.set_seg(SegReg::CS, bios::SEGMENT);
@@ -124,8 +136,10 @@ impl Dos {
         self.current_psp = None;
         self.exit_code = None;
         self.console = console::Console::default();
-        self.files.close_all(host);
+        self.files.close_all(host, None);
         self.directories = paths::Directories::at_start(host);
+        self.searches = search::Searches::default();
+        self.break_checking = false;
     }
 
     /// Runs a service against the machine. The caller has already
@@ -210,8 +224,9 @@ impl Dos {
         if let Ok(psp) = program::load(cpu, mem, &program, None) {
             self.current_psp = Some(psp);
             self.console = console::Console::default();
-            self.files.close_all(host);
+            self.files.close_all(host, None);
             self.files.open_standard(mem, psp);
+            self.searches = search::Searches::for_program(psp);
         }
     }
 
@@ -220,13 +235,14 @@ impl Dos {
         let Some(psp) = self.current_psp else {
             return;
         };
-        self.files.close_handles(mem, host, psp);
+        let now = Some(self.clock.now(mem));
+        self.files.close_handles(mem, host, psp, now);
         self.current_psp = program::end(cpu, mem, psp);
         if self.current_psp.is_none() {
             self.exit_code = Some(code);
             // With no program left, nothing has a use for a file that
             // was left open some other way.
-            self.files.close_all(host);
+            self.files.close_all(host, now);
         }
     }
 }

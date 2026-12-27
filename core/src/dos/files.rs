@@ -47,9 +47,13 @@
 //! device. Reading the console through a handle reads a line of
 //! typing, as described in [`console`](super::console).
 //!
-//! Left out for now: file sharing and locking, the "raw" mode a device
-//! can be switched into, and putting the time on a file when it has
-//! been written, which waits for DOS to have a clock.
+//! **The time on a file.** A file that has been created or written is
+//! given the date and time when it is closed, by DOS's own clock, so
+//! that what a program sees does not depend on the host's. A program
+//! that sets the time on a file itself has the last word.
+//!
+//! Left out for now: file sharing and locking, and the "raw" mode a
+//! device can be switched into.
 
 use super::paths::{self, Device};
 use super::{Dos, console, program};
@@ -98,6 +102,10 @@ struct OpenFile {
     handles: u16,
     /// Whether anything has been written through it.
     written: bool,
+    /// Whether the file is to be given the time when it is closed.
+    /// That is so once it has been created or written, unless the
+    /// program then set its time itself.
+    stamp: bool,
 }
 
 /// DOS's table of open files.
@@ -113,6 +121,7 @@ impl Files {
             target,
             handles: 1,
             written: false,
+            stamp: false,
         });
         if let Some(free) = self.open.iter().position(Option::is_none) {
             self.open[free] = entry;
@@ -134,8 +143,8 @@ impl Files {
     }
 
     /// Takes one handle off an open file, and closes it if that was
-    /// the last.
-    fn release(&mut self, host: &mut Host, number: u8) {
+    /// the last. A file that was changed is given the time `now`.
+    fn release(&mut self, host: &mut Host, number: u8, now: Option<DateTime>) {
         let Some(slot) = self.open.get_mut(usize::from(number)) else {
             return;
         };
@@ -144,15 +153,15 @@ impl Files {
         };
         file.handles = file.handles.saturating_sub(1);
         if file.handles == 0 {
-            close_target(host, file.target);
+            close_file(host, file, now);
             *slot = None;
         }
     }
 
     /// Closes every open file, whatever handles are on it.
-    pub fn close_all(&mut self, host: &mut Host) {
+    pub fn close_all(&mut self, host: &mut Host, now: Option<DateTime>) {
         for file in self.open.drain(..).flatten() {
-            close_target(host, file.target);
+            close_file(host, &file, now);
         }
     }
 
@@ -177,22 +186,42 @@ impl Files {
     }
 
     /// Closes every handle a program has.
-    pub fn close_handles(&mut self, mem: &mut Memory, host: &mut Host, psp: u16) {
+    pub fn close_handles(
+        &mut self,
+        mem: &mut Memory,
+        host: &mut Host,
+        psp: u16,
+        now: Option<DateTime>,
+    ) {
         let table = HandleTable::of(mem, psp);
         for handle in 0..table.count {
             if let Some(number) = table.get(mem, handle) {
-                self.release(host, number);
+                self.release(host, number, now);
                 table.set(mem, handle, UNUSED);
             }
         }
     }
 }
 
-/// Tells a drive that a file is no longer open.
-fn close_target(host: &mut Host, target: Target) {
-    if let Target::File { drive, id } = target
+/// Tells a drive that a file is no longer open, first giving the file
+/// the time if it was changed.
+///
+/// A drive that will not take the time, because it cannot be written
+/// to, is left as it is. The file is closed either way.
+fn close_file(host: &mut Host, file: &OpenFile, now: Option<DateTime>) {
+    if let Target::File { drive, id } = file.target
         && let Some(drive) = host.drive(paths::letter(drive))
     {
+        if let Some(now) = now
+            && file.stamp
+        {
+            // The time on a file has no hundredths of a second.
+            let now = DateTime {
+                hundredths: 0,
+                ..now
+            };
+            let _ = drive.set_modified(id, now);
+        }
         drive.close(id);
     }
 }
@@ -283,6 +312,7 @@ fn open(
     if !dos.files.has_room() {
         return Err(DosError::TooManyOpenFiles);
     }
+    let creating = !matches!(how, How::Open(_));
 
     let text = paths::read(mem, cpu.regs.seg(SegReg::DS), cpu.regs.get16(Reg16::DX));
     let target = match paths::device(&text) {
@@ -311,6 +341,9 @@ fn open(
     };
 
     let number = dos.files.add(target)?;
+    if let Some(file) = dos.files.get(number) {
+        file.stamp = creating;
+    }
     table.set(mem, handle, number);
     cpu.regs.set16(Reg16::AX, handle);
     Ok(())
@@ -374,7 +407,8 @@ pub(super) fn close(
     let (number, _) = open_file(dos, cpu, mem)?;
     let table = handles(dos, mem)?;
     table.set(mem, cpu.regs.get16(Reg16::BX), UNUSED);
-    dos.files.release(host, number);
+    let now = dos.clock.now(mem);
+    dos.files.release(host, number, Some(now));
     Ok(())
 }
 
@@ -475,6 +509,7 @@ pub(super) fn write(
     };
     if let Some(file) = dos.files.get(number) {
         file.written = true;
+        file.stamp = true;
     }
     cpu.regs.set16(Reg16::AX, written as u16);
     Some(Ok(()))
@@ -663,7 +698,8 @@ pub(super) fn duplicate_onto(
         return Ok(());
     }
     if let Some(old) = table.get(mem, onto) {
-        dos.files.release(host, old);
+        let now = dos.clock.now(mem);
+        dos.files.release(host, old, Some(now));
     }
     table.set(mem, onto, number);
     if let Some(file) = dos.files.get(number) {
@@ -686,7 +722,7 @@ pub(super) fn file_time(
         1 => true,
         _ => return Err(DosError::InvalidFunction),
     };
-    let (_, file) = open_file(dos, cpu, mem)?;
+    let (number, file) = open_file(dos, cpu, mem)?;
     let Target::File { drive, id } = file.target else {
         // A device has no date. It reads as the earliest there is.
         if !setting {
@@ -700,7 +736,13 @@ pub(super) fn file_time(
         .ok_or(DosError::InvalidHandle)?;
     if setting {
         let time = DateTime::from_dos(cpu.regs.get16(Reg16::DX), cpu.regs.get16(Reg16::CX));
-        drive.set_modified(id, time)
+        drive.set_modified(id, time)?;
+        // The program has said what the time is, so closing the file
+        // does not say otherwise.
+        if let Some(file) = dos.files.get(number) {
+            file.stamp = false;
+        }
+        Ok(())
     } else {
         let time = drive.modified(id)?;
         cpu.regs.set16(Reg16::CX, time.dos_time());
@@ -1497,5 +1539,121 @@ mod tests {
         assert_eq!(machine.error(), None);
         assert_eq!(machine.cpu.regs.get16(Reg16::DX), 0x0021);
         assert_eq!(machine.cpu.regs.get16(Reg16::CX), 0);
+    }
+
+    // --- The time on a file ---
+
+    /// Half past two in the afternoon, on the fifteenth of June 1994.
+    const AFTERNOON: DateTime = DateTime {
+        year: 1994,
+        month: 6,
+        day: 15,
+        hour: 14,
+        minute: 30,
+        second: 44,
+        hundredths: 0,
+    };
+
+    /// A machine whose clock DOS has set to the afternoon.
+    fn in_the_afternoon() -> Machine {
+        let mut machine = Machine::new();
+        machine.dos.clock.start(&mut machine.mem, AFTERNOON);
+        machine
+    }
+
+    impl Machine {
+        /// The time on a file, read from outside DOS.
+        fn modified(&mut self, path: &str) -> DateTime {
+            let path = crate::host::DosPath::parse(path).unwrap();
+            self.host.drive('C').unwrap().entry(&path).unwrap().modified
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_written_gets_the_time_when_it_is_closed() {
+        let mut machine = in_the_afternoon();
+        let handle = machine.open("README.TXT", 1).unwrap();
+        machine.write(handle, b"x").unwrap();
+        // Not yet: the time goes on when the file is closed.
+        assert_eq!(machine.modified("README.TXT"), DateTime::EARLIEST);
+        machine.close(handle).unwrap();
+        assert_eq!(machine.modified("README.TXT"), AFTERNOON);
+    }
+
+    #[test]
+    fn a_new_file_gets_the_time_even_if_nothing_is_written() {
+        let mut machine = in_the_afternoon();
+        let handle = machine.create("EMPTY.TXT").unwrap();
+        machine.close(handle).unwrap();
+        assert_eq!(machine.modified("EMPTY.TXT"), AFTERNOON);
+    }
+
+    #[test]
+    fn a_file_that_is_only_read_keeps_its_time() {
+        let mut machine = in_the_afternoon();
+        let handle = machine.open("README.TXT", 2).unwrap();
+        machine.read(handle, 5).unwrap();
+        machine.close(handle).unwrap();
+        assert_eq!(machine.modified("README.TXT"), DateTime::EARLIEST);
+    }
+
+    #[test]
+    fn a_file_left_open_gets_the_time_when_its_program_ends() {
+        let mut machine = in_the_afternoon();
+        let handle = machine.create("LEFT.TXT").unwrap();
+        machine.write(handle, b"x").unwrap();
+        machine.function(0x4C00);
+        assert_eq!(machine.modified("LEFT.TXT"), AFTERNOON);
+    }
+
+    #[test]
+    fn the_time_goes_on_when_the_last_handle_is_closed() {
+        let mut machine = in_the_afternoon();
+        let first = machine.create("TWICE.TXT").unwrap();
+        machine.cpu.regs.set16(Reg16::BX, first);
+        machine.function(0x4500);
+        let second = machine.outcome().unwrap();
+        machine.close(first).unwrap();
+        assert_eq!(machine.modified("TWICE.TXT"), DateTime::EARLIEST);
+        machine.close(second).unwrap();
+        assert_eq!(machine.modified("TWICE.TXT"), AFTERNOON);
+    }
+
+    #[test]
+    fn a_time_the_program_sets_itself_is_kept() {
+        let mut machine = in_the_afternoon();
+        let handle = machine.create("DATED.TXT").unwrap();
+        machine.write(handle, b"x").unwrap();
+        // 1990-01-02 at 03:04:06.
+        let stamp = DateTime::from_dos(0x1422, 0x1883);
+        machine.cpu.regs.set16(Reg16::BX, handle);
+        machine.cpu.regs.set16(Reg16::CX, stamp.dos_time());
+        machine.cpu.regs.set16(Reg16::DX, stamp.dos_date());
+        machine.function(0x5701);
+        assert_eq!(machine.error(), None);
+        machine.close(handle).unwrap();
+        assert_eq!(machine.modified("DATED.TXT"), stamp);
+    }
+
+    #[test]
+    fn writing_after_setting_the_time_puts_the_clocks_time_back() {
+        let mut machine = in_the_afternoon();
+        let handle = machine.create("DATED.TXT").unwrap();
+        machine.cpu.regs.set16(Reg16::BX, handle);
+        machine.cpu.regs.set16(Reg16::CX, 0x1883);
+        machine.cpu.regs.set16(Reg16::DX, 0x1422);
+        machine.function(0x5701);
+        machine.write(handle, b"x").unwrap();
+        machine.close(handle).unwrap();
+        assert_eq!(machine.modified("DATED.TXT"), AFTERNOON);
+    }
+
+    #[test]
+    fn a_reset_closes_files_without_touching_their_times() {
+        let mut machine = in_the_afternoon();
+        let handle = machine.open("README.TXT", 1).unwrap();
+        machine.write(handle, b"x").unwrap();
+        machine.dos.reset(&mut machine.host);
+        assert_eq!(machine.modified("README.TXT"), DateTime::EARLIEST);
     }
 }
