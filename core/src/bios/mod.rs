@@ -2,8 +2,8 @@
 //!
 //! A PC comes with a program in ROM called the Basic Input/Output System.
 //! It does two jobs. At power-on it sets the hardware up: the interrupt
-//! controller, the timer, the keyboard, and the tables in low memory that
-//! everything else relies on. After that it stays around as a library.
+//! controller, the timer, the keyboard, the video adapter, and the tables
+//! in low memory that everything else relies on. After that it stays around as a library.
 //! A program that wants a key from the keyboard or a character on the
 //! screen does not touch the hardware. It raises a software interrupt,
 //! and the BIOS does the work.
@@ -35,6 +35,7 @@ mod post;
 mod rom;
 mod system;
 mod timer;
+mod video;
 
 pub(crate) use rom::{SEGMENT, install};
 
@@ -51,6 +52,8 @@ pub(crate) enum Service {
     KeyPressed,
     /// Interrupt 16h: giving a program the keys that were typed.
     Keyboard,
+    /// Interrupt 10h: putting text on the screen.
+    Video,
     /// Interrupt 11h: what equipment the machine has.
     Equipment,
     /// Interrupt 12h: how much memory the machine has.
@@ -70,6 +73,7 @@ pub(crate) fn service_at(offset: u16) -> Option<Service> {
         rom::POWER_ON => Some(Service::PowerOn),
         rom::KEY_PRESSED => Some(Service::KeyPressed),
         rom::KEYBOARD_SERVICE => Some(Service::Keyboard),
+        rom::VIDEO => Some(Service::Video),
         rom::EQUIPMENT => Some(Service::Equipment),
         rom::MEMORY_SIZE => Some(Service::MemorySize),
         rom::SYSTEM_SERVICES => Some(Service::SystemServices),
@@ -91,6 +95,7 @@ pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut
         Service::PowerOn => post::power_on(cpu, mem, ports),
         Service::KeyPressed => keyboard::key_pressed(cpu, mem, ports),
         Service::Keyboard => keyboard::keyboard_service(cpu, mem),
+        Service::Video => video::video_service(cpu, mem, ports),
         Service::Equipment => system::equipment(cpu, mem),
         Service::MemorySize => system::memory_size(cpu, mem),
         Service::SystemServices => system::system_services(cpu, mem),

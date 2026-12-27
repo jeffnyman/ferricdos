@@ -2,7 +2,8 @@
 //!
 //! When a PC is switched on, nothing is ready. The interrupt controller
 //! does not know which interrupt numbers to use, the timer is not
-//! counting, the keyboard is held in reset, and the table of interrupt
+//! counting, the keyboard is held in reset, the video adapter has no
+//! mode and shows nothing, and the table of interrupt
 //! vectors is whatever the memory chips woke up holding. The first job
 //! of the BIOS is to fix all of that, in what IBM called the power-on
 //! self-test. This one skips the testing, since there is no hardware
@@ -13,7 +14,7 @@
 //! interrupt vectors the BIOS owns, the fields of the BIOS data area,
 //! and how the BIOS programs each chip.
 
-use super::{data_area, rom};
+use super::{data_area, rom, video};
 use crate::cpu::{Cpu, Flags, Reg16, SegReg};
 use crate::io::{IoBus, Ports};
 use crate::memory::Memory;
@@ -31,6 +32,10 @@ const EQUIPMENT: u16 = 0x002C;
 /// have below the space set aside for video and ROM.
 const MEMORY_KILOBYTES: u16 = 640;
 
+/// The video mode the machine starts in: 80 columns by 25 rows of
+/// color text.
+const VIDEO_MODE: u8 = 0x03;
+
 /// The stack the BIOS uses while it starts the machine: a small area
 /// just above the interrupt vectors that IBM's BIOS sets aside for the
 /// purpose.
@@ -44,6 +49,7 @@ pub(super) fn power_on(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     set_up_interrupt_controller(ports);
     set_up_timer(ports);
     set_up_keyboard(ports);
+    video::set_mode(mem, ports, VIDEO_MODE);
 
     cpu.regs.set_seg(SegReg::SS, STACK_SEGMENT);
     cpu.regs.set16(Reg16::SP, STACK_TOP);
@@ -153,6 +159,7 @@ mod tests {
         assert_eq!(vector(&mem, 0x05), (0xF000, 0xFF54));
         assert_eq!(vector(&mem, 0x08), (0xF000, 0xFEA5));
         assert_eq!(vector(&mem, 0x09), (0xF000, 0xE987));
+        assert_eq!(vector(&mem, 0x10), (0xF000, 0xF065));
         assert_eq!(vector(&mem, 0x16), (0xF000, 0xE82E));
         assert_eq!(vector(&mem, 0x19), (0xF000, 0xE6F2));
         assert_eq!(vector(&mem, 0x1A), (0xF000, 0xFE6E));

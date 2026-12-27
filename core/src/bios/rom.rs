@@ -56,6 +56,10 @@ pub(super) const KEYBOARD_WAIT: u16 = KEYBOARD + 3;
 /// The routine for interrupt 9, a byte arriving from the keyboard.
 pub(super) const KEY_PRESSED: u16 = 0xE987;
 
+/// The routine for interrupt 10h, which puts text on the screen and
+/// sets the video adapter up.
+pub(super) const VIDEO: u16 = 0xF065;
+
 /// The routine for interrupt 12h, which reports how much memory the
 /// machine has.
 pub(super) const MEMORY_SIZE: u16 = 0xF841;
@@ -125,7 +129,7 @@ pub(crate) fn install(mem: &mut Memory) {
 
     // Services that are done when the Rust code is: the entry point,
     // then a return.
-    for service in [MEMORY_SIZE, EQUIPMENT, SYSTEM_SERVICES, TIME_OF_DAY] {
+    for service in [VIDEO, MEMORY_SIZE, EQUIPMENT, SYSTEM_SERVICES, TIME_OF_DAY] {
         put(mem, service, &[NOP, IRET]);
     }
 
@@ -180,6 +184,7 @@ pub(super) fn routine(interrupt: u8) -> Option<u16> {
         0x05 => Some(PRINT_SCREEN),
         0x08 => Some(TIMER_TICK),
         0x09 => Some(KEY_PRESSED),
+        0x10 => Some(VIDEO),
         0x11 => Some(EQUIPMENT),
         0x12 => Some(MEMORY_SIZE),
         0x15 => Some(SYSTEM_SERVICES),
