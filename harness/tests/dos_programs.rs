@@ -459,3 +459,275 @@ fn keys_typed_before_a_flush_are_forgotten() {
     }
     assert_eq!(guest.emulator().exit_code(), Some(b'z'));
 }
+
+// --- Files -------------------------------------------------------------
+
+/// Builds a program from its code and the data that follows it. Each
+/// piece of data is put at the offset it is given, counting as the
+/// program does from 0100h.
+fn with_data(code: &[u8], data: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut image = code.to_vec();
+    for (offset, bytes) in data {
+        let start = usize::from(*offset - 0x100);
+        assert!(start >= image.len(), "data at {offset:04X} overlaps");
+        image.resize(start, 0);
+        image.extend_from_slice(bytes);
+    }
+    image
+}
+
+#[test]
+fn a_program_prints_through_the_standard_output_handle() {
+    let image = with_data(
+        &[
+            0xB4, 0x40, //       0100: MOV AH, 40h
+            0xBB, 0x01, 0x00, // 0102: MOV BX, 1       ; standard output
+            0xB9, 0x0D, 0x00, // 0105: MOV CX, 13
+            0xBA, 0x20, 0x01, // 0108: MOV DX, 0120h
+            0xCD, 0x21, //       010B: INT 21h
+            0xB8, 0x00, 0x4C, // 010D: MOV AX, 4C00h
+            0xCD, 0x21, //       0110: INT 21h
+        ],
+        &[(0x0120, b"Hello, files!")],
+    );
+    let (guest, code) = run(&image);
+    assert_eq!(code, Some(0));
+    assert_eq!(guest.screen(), ["Hello, files!"]);
+}
+
+/// Prints the file `NOTES.TXT`, sixteen bytes at a time. Ends with the
+/// error code if the file cannot be opened or read.
+fn types_a_file() -> Vec<u8> {
+    with_data(
+        &[
+            0xB8, 0x00, 0x3D, // 0100: MOV AX, 3D00h   ; open to read
+            0xBA, 0x40, 0x01, // 0103: MOV DX, 0140h
+            0xCD, 0x21, //       0106: INT 21h
+            0x72, 0x1F, //       0108: JC fail
+            0x89, 0xC3, //       010A: MOV BX, AX
+            0xB4, 0x3F, //       010C: more: MOV AH, 3Fh
+            0xB9, 0x10, 0x00, // 010E: MOV CX, 16
+            0xBA, 0x50, 0x01, // 0111: MOV DX, 0150h
+            0xCD, 0x21, //       0114: INT 21h         ; read some
+            0x72, 0x11, //       0116: JC fail
+            0x09, 0xC0, //       0118: OR AX, AX
+            0x74, 0x11, //       011A: JZ done         ; nothing left
+            0x89, 0xC1, //       011C: MOV CX, AX
+            0x53, //             011E: PUSH BX
+            0xBB, 0x01, 0x00, // 011F: MOV BX, 1
+            0xB4, 0x40, //       0122: MOV AH, 40h
+            0xCD, 0x21, //       0124: INT 21h         ; print it
+            0x5B, //             0126: POP BX
+            0xEB, 0xE3, //       0127: JMP more
+            0xB4, 0x4C, //       0129: fail: MOV AH, 4Ch
+            0xCD, 0x21, //       012B: INT 21h
+            0xB4, 0x3E, //       012D: done: MOV AH, 3Eh
+            0xCD, 0x21, //       012F: INT 21h         ; close
+            0xB8, 0x00, 0x4C, // 0131: MOV AX, 4C00h
+            0xCD, 0x21, //       0134: INT 21h
+        ],
+        &[(0x0140, b"NOTES.TXT\0")],
+    )
+}
+
+#[test]
+fn a_program_prints_a_file() {
+    let program = types_a_file();
+    let mut guest = Guest::new(&[
+        ("TYPE.COM", &program),
+        (
+            "NOTES.TXT",
+            b"Buy milk.\r\nCall the bank about the mortgage.\r\nSleep.\r\n",
+        ),
+    ]);
+    assert_eq!(guest.run("TYPE.COM", ""), Ok(Some(0)));
+    assert_eq!(
+        guest.screen(),
+        ["Buy milk.", "Call the bank about the mortgage.", "Sleep."]
+    );
+}
+
+#[test]
+fn a_program_is_told_when_its_file_is_not_there() {
+    let program = types_a_file();
+    let mut guest = Guest::new(&[("TYPE.COM", &program)]);
+    // 2 is "file not found".
+    assert_eq!(guest.run("TYPE.COM", ""), Ok(Some(2)));
+    assert_eq!(guest.screen(), [""; 0]);
+}
+
+/// Copies `IN.TXT` to `OUT.TXT`, seven bytes at a time.
+fn copies_a_file() -> Vec<u8> {
+    with_data(
+        &[
+            0xB8, 0x00, 0x3D, // 0100: MOV AX, 3D00h   ; open the source
+            0xBA, 0x50, 0x01, // 0103: MOV DX, 0150h
+            0xCD, 0x21, //       0106: INT 21h
+            0x72, 0x2D, //       0108: JC fail
+            0x89, 0xC6, //       010A: MOV SI, AX
+            0xB4, 0x3C, //       010C: MOV AH, 3Ch     ; create the copy
+            0x31, 0xC9, //       010E: XOR CX, CX
+            0xBA, 0x58, 0x01, // 0110: MOV DX, 0158h
+            0xCD, 0x21, //       0113: INT 21h
+            0x72, 0x20, //       0115: JC fail
+            0x89, 0xC7, //       0117: MOV DI, AX
+            0xB4, 0x3F, //       0119: more: MOV AH, 3Fh
+            0x89, 0xF3, //       011B: MOV BX, SI
+            0xB9, 0x07, 0x00, // 011D: MOV CX, 7
+            0xBA, 0x60, 0x01, // 0120: MOV DX, 0160h
+            0xCD, 0x21, //       0123: INT 21h         ; read some
+            0x72, 0x10, //       0125: JC fail
+            0x09, 0xC0, //       0127: OR AX, AX
+            0x74, 0x10, //       0129: JZ done
+            0x89, 0xC1, //       012B: MOV CX, AX
+            0xB4, 0x40, //       012D: MOV AH, 40h
+            0x89, 0xFB, //       012F: MOV BX, DI
+            0xCD, 0x21, //       0131: INT 21h         ; write it
+            0x72, 0x02, //       0133: JC fail
+            0xEB, 0xE2, //       0135: JMP more
+            0xB4, 0x4C, //       0137: fail: MOV AH, 4Ch
+            0xCD, 0x21, //       0139: INT 21h
+            0xB4, 0x3E, //       013B: done: MOV AH, 3Eh
+            0x89, 0xF3, //       013D: MOV BX, SI
+            0xCD, 0x21, //       013F: INT 21h         ; close the source
+            0xB4, 0x3E, //       0141: MOV AH, 3Eh
+            0x89, 0xFB, //       0143: MOV BX, DI
+            0xCD, 0x21, //       0145: INT 21h         ; close the copy
+            0xB8, 0x00, 0x4C, // 0147: MOV AX, 4C00h
+            0xCD, 0x21, //       014A: INT 21h
+        ],
+        &[(0x0150, b"IN.TXT\0"), (0x0158, b"OUT.TXT\0")],
+    )
+}
+
+#[test]
+fn a_program_copies_a_file() {
+    let program = copies_a_file();
+    let text = b"The quick brown fox jumps over the lazy dog.";
+    let mut guest = Guest::new(&[("COPY.COM", &program), ("IN.TXT", text)]);
+    assert_eq!(guest.run("COPY.COM", ""), Ok(Some(0)));
+    assert_eq!(guest.file("OUT.TXT").unwrap(), text);
+    assert_eq!(guest.file("IN.TXT").unwrap(), text);
+}
+
+#[test]
+fn a_copy_replaces_a_file_that_was_there() {
+    let program = copies_a_file();
+    let mut guest = Guest::new(&[
+        ("COPY.COM", &program),
+        ("IN.TXT", b"new"),
+        ("OUT.TXT", b"something much longer that was here before"),
+    ]);
+    assert_eq!(guest.run("COPY.COM", ""), Ok(Some(0)));
+    assert_eq!(guest.file("OUT.TXT").unwrap(), b"new");
+}
+
+#[test]
+fn what_one_program_writes_the_next_can_read() {
+    let copy = copies_a_file();
+    let show = types_a_file();
+    let mut guest = Guest::new(&[
+        ("COPY.COM", &copy),
+        ("TYPE.COM", &show),
+        ("IN.TXT", b"passed along"),
+    ]);
+    assert_eq!(guest.run("COPY.COM", ""), Ok(Some(0)));
+    // TYPE prints NOTES.TXT, which is not there until it is renamed.
+    assert_eq!(guest.run("TYPE.COM", ""), Ok(Some(2)));
+
+    let renames = with_data(
+        &[
+            0xB4, 0x56, //       0100: MOV AH, 56h
+            0xBA, 0x20, 0x01, // 0102: MOV DX, 0120h   ; from, at DS:DX
+            0xBF, 0x30, 0x01, // 0105: MOV DI, 0130h   ; to, at ES:DI
+            0xCD, 0x21, //       0108: INT 21h
+            0xB4, 0x4C, //       010A: MOV AH, 4Ch
+            0xCD, 0x21, //       010C: INT 21h
+        ],
+        &[(0x0120, b"OUT.TXT\0"), (0x0130, b"NOTES.TXT\0")],
+    );
+    let mut guest = Guest::new(&[
+        ("COPY.COM", &copy),
+        ("TYPE.COM", &show),
+        ("RENAME.COM", &renames),
+        ("IN.TXT", b"passed along"),
+    ]);
+    assert_eq!(guest.run("COPY.COM", ""), Ok(Some(0)));
+    guest.run("RENAME.COM", "").unwrap();
+    assert_eq!(guest.file("OUT.TXT"), None);
+    assert_eq!(guest.run("TYPE.COM", ""), Ok(Some(0)));
+    assert_eq!(guest.screen(), ["passed along"]);
+}
+
+#[test]
+fn a_file_left_open_is_closed_when_the_program_ends() {
+    let image = with_data(
+        &[
+            0xB4, 0x3C, //       0100: MOV AH, 3Ch
+            0x31, 0xC9, //       0102: XOR CX, CX
+            0xBA, 0x20, 0x01, // 0104: MOV DX, 0120h
+            0xCD, 0x21, //       0107: INT 21h         ; create
+            0x89, 0xC3, //       0109: MOV BX, AX
+            0xB4, 0x40, //       010B: MOV AH, 40h
+            0xB9, 0x04, 0x00, // 010D: MOV CX, 4
+            0xBA, 0x28, 0x01, // 0110: MOV DX, 0128h
+            0xCD, 0x21, //       0113: INT 21h         ; write
+            0xC3, //             0115: RET             ; and never close
+        ],
+        &[(0x0120, b"OUT.TXT\0"), (0x0128, b"kept")],
+    );
+    let (mut guest, code) = run(&image);
+    assert_eq!(code, Some(0));
+    assert_eq!(guest.file("OUT.TXT").unwrap(), b"kept");
+}
+
+#[test]
+fn a_program_adds_to_the_end_of_a_file() {
+    let image = with_data(
+        &[
+            0xB8, 0x02, 0x3D, // 0100: MOV AX, 3D02h   ; open to read and write
+            0xBA, 0x30, 0x01, // 0103: MOV DX, 0130h
+            0xCD, 0x21, //       0106: INT 21h
+            0x89, 0xC3, //       0108: MOV BX, AX
+            0xB8, 0x02, 0x42, // 010A: MOV AX, 4202h   ; to the end
+            0x31, 0xC9, //       010D: XOR CX, CX
+            0x31, 0xD2, //       010F: XOR DX, DX
+            0xCD, 0x21, //       0111: INT 21h         ; AX = the length
+            0x50, //             0113: PUSH AX
+            0xB4, 0x40, //       0114: MOV AH, 40h
+            0xB9, 0x05, 0x00, // 0116: MOV CX, 5
+            0xBA, 0x38, 0x01, // 0119: MOV DX, 0138h
+            0xCD, 0x21, //       011C: INT 21h         ; write
+            0x58, //             011E: POP AX
+            0xB4, 0x4C, //       011F: MOV AH, 4Ch
+            0xCD, 0x21, //       0121: INT 21h         ; end with the old length
+        ],
+        &[(0x0130, b"LOG.TXT\0"), (0x0138, b" more")],
+    );
+    let mut guest = Guest::new(&[("TEST.COM", &image), ("LOG.TXT", b"some")]);
+    assert_eq!(guest.run("TEST.COM", ""), Ok(Some(4)));
+    assert_eq!(guest.file("LOG.TXT").unwrap(), b"some more");
+}
+
+#[test]
+fn a_program_reads_a_line_from_standard_input() {
+    let (guest, code) = run_typing(
+        &[
+            0xB4, 0x3F, //       0100: MOV AH, 3Fh
+            0x31, 0xDB, //       0102: XOR BX, BX      ; standard input
+            0xB9, 0x50, 0x00, // 0104: MOV CX, 80
+            0xBA, 0x00, 0x02, // 0107: MOV DX, 0200h
+            0xCD, 0x21, //       010A: INT 21h         ; read a line
+            0x89, 0xC1, //       010C: MOV CX, AX
+            0xB4, 0x40, //       010E: MOV AH, 40h
+            0xBB, 0x01, 0x00, // 0110: MOV BX, 1
+            0xCD, 0x21, //       0113: INT 21h         ; print it back
+            0xB4, 0x4C, //       0115: MOV AH, 4Ch
+            0xCD, 0x21, //       0117: INT 21h         ; end with its length
+        ],
+        "hi there\r",
+    );
+    // Eight characters, a carriage return and a line feed.
+    assert_eq!(code, Some(10));
+    assert_eq!(guest.screen(), ["hi there", "hi there"]);
+}
