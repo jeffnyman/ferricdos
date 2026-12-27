@@ -86,14 +86,13 @@ fn set_up_data_area(mem: &mut Memory) {
 /// Programs the interrupt controller: edge-triggered, on its own, with
 /// request lines 0 to 7 leading to interrupts 8 to 15.
 ///
-/// Only line 0, the timer's, is unmasked. A line is unmasked when the
-/// BIOS has a routine that answers it, and so far that is the only
-/// one.
+/// Lines 0 and 1, the timer's and the keyboard's, are unmasked. The
+/// rest stay masked, since the BIOS has no routine to answer them.
 fn set_up_interrupt_controller(ports: &mut Ports) {
     ports.write_u8(0x20, 0x13);
     ports.write_u8(0x21, 0x08);
     ports.write_u8(0x21, 0x09);
-    ports.write_u8(0x21, 0xFE);
+    ports.write_u8(0x21, 0xFC);
 }
 
 /// Starts the timer's first counter as the system clock: a square wave
@@ -153,6 +152,7 @@ mod tests {
         assert_eq!(vector(&mem, 0x02), (0xF000, 0xE2C3));
         assert_eq!(vector(&mem, 0x05), (0xF000, 0xFF54));
         assert_eq!(vector(&mem, 0x08), (0xF000, 0xFEA5));
+        assert_eq!(vector(&mem, 0x09), (0xF000, 0xE987));
         assert_eq!(vector(&mem, 0x19), (0xF000, 0xE6F2));
         assert_eq!(vector(&mem, 0x1A), (0xF000, 0xFE6E));
         assert_eq!(vector(&mem, 0x00), (0xF000, 0xFF53));
@@ -223,10 +223,10 @@ mod tests {
     }
 
     #[test]
-    fn the_interrupt_controller_is_set_up_with_only_the_timer_unmasked() {
+    fn the_interrupt_controller_is_set_up_with_the_timer_and_keyboard_unmasked() {
         let (_, _, mut ports) = set_up();
 
-        assert_eq!(ports.read_u8(0x21), 0xFE);
+        assert_eq!(ports.read_u8(0x21), 0xFC);
 
         // Unmasked, a request on line 2 leads to interrupt 10, which
         // shows the controller was given 8 as its first interrupt.

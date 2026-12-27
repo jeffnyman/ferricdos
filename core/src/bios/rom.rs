@@ -42,6 +42,9 @@ const NON_MASKABLE: u16 = 0xE2C3;
 /// The routine for interrupt 19h, which starts an operating system.
 const BOOTSTRAP: u16 = 0xE6F2;
 
+/// The routine for interrupt 9, a byte arriving from the keyboard.
+pub(super) const KEY_PRESSED: u16 = 0xE987;
+
 /// The routine for interrupt 12h, which reports how much memory the
 /// machine has.
 pub(super) const MEMORY_SIZE: u16 = 0xF841;
@@ -127,6 +130,14 @@ pub(crate) fn install(mem: &mut Memory) {
         ],
     );
 
+    // The keyboard routine is the same shape: the key is dealt with in
+    // Rust, and the end-of-interrupt command is real code.
+    put(
+        mem,
+        KEY_PRESSED,
+        &[NOP, PUSH_AX, MOV_AL, 0x20, OUT_AL, 0x20, POP_AX, IRET],
+    );
+
     put(mem, DUMMY, &[IRET]);
     put(mem, PRINT_SCREEN, &[IRET]);
 
@@ -150,6 +161,7 @@ pub(super) fn routine(interrupt: u8) -> Option<u16> {
         0x02 => Some(NON_MASKABLE),
         0x05 => Some(PRINT_SCREEN),
         0x08 => Some(TIMER_TICK),
+        0x09 => Some(KEY_PRESSED),
         0x11 => Some(EQUIPMENT),
         0x12 => Some(MEMORY_SIZE),
         0x15 => Some(SYSTEM_SERVICES),
@@ -246,7 +258,7 @@ mod tests {
     #[test]
     fn unhandled_interrupts_get_the_dummy_routine() {
         assert_eq!(routine(0x00), Some(0xFF53));
-        assert_eq!(routine(0x09), Some(0xFF53));
+        assert_eq!(routine(0x0A), Some(0xFF53));
         assert_eq!(routine(0x1C), Some(0xFF53));
         assert_eq!(byte(&rom(), 0xFF53), 0xCF);
     }
@@ -279,6 +291,18 @@ mod tests {
             [0x90, 0xCD, 0x1C, 0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF]
         );
         assert_eq!(routine(0x08), Some(0xFEA5));
+    }
+
+    #[test]
+    fn the_keyboard_routine_ends_the_interrupt_after_its_entry_point() {
+        let mem = rom();
+
+        // The entry point, then:
+        //   PUSH AX / MOV AL, 20h / OUT 20h, AL / POP AX
+        //   IRET
+        let code: Vec<u8> = (0..8).map(|i| byte(&mem, 0xE987 + i)).collect();
+        assert_eq!(code, [0x90, 0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF]);
+        assert_eq!(routine(0x09), Some(0xE987));
     }
 
     #[test]

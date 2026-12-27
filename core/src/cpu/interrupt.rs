@@ -96,7 +96,7 @@ impl Cpu {
     ///
     /// An interrupt is also the only thing short of a reset that gets a
     /// halted processor going again.
-    pub(super) fn interrupt(&mut self, mem: &mut Memory, vector: u8) {
+    pub(crate) fn interrupt(&mut self, mem: &mut Memory, vector: u8) {
         self.halted = false;
 
         // The processor reads the routine's address before it pushes

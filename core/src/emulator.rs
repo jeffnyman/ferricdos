@@ -134,7 +134,10 @@ impl Emulator {
     ///
     /// An entry point is a one-byte instruction in the BIOS ROM that
     /// does nothing, so stepping past it by hand leaves the processor
-    /// where executing it would have.
+    /// where executing it would have. That is done before the service
+    /// runs, because a service may send the processor somewhere else,
+    /// and wherever that is has to return to the code after the entry
+    /// point.
     fn run_bios_service(&mut self) -> bool {
         if self.firmware != Firmware::Bios
             || self.cpu.is_halted()
@@ -146,8 +149,8 @@ impl Emulator {
             return false;
         };
 
-        bios::run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
         self.cpu.ip = self.cpu.ip.wrapping_add(1);
+        bios::run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
         true
     }
 
@@ -659,6 +662,74 @@ mod tests {
         assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0x0000);
     }
 
+    /// What the BIOS's keyboard buffer holds, oldest key first,
+    /// assuming it has not wrapped around.
+    fn typed(emu: &Emulator) -> Vec<u16> {
+        let head = u32::from(emu.mem().read_u16(0x0041A));
+        let tail = u32::from(emu.mem().read_u16(0x0041C));
+        (head..tail)
+            .step_by(2)
+            .map(|offset| emu.mem().read_u16(0x00400 + offset))
+            .collect()
+    }
+
+    #[test]
+    fn keys_typed_at_an_idle_machine_collect_in_the_bios_buffer() {
+        let mut emu = Emulator::new(Config::default());
+        emu.step_cycles(10_000).unwrap();
+
+        // Shift-H, then i.
+        for (scan_code, pressed) in [
+            (0x2A, true),
+            (0x23, true),
+            (0x23, false),
+            (0x2A, false),
+            (0x17, true),
+            (0x17, false),
+        ] {
+            emu.key_event(scan_code, pressed);
+        }
+        emu.step_cycles(10_000).unwrap();
+
+        assert_eq!(typed(&emu), [0x2348, 0x1769]);
+        // Every interrupt was ended, and the machine is idle again.
+        assert_eq!(emu.ports.read_u8(0x20), 0x00);
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x00FA);
+    }
+
+    #[test]
+    fn ctrl_break_calls_a_programs_routine_for_interrupt_1b() {
+        let mut emu = started();
+        // The program points interrupt 1Bh at its own routine, then
+        // spins:
+        //   MOV WORD PTR [006Ch], 0020h / MOV WORD PTR [006Eh], 1000h
+        //   JMP $
+        run_from_ram(
+            &mut emu,
+            &[
+                0xC7, 0x06, 0x6C, 0x00, 0x20, 0x00, 0xC7, 0x06, 0x6E, 0x00, 0x00, 0x10, 0xEB, 0xFE,
+            ],
+        );
+        // The routine at 1000:0020 counts in BX: INC BX / IRET
+        emu.mem_mut().load(0x10020, &[0x43, 0xCF]);
+        emu.step_cycles(1_000).unwrap();
+
+        emu.key_event(0x1D, true);
+        emu.key_event(0x46, true);
+        emu.step_cycles(1_000).unwrap();
+
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 1);
+        assert_eq!(emu.mem().read_u8(0x00471), 0x80);
+        // The keyboard routine finished after the program's returned:
+        // the interrupt is ended and the program is back in its loop.
+        assert_eq!(emu.ports.read_u8(0x20), 0x00);
+        emu.ports.write_u8(0x20, 0x0B);
+        assert_eq!(emu.ports.read_u8(0x20), 0x00);
+        assert_eq!(emu.cpu().ip, 12);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+    }
+
     #[test]
     fn each_tick_calls_interrupt_1c_for_a_program_to_use() {
         let mut emu = started();
@@ -871,7 +942,7 @@ mod tests {
 
         assert_eq!(emu.mem().read_u16(0x00413), 640);
         assert_eq!(emu.mem().read_u16(0x21 * 4), 0);
-        assert_eq!(emu.ports.read_u8(0x21), 0xFE);
+        assert_eq!(emu.ports.read_u8(0x21), 0xFC);
     }
 
     #[test]

@@ -25,6 +25,13 @@ pub(super) const EQUIPMENT: u16 = 0x0010;
 /// How much memory the machine has, in kilobytes.
 pub(super) const MEMORY_SIZE: u16 = 0x0013;
 
+/// The keyboard flags: which of Shift, Ctrl, and Alt are down, and
+/// which of the locks are on.
+pub(super) const KEYBOARD_FLAGS: u16 = 0x0017;
+
+/// More keyboard flags: which of the lock keys are down right now.
+pub(super) const KEYBOARD_FLAGS_2: u16 = 0x0018;
+
 /// Where in the keyboard buffer the next key to be read is, as an
 /// offset into this segment.
 pub(super) const KEYBOARD_HEAD: u16 = 0x001A;
@@ -46,6 +53,10 @@ pub(super) const TICK_COUNT: u16 = 0x006C;
 /// Set to one when the tick count passes midnight and starts over, so
 /// that whoever keeps the date knows to move it on.
 pub(super) const MIDNIGHT_FLAG: u16 = 0x0070;
+
+/// Bit 7 is set when Ctrl-Break is pressed, and stays set until
+/// something clears it.
+pub(super) const BREAK_FLAG: u16 = 0x0071;
 
 /// Where the keyboard buffer starts, for programs that would rather
 /// look it up than assume.
