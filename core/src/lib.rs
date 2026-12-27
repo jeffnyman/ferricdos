@@ -11,6 +11,7 @@ pub mod memory;
 pub mod pic;
 pub mod pit;
 pub mod ppi;
+pub mod vga;
 
 mod bios;
 mod emulator;
