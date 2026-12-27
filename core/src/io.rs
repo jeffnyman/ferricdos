@@ -133,7 +133,8 @@ impl Ports {
     /// of the timer's first counter is passed on to the interrupt
     /// controller, which is how the system clock tick gets raised.
     ///
-    /// The keyboard gets its chance to send here as well.
+    /// The keyboard gets its chance to send here as well, and the video
+    /// adapter moves on through the frame it is drawing.
     pub(crate) fn advance(&mut self, cycles: u64) {
         let total = self.spare_cycles + cycles;
         self.spare_cycles = total % CYCLES_PER_TIMER_PULSE;
@@ -147,6 +148,7 @@ impl Ports {
         }
 
         self.poll_keyboard();
+        self.vga.advance(cycles);
     }
 
     /// Gives the keyboard its chance to send: if it has a byte and the
@@ -577,6 +579,22 @@ mod tests {
         // The ports on either side are still unconnected.
         assert_eq!(ports.read_u8(0x3AF), 0xFF);
         assert_eq!(ports.read_u8(0x3E0), 0xFF);
+    }
+
+    #[test]
+    fn time_passing_moves_the_video_adapter_through_its_frame() {
+        let mut ports = Ports::new();
+        ports.write_u8(0x3C2, 0x01);
+        // The beam starts out drawing the first line.
+        assert_eq!(ports.read_u8(0x3DA), 0x00);
+
+        // A line takes a little under 152 cycles, and the last fifth of
+        // it is off the edge of the screen.
+        ports.advance(140);
+        assert_eq!(ports.read_u8(0x3DA), 0x01);
+
+        ports.advance(12);
+        assert_eq!(ports.read_u8(0x3DA), 0x00);
     }
 
     #[test]

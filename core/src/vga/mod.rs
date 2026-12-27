@@ -27,6 +27,17 @@
 //! so that a program that sets them and reads them back finds what it
 //! expects.
 //!
+//! The adapter also keeps time. A picture is drawn dot by dot, line by
+//! line, some seventy times a second, and a program can ask through the
+//! status register whether the beam is drawing or on its way back.
+//! Programs wait on that to change the screen while nothing is being
+//! drawn, or simply to pace themselves.
+//!
+//! The timing is fixed at that of the 80-column text mode: 900 dots to
+//! a line, of which 720 are shown, and 449 lines to a frame, of which
+//! 400 are shown, on a 28.322 MHz dot clock. The CRT controller's
+//! timing registers are kept but not obeyed.
+//!
 //! This follows the register descriptions in the FreeVGA Project's
 //! "VGA/SVGA Video Programming" pages ("External Registers", "Sequencer
 //! Registers", "CRT Controller Registers", "Graphics Registers",
@@ -106,6 +117,43 @@ const CRTC_PROTECT: u8 = 0x80;
 const CRTC_OVERFLOW: usize = 0x07;
 const CRTC_OVERFLOW_UNPROTECTED: u8 = 0x10;
 
+/// The bit of input status register 1 that is set while nothing is
+/// being drawn: the beam is past the end of a line or below the last
+/// line of the picture.
+const STATUS_DISPLAY_DISABLED: u8 = 0x01;
+
+/// The bit of input status register 1 that is set during the vertical
+/// retrace, while the beam goes back to the top of the screen.
+const STATUS_VERTICAL_RETRACE: u8 = 0x08;
+
+/// How many dots go by in how many cycles of the processor's clock.
+///
+/// The processor's clock is a third of the PC's 14.31818 MHz crystal,
+/// which is exactly 105/22 MHz. The adapter has a crystal of its own,
+/// and in the 720-dot modes it is the 28.322 MHz one. That makes
+/// 28.322 * 22 / 105 dots to a cycle, a little under six, and in whole
+/// numbers 155,771 dots to every 26,250 cycles.
+const DOTS: u64 = 155_771;
+const PER_CYCLES: u64 = 26_250;
+
+/// The shape of a frame in the 80-column text mode: how many dots make
+/// a line, counting the part off the edge of the screen, and how many
+/// of them are shown.
+const DOTS_PER_LINE: u64 = 900;
+const VISIBLE_DOTS: u64 = 720;
+
+/// How many lines make a frame, and how many of them are shown.
+const LINES_PER_FRAME: u64 = 449;
+const VISIBLE_LINES: u64 = 400;
+
+/// The line on which the vertical retrace starts, and the line on
+/// which it is over.
+const RETRACE_START_LINE: u64 = 412;
+const RETRACE_END_LINE: u64 = 414;
+
+const DOTS_PER_FRAME: u64 = DOTS_PER_LINE * LINES_PER_FRAME;
+const RETRACE_START: u64 = RETRACE_START_LINE * DOTS_PER_LINE;
+
 /// A group of registers behind a pair of ports: one port chooses a
 /// register by number and the other reads or writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +190,8 @@ impl<const N: usize> Indexed<N> {
     }
 }
 
-/// One VGA: its registers, as a program sees them through the ports.
+/// One VGA: its registers, as a program sees them through the ports,
+/// and its place in the frame it is drawing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Vga {
     misc_output: u8,
@@ -155,6 +204,14 @@ pub struct Vga {
     /// as a register's value. Otherwise it takes it as a register number.
     attribute_expects_value: bool,
     dac: Dac,
+    /// How far into the frame the beam is, in dots. The frame starts at
+    /// the first dot of the first line shown.
+    dot: u64,
+    /// What is left over of the cycles that have gone by after taking
+    /// whole dots out of them, in units of 1/26,250 of a dot.
+    part_dot: u64,
+    /// How many vertical retraces have started since power-on.
+    frames: u64,
 }
 
 impl Vga {
@@ -213,6 +270,32 @@ impl Vga {
                 _ => {}
             },
         }
+    }
+
+    /// Lets time pass: `cycles` cycles of the processor's clock.
+    ///
+    /// The beam moves on by the dots that fit in that time, and what is
+    /// left over is kept for the next call.
+    pub fn advance(&mut self, cycles: u64) {
+        let total = self.part_dot + cycles * DOTS;
+        self.part_dot = total % PER_CYCLES;
+        let end = self.dot + total / PER_CYCLES;
+
+        // A frame is counted each time the beam reaches the start of
+        // the vertical retrace. Measured from one such start, that is
+        // each time a whole frame's worth of dots has gone by.
+        let since_retrace = |dot: u64| (dot + DOTS_PER_FRAME - RETRACE_START) / DOTS_PER_FRAME;
+        self.frames += since_retrace(end) - since_retrace(self.dot);
+        self.dot = end % DOTS_PER_FRAME;
+    }
+
+    /// How many frames have been finished since power-on.
+    ///
+    /// A frame is finished when the vertical retrace starts: everything
+    /// to be shown has been drawn, and the beam is about to go back to
+    /// the top.
+    pub fn frames(&self) -> u64 {
+        self.frames
     }
 
     /// The color table.
@@ -285,15 +368,25 @@ impl Vga {
         self.attribute_expects_value = !self.attribute_expects_value;
     }
 
-    /// Reads input status register 1.
+    /// Reads input status register 1, which says where the beam is.
     ///
-    /// Reading it has a side effect that programs depend on: whatever
+    /// Reading it also has a side effect that programs depend on: whatever
     /// the attribute controller's port was expecting, it now expects a
     /// register number. A program cannot ask which turn it is, so this
     /// is how it makes sure.
     fn read_status(&mut self) -> u8 {
         self.attribute_expects_value = false;
-        0
+
+        let line = self.dot / DOTS_PER_LINE;
+        let across = self.dot % DOTS_PER_LINE;
+        let mut status = 0;
+        if line >= VISIBLE_LINES || across >= VISIBLE_DOTS {
+            status |= STATUS_DISPLAY_DISABLED;
+        }
+        if (RETRACE_START_LINE..RETRACE_END_LINE).contains(&line) {
+            status |= STATUS_VERTICAL_RETRACE;
+        }
+        status
     }
 }
 
@@ -550,6 +643,118 @@ mod tests {
         vga.write(0x3DA, 0x03);
 
         assert_eq!(vga.read(0x3CA), 0x03);
+    }
+
+    /// A VGA whose beam is at the given line, the given number of dots
+    /// across.
+    fn beam_at(line: u64, across: u64) -> Vga {
+        let mut vga = vga();
+        vga.dot = line * DOTS_PER_LINE + across;
+        vga
+    }
+
+    #[test]
+    fn the_status_register_says_when_a_line_is_being_drawn() {
+        assert_eq!(beam_at(0, 0).read(0x3DA), 0x00);
+        assert_eq!(beam_at(0, 719).read(0x3DA), 0x00);
+        // Off the right edge, until the next line starts.
+        assert_eq!(beam_at(0, 720).read(0x3DA), 0x01);
+        assert_eq!(beam_at(0, 899).read(0x3DA), 0x01);
+        assert_eq!(beam_at(1, 0).read(0x3DA), 0x00);
+    }
+
+    #[test]
+    fn nothing_is_drawn_below_the_last_line_of_the_picture() {
+        assert_eq!(beam_at(399, 0).read(0x3DA), 0x00);
+        assert_eq!(beam_at(400, 0).read(0x3DA), 0x01);
+        assert_eq!(beam_at(448, 0).read(0x3DA), 0x01);
+    }
+
+    #[test]
+    fn the_status_register_says_when_the_vertical_retrace_is_on() {
+        assert_eq!(beam_at(411, 899).read(0x3DA), 0x01);
+        assert_eq!(beam_at(412, 0).read(0x3DA), 0x09);
+        assert_eq!(beam_at(413, 899).read(0x3DA), 0x09);
+        assert_eq!(beam_at(414, 0).read(0x3DA), 0x01);
+    }
+
+    #[test]
+    fn the_beam_moves_a_little_under_six_dots_a_cycle() {
+        let mut vga = vga();
+        vga.advance(1);
+        assert_eq!(vga.dot, 5);
+
+        // The parts of a dot left over add up.
+        vga.advance(1);
+        assert_eq!(vga.dot, 11);
+
+        vga.advance(26_248);
+        assert_eq!(vga.dot, 155_771);
+    }
+
+    #[test]
+    fn a_frame_is_counted_when_the_vertical_retrace_starts() {
+        let mut vga = beam_at(411, 899);
+        assert_eq!(vga.frames(), 0);
+
+        vga.advance(1);
+
+        assert_eq!(vga.frames(), 1);
+        assert_eq!(vga.read(0x3DA), 0x09);
+
+        // And not again until the beam comes back around to it.
+        vga.advance(68_000);
+        assert_eq!(vga.frames(), 1);
+        vga.advance(100);
+        assert_eq!(vga.frames(), 2);
+    }
+
+    #[test]
+    fn after_the_last_line_the_next_frame_starts() {
+        let mut vga = beam_at(448, 899);
+        assert_eq!(vga.read(0x3DA), 0x01);
+
+        vga.advance(1);
+
+        // The beam is drawing the top line again.
+        assert_eq!(vga.dot, 4);
+        assert_eq!(vga.read(0x3DA), 0x00);
+    }
+
+    #[test]
+    fn there_are_a_little_over_seventy_frames_a_second() {
+        let mut vga = vga();
+        // One second of the processor's 4.77 MHz clock, a small step at
+        // a time, the way the emulator lets time pass.
+        let mut cycles = 0;
+        while cycles < 4_772_727 {
+            vga.advance(12);
+            cycles += 12;
+        }
+
+        assert_eq!(vga.frames(), 70);
+    }
+
+    #[test]
+    fn many_frames_going_by_at_once_are_all_counted() {
+        let mut vga = vga();
+        // Ten seconds in one call.
+        vga.advance(47_727_270);
+
+        assert_eq!(vga.frames(), 700);
+    }
+
+    #[test]
+    fn time_passing_changes_no_register() {
+        let mut vga = vga();
+        vga.write(0x3D4, 0x0A);
+        vga.write(0x3D5, 0x0D);
+
+        vga.advance(100_000);
+
+        assert_eq!(vga.read(0x3D4), 0x0A);
+        assert_eq!(vga.read(0x3D5), 0x0D);
+        assert_eq!(vga.read(0x3CC), 0x01);
     }
 
     #[test]
