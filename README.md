@@ -34,11 +34,14 @@ presses into typing, and puts text on the screen.
 On top of that there is the start of a DOS. It can load a `.COM` program
 from a drive, hand it a command line and memory, and take the machine back
 when the program ends. The program can print, read keys, and read a line
-of typing through DOS, and Ctrl-C stops it. A drive is either a directory
-on the host or a set of files held in memory.
+of typing through DOS, and Ctrl-C stops it. It can open, create, read,
+write, rename, and delete files on its drives. A drive is either a
+directory on the host or a set of files held in memory.
 
 What it cannot do yet is run a program you would recognize. A program has
-no way to open a file. That comes next, and `.EXE` programs after it.
+no way to list a directory, change to another one, or ask the time, and
+only `.COM` programs load. Directories and the clock come next, and
+`.EXE` programs after them.
 
 ## A clean-room implementation
 
