@@ -26,12 +26,19 @@ The instructions the 80186 added are there too, for when the processor is
 set to be one. No hardware-recorded tests back those yet, so they rest on
 Intel's manual and on unit tests.
 
-What it cannot do yet is run a program you would recognize. There is a
-processor, a megabyte of memory, an interrupt controller, a timer, a
-keyboard, a video adapter that draws 80 columns of text, and a BIOS
-that sets them up, keeps the time of day, turns key presses into
-typing, and puts text on the screen. There is no DOS, so there is
-nothing to load a program with. That comes next.
+Around the processor there is a megabyte of memory, an interrupt
+controller, a timer, a keyboard, a video adapter that draws 80 columns of
+text, and a BIOS that sets them up, keeps the time of day, turns key
+presses into typing, and puts text on the screen.
+
+On top of that there is the start of a DOS. It can load a `.COM` program
+from a drive, hand it a command line and memory, and take the machine back
+when the program ends. A drive is either a directory on the host or a set
+of files held in memory.
+
+What it cannot do yet is run a program you would recognize. A program has
+no way to ask DOS for a key, print a line, or open a file. Those come
+next, and `.EXE` programs after them.
 
 ## A clean-room implementation
 
