@@ -134,7 +134,7 @@ impl Emulator {
     /// started yet still starts once the machine is up again.
     pub fn reset(&mut self) {
         self.cpu.reset();
-        self.dos.reset();
+        self.dos.reset(&mut self.host);
     }
 
     /// Names a program for DOS to run, and what to put on its command
@@ -246,14 +246,19 @@ impl Emulator {
             self.cpu.ip = entry.wrapping_add(1);
             bios::run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
             if has_dos && service == bios::Service::Bootstrap {
-                self.dos.boot(&mut self.cpu, &mut self.mem);
+                self.dos.boot(&mut self.cpu, &mut self.mem, &mut self.host);
             }
             return true;
         }
         if has_dos && let Some(service) = dos::service_at(entry) {
             self.cpu.ip = entry.wrapping_add(1);
-            self.dos
-                .run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
+            self.dos.run(
+                service,
+                &mut self.cpu,
+                &mut self.mem,
+                &mut self.ports,
+                &mut self.host,
+            );
             return true;
         }
         false
@@ -357,6 +362,16 @@ impl Emulator {
     /// clock through port 61h before anything comes across at all.
     pub fn key_event(&mut self, scan_code: u8, pressed: bool) {
         self.ports.key_event(scan_code, pressed);
+    }
+
+    /// The drives and the clock the machine was built with.
+    ///
+    /// This is for reaching a drive from outside the machine: to see
+    /// what a program wrote, or to change what the next one will
+    /// find. A file a running program has open is still open, so a
+    /// drive is best left alone until the program has ended.
+    pub fn host_mut(&mut self) -> &mut Host {
+        &mut self.host
     }
 
     /// How many cycles the machine has run for since it was built.

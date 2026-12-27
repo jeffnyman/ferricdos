@@ -10,7 +10,7 @@
 //! have their own convention, usually a value in `AL`.
 //!
 //! What is here so far is what a program needs to start, look around,
-//! talk to the person at the keyboard, and end:
+//! talk to the person at the keyboard, work with files, and end:
 //!
 //! ```text
 //! 00h  end the program
@@ -26,12 +26,26 @@
 //! 25h  set an interrupt vector
 //! 30h  get the DOS version
 //! 35h  get an interrupt vector
+//! 3Ch  create a file                   \
+//! 3Dh  open a file                      |
+//! 3Eh  close a handle                   |
+//! 3Fh  read from a handle               |
+//! 40h  write to a handle                |
+//! 41h  delete a file                    |  the file functions,
+//! 42h  move a handle's position         |  described in `files`
+//! 43h  get or set a file's attributes   |
+//! 44h  ask about a handle               |
+//! 45h  duplicate a handle               |
+//! 46h  point a handle at another's file /
 //! 48h  allocate memory
 //! 49h  free memory
 //! 4Ah  resize a block of memory
 //! 4Ch  end the program with a return code
 //! 50h  set the current PSP
 //! 51h  get the current PSP
+//! 56h  rename a file
+//! 57h  get or set the time on an open file
+//! 5Bh  create a file that is not there yet
 //! 62h  get the current PSP
 //! ```
 //!
@@ -41,10 +55,10 @@
 //! missing are functions a real DOS does have, and a program told
 //! plainly that one failed has a chance of coping.
 
-use super::{Dos, arena, console, program, rom};
+use super::{Dos, arena, console, files, program, rom};
 use crate::bios::set_returned_flags;
 use crate::cpu::{Cpu, Flags, Reg8, Reg16, SegReg};
-use crate::host::DosError;
+use crate::host::{DosError, Host};
 use crate::io::Ports;
 use crate::memory::{Memory, physical_address};
 
@@ -58,7 +72,13 @@ const VERSION_MINOR: u8 = 0;
 const MANUFACTURER: u8 = 0xFF;
 
 /// Runs the function a program asked for.
-pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
+pub(super) fn call(
+    dos: &mut Dos,
+    cpu: &mut Cpu,
+    mem: &mut Memory,
+    ports: &mut Ports,
+    host: &mut Host,
+) {
     // DOS notes where the program's stack was on the way in, for
     // getting back to a program that has started another.
     if let Some(psp) = dos.current_psp {
@@ -69,12 +89,12 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
 
     let result = match cpu.regs.get8(Reg8::AH) {
         0x00 => {
-            dos.end_program(cpu, mem, 0);
+            dos.end_program(cpu, mem, host, 0);
             return;
         }
         0x4C => {
             let code = cpu.regs.get8(Reg8::AL);
-            dos.end_program(cpu, mem, code);
+            dos.end_program(cpu, mem, host, code);
             return;
         }
         // These report in their own ways, and may send the processor
@@ -84,6 +104,25 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
         0x25 => return set_vector(cpu, mem),
         0x30 => return version(cpu),
         0x35 => return get_vector(cpu, mem),
+        0x3C => files::create(dos, cpu, mem, host),
+        0x3D => files::open_existing(dos, cpu, mem, host),
+        0x3E => files::close(dos, cpu, mem, host),
+        // Reading or writing the console may send the processor off to
+        // wait, or to answer a Ctrl-C.
+        0x3F => match files::read(dos, cpu, mem, ports, host) {
+            Some(result) => result,
+            None => return,
+        },
+        0x40 => match files::write(dos, cpu, mem, ports, host) {
+            Some(result) => result,
+            None => return,
+        },
+        0x41 => files::delete(dos, cpu, mem, host),
+        0x42 => files::seek(dos, cpu, mem, host),
+        0x43 => files::attributes(dos, cpu, mem, host),
+        0x44 => files::device_control(dos, cpu, mem, host),
+        0x45 => files::duplicate(dos, cpu, mem),
+        0x46 => files::duplicate_onto(dos, cpu, mem, host),
         0x48 => allocate(dos, cpu, mem),
         0x49 => arena::free(mem, cpu.regs.seg(SegReg::ES)),
         0x4A => resize(cpu, mem),
@@ -96,6 +135,9 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
             cpu.regs.set16(Reg16::BX, dos.current_psp.unwrap_or(0));
             return;
         }
+        0x56 => files::rename(dos, cpu, mem, host),
+        0x57 => files::file_time(dos, cpu, mem, host),
+        0x5B => files::create_new(dos, cpu, mem, host),
         _ => Err(DosError::InvalidFunction),
     };
 
@@ -180,7 +222,7 @@ mod tests {
         let mut cpu = Cpu::new(CpuModel::Intel8088);
         let mut mem = Memory::new();
         let mut dos = Dos::default();
-        dos.boot(&mut cpu, &mut mem);
+        dos.boot(&mut cpu, &mut mem, &mut Host::default());
         let image = program::Program {
             path: "C:\\TEST.COM".into(),
             name: "TEST".into(),
@@ -205,7 +247,7 @@ mod tests {
 
     fn function(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ah: u8) {
         cpu.regs.set8(Reg8::AH, ah);
-        call(dos, cpu, mem, &mut Ports::new());
+        call(dos, cpu, mem, &mut Ports::new(), &mut Host::default());
     }
 
     #[test]
