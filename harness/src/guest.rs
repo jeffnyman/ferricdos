@@ -4,10 +4,14 @@
 //! checks that the pieces add up: it builds a whole machine with a
 //! drive C, hands DOS a program, runs the machine until the program
 //! ends, and lets a test look at what the program left behind: its
-//! return code and what it put on the screen.
+//! return code and what it put on the screen. A test can also type at
+//! the program, and the keys go in through the keyboard as they would
+//! from a person, one each frame.
 //!
 //! Nothing here touches the host. The drive lives in memory and the
 //! clock is stopped, so a test sees the same thing every time.
+
+use std::collections::VecDeque;
 
 use ferricdos::host::{DosError, Host, MemoryDrive};
 use ferricdos::{Config, Emulator};
@@ -22,14 +26,28 @@ const TEXT_MEMORY: u32 = 0xB8000;
 const COLUMNS: u32 = 80;
 const ROWS: u32 = 25;
 
+/// Scan codes of the keys that are held while another is struck.
+const CTRL: u8 = 0x1D;
+const LEFT_SHIFT: u8 = 0x2A;
+
+/// The scan code of F1, for tests that want a key with no character.
+pub const F1: u8 = 0x3B;
+
+/// One key going down or coming up: its scan code, and which.
+type KeyEvent = (u8, bool);
+
 /// A machine with DOS and a drive C, for running programs on.
 pub struct Guest {
     emu: Emulator,
+    /// What is still to be typed: for each keystroke, the keys that go
+    /// down and come up to make it.
+    typing: VecDeque<Vec<KeyEvent>>,
 }
 
 impl Guest {
     /// Builds a machine whose drive C holds the given files, each a
-    /// DOS path and its contents.
+    /// DOS path and its contents, and runs it for a frame, by which
+    /// time DOS is up and waiting for a program.
     ///
     /// # Panics
     ///
@@ -44,9 +62,38 @@ impl Guest {
         let mut host = Host::default();
         host.mount('C', Box::new(drive))
             .expect("C is a drive letter");
-        Guest {
+        let mut guest = Guest {
             emu: Emulator::with_host(Config::default(), host),
+            typing: VecDeque::new(),
+        };
+        // Switch the machine on and let it come up. A key struck
+        // before the BIOS has set the keyboard up is lost, as it is on
+        // a real PC, and a test should not have to think about that.
+        guest.step_frame();
+        guest
+    }
+
+    /// Types text at the program that runs next, one character each
+    /// frame from when it starts.
+    ///
+    /// The text can hold letters, digits, spaces, and four control
+    /// characters: `\r` is Enter, `\x08` is Backspace, `\x1B` is Esc
+    /// and `\x03` is Ctrl-C.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a character it does not know the key for.
+    pub fn type_text(&mut self, text: &str) {
+        for character in text.chars() {
+            self.typing.push_back(keystroke(character));
         }
+    }
+
+    /// Presses and releases one key by its scan code, after whatever
+    /// is already waiting to be typed.
+    pub fn press(&mut self, scan_code: u8) {
+        self.typing
+            .push_back(vec![(scan_code, true), (scan_code, false)]);
     }
 
     /// Runs a program until it ends and returns its return code, or
@@ -76,11 +123,25 @@ impl Guest {
             if self.emu.exit_code().is_some() {
                 break;
             }
-            self.emu
-                .step_frame()
-                .unwrap_or_else(|error| panic!("{path} cannot go on: {error:?}"));
+            self.step_frame();
         }
         Ok(self.emu.exit_code())
+    }
+
+    /// Types the next key that is waiting to be typed, and runs the
+    /// machine for one frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the program reaches an instruction the processor
+    /// cannot execute.
+    pub fn step_frame(&mut self) {
+        for (scan_code, pressed) in self.typing.pop_front().unwrap_or_default() {
+            self.emu.key_event(scan_code, pressed);
+        }
+        self.emu
+            .step_frame()
+            .unwrap_or_else(|error| panic!("the program cannot go on: {error:?}"));
     }
 
     /// One row of the screen as text, counted from 0 at the top,
@@ -115,6 +176,51 @@ impl Guest {
     }
 }
 
+/// The keys that go down and come up to type a character.
+fn keystroke(character: char) -> Vec<KeyEvent> {
+    /// The keys of each row of the keyboard, left to right, and the
+    /// scan code of the first.
+    const ROWS: [(&str, u8); 4] = [
+        ("1234567890", 0x02),
+        ("qwertyuiop", 0x10),
+        ("asdfghjkl", 0x1E),
+        ("zxcvbnm", 0x2C),
+    ];
+    let lookup = |wanted: char| {
+        ROWS.iter().find_map(|(keys, first)| {
+            let place = keys.chars().position(|key| key == wanted)?;
+            Some(first + place as u8)
+        })
+    };
+    let strike = |scan_code: u8| vec![(scan_code, true), (scan_code, false)];
+    let held = |holding: u8, scan_code: u8| {
+        vec![
+            (holding, true),
+            (scan_code, true),
+            (scan_code, false),
+            (holding, false),
+        ]
+    };
+
+    match character {
+        '\x1B' => strike(0x01),
+        '\x08' => strike(0x0E),
+        '\r' => strike(0x1C),
+        ' ' => strike(0x39),
+        '\x03' => held(CTRL, 0x2E),
+        _ => {
+            let lower = character.to_ascii_lowercase();
+            let scan_code =
+                lookup(lower).unwrap_or_else(|| panic!("no key is known for {character:?}"));
+            if character.is_ascii_uppercase() {
+                held(LEFT_SHIFT, scan_code)
+            } else {
+                strike(scan_code)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,14 +238,53 @@ mod tests {
     fn a_program_that_never_ends_is_given_up_on() {
         // JMP to itself.
         let mut guest = Guest::new(&[("SPINS.COM", &[0xEB, 0xFE])]);
+        let before = guest.emulator().frames();
         assert_eq!(guest.run_for("SPINS.COM", "", 5), Ok(None));
-        assert_eq!(guest.emulator().frames(), 5);
+        assert_eq!(guest.emulator().frames(), before + 5);
     }
 
     #[test]
     fn a_program_dos_cannot_load_is_an_error() {
         let mut guest = Guest::new(&[]);
         assert_eq!(guest.run("MISSING.COM", ""), Err(DosError::FileNotFound));
+    }
+
+    #[test]
+    fn a_character_is_typed_by_striking_its_key() {
+        assert_eq!(keystroke('a'), [(0x1E, true), (0x1E, false)]);
+        assert_eq!(keystroke('m'), [(0x32, true), (0x32, false)]);
+        assert_eq!(keystroke('1'), [(0x02, true), (0x02, false)]);
+        assert_eq!(keystroke('0'), [(0x0B, true), (0x0B, false)]);
+        assert_eq!(keystroke('\r'), [(0x1C, true), (0x1C, false)]);
+        assert_eq!(keystroke(' '), [(0x39, true), (0x39, false)]);
+    }
+
+    #[test]
+    fn a_capital_or_ctrl_c_is_typed_with_another_key_held() {
+        assert_eq!(
+            keystroke('A'),
+            [(0x2A, true), (0x1E, true), (0x1E, false), (0x2A, false)]
+        );
+        assert_eq!(
+            keystroke('\x03'),
+            [(0x1D, true), (0x2E, true), (0x2E, false), (0x1D, false)]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no key is known")]
+    fn a_character_with_no_known_key_cannot_be_typed() {
+        keystroke('~');
+    }
+
+    #[test]
+    fn typed_keys_reach_the_program() {
+        // MOV AH, 07h / INT 21h / MOV AH, 4Ch / INT 21h: ends with
+        // the key it read.
+        let reads_a_key = [0xB4, 0x07, 0xCD, 0x21, 0xB4, 0x4C, 0xCD, 0x21];
+        let mut guest = Guest::new(&[("KEY.COM", &reads_a_key)]);
+        guest.type_text("k");
+        assert_eq!(guest.run("KEY.COM", ""), Ok(Some(b'k')));
     }
 
     #[test]
