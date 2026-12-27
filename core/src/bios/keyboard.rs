@@ -176,13 +176,8 @@ pub(super) fn key_pressed(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
 /// interrupt has been handled and then comes back to ask again.
 pub(super) fn keyboard_service(cpu: &mut Cpu, mem: &mut Memory) {
     match cpu.regs.get8(Reg8::AH) {
-        0 => match next_key(mem) {
-            Some(code) => {
-                cpu.regs.set16(Reg16::AX, code);
-                let head = pointer(mem, data_area::KEYBOARD_HEAD);
-                let next = position_after(mem, head);
-                mem.write_u16(data_area::address(data_area::KEYBOARD_HEAD), next);
-            }
+        0 => match take_key(mem) {
+            Some(code) => cpu.regs.set16(Reg16::AX, code),
             None => cpu.ip = rom::KEYBOARD_WAIT,
         },
         1 => {
@@ -202,12 +197,38 @@ pub(super) fn keyboard_service(cpu: &mut Cpu, mem: &mut Memory) {
 
 /// The oldest key in the keyboard buffer, if there is one. The key
 /// stays in the buffer.
-fn next_key(mem: &Memory) -> Option<u16> {
+pub(super) fn next_key(mem: &Memory) -> Option<u16> {
     let head = pointer(mem, data_area::KEYBOARD_HEAD);
     if head == pointer(mem, data_area::KEYBOARD_TAIL) {
         return None;
     }
     Some(mem.read_u16(data_area::address(head)))
+}
+
+/// Takes the oldest key out of the keyboard buffer, if there is one.
+pub(super) fn take_key(mem: &mut Memory) -> Option<u16> {
+    let code = next_key(mem)?;
+    let head = pointer(mem, data_area::KEYBOARD_HEAD);
+    let next = position_after(mem, head);
+    mem.write_u16(data_area::address(data_area::KEYBOARD_HEAD), next);
+    Some(code)
+}
+
+/// Reports whether Ctrl-Break has been pressed since this was last
+/// asked, and forgets that it was.
+///
+/// Ctrl-Break leaves two things behind: a flag in the data area, and a
+/// key code of zero in the buffer. Both are cleared here.
+pub(super) fn take_break(mem: &mut Memory) -> bool {
+    let flag = data_area::address(data_area::BREAK_FLAG);
+    let pressed = mem.read_u8(flag) & BREAK_PRESSED != 0;
+    if pressed {
+        mem.write_u8(flag, mem.read_u8(flag) & !BREAK_PRESSED);
+        if next_key(mem) == Some(BREAK_CODE) {
+            take_key(mem);
+        }
+    }
+    pressed
 }
 
 /// Reads the keyboard's byte, then clears it so the keyboard can send
@@ -267,7 +288,7 @@ fn position_after(mem: &Memory, position: u16) -> u16 {
 /// The buffer is empty when its head and tail are equal, so it is
 /// counted as full one key short of its size. Its 32 bytes hold 15
 /// keys.
-fn queue(mem: &mut Memory, code: u16) {
+pub(super) fn queue(mem: &mut Memory, code: u16) {
     let tail = pointer(mem, data_area::KEYBOARD_TAIL);
     let next = position_after(mem, tail);
     if next == pointer(mem, data_area::KEYBOARD_HEAD) {
@@ -279,7 +300,7 @@ fn queue(mem: &mut Memory, code: u16) {
 }
 
 /// Throws away every key in the keyboard buffer.
-fn empty_buffer(mem: &mut Memory) {
+pub(super) fn empty_buffer(mem: &mut Memory) {
     let start = pointer(mem, data_area::KEYBOARD_BUFFER_START_POINTER);
     mem.write_u16(data_area::address(data_area::KEYBOARD_HEAD), start);
     mem.write_u16(data_area::address(data_area::KEYBOARD_TAIL), start);
@@ -616,6 +637,45 @@ mod tests {
         assert_eq!(mem.read_u16(0x300FC), 0xF000);
         // Scroll Lock itself did not switch.
         assert_eq!(flags(&machine.1), 0x04);
+    }
+
+    #[test]
+    fn a_key_can_be_taken_out_of_the_buffer() {
+        let mut machine = set_up();
+        tap(&mut machine, 0x1E);
+        tap(&mut machine, 0x30);
+
+        assert_eq!(take_key(&mut machine.1), Some(0x1E61));
+        assert_eq!(buffered(&machine.1), [0x3062]);
+        assert_eq!(take_key(&mut machine.1), Some(0x3062));
+        assert_eq!(take_key(&mut machine.1), None);
+    }
+
+    #[test]
+    fn a_break_is_reported_once_and_leaves_nothing_behind() {
+        let mut machine = set_up();
+        assert!(!take_break(&mut machine.1));
+
+        key(&mut machine, 0x1D, true);
+        key(&mut machine, 0x46, true);
+
+        assert!(take_break(&mut machine.1));
+        assert_eq!(buffered(&machine.1), []);
+        assert_eq!(machine.1.read_u8(0x00471), 0x00);
+        assert!(!take_break(&mut machine.1));
+    }
+
+    #[test]
+    fn a_break_does_not_take_a_key_typed_after_it() {
+        let mut machine = set_up();
+        key(&mut machine, 0x1D, true);
+        key(&mut machine, 0x46, true);
+        key(&mut machine, 0x1D, false);
+        machine.1.write_u16(0x0041A, machine.1.read_u16(0x0041C));
+        tap(&mut machine, 0x1E);
+
+        assert!(take_break(&mut machine.1));
+        assert_eq!(buffered(&machine.1), [0x1E61]);
     }
 
     #[test]

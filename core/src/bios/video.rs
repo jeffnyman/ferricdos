@@ -374,6 +374,18 @@ fn show_cursor(mem: &Memory, ports: &mut Ports) {
     write_crtc(ports, CRTC_CURSOR_LOCATION_LOW, low);
 }
 
+/// Prints a character on the page being shown, as function 0Eh does,
+/// leaving the colors on the screen as they are.
+pub(super) fn print(mem: &mut Memory, ports: &mut Ports, character: u8) {
+    let page = active_page(mem);
+    teletype(mem, ports, page, character, None);
+}
+
+/// The column the cursor is in on the page being shown.
+pub(super) fn cursor_column(mem: &Memory) -> u8 {
+    cursor_word(mem, active_page(mem)).to_le_bytes()[0]
+}
+
 /// The page being shown.
 fn active_page(mem: &Memory) -> u8 {
     mem.read_u8(data_area::address(data_area::ACTIVE_PAGE))

@@ -110,6 +110,57 @@ pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut
     }
 }
 
+/// What DOS asks of the BIOS for its console: keys from the keyboard
+/// buffer and characters on the screen.
+///
+/// A real DOS gets these by raising interrupts 16h and 10h, like any
+/// program. This DOS is Rust code and calls the Rust behind those
+/// interrupts directly. The difference shows only to a program that
+/// has taken over one of those interrupts to watch or change what
+/// DOS does with it, and such a program is not seen here.
+pub(crate) mod console {
+    use super::{keyboard, video};
+    use crate::io::Ports;
+    use crate::memory::Memory;
+
+    /// The oldest key that has been typed, left in the buffer: its
+    /// character in the low byte and its scan code in the high.
+    pub(crate) fn next_key(mem: &Memory) -> Option<u16> {
+        keyboard::next_key(mem)
+    }
+
+    /// Takes the oldest key that has been typed.
+    pub(crate) fn take_key(mem: &mut Memory) -> Option<u16> {
+        keyboard::take_key(mem)
+    }
+
+    /// Throws away every key that has been typed.
+    pub(crate) fn discard_keys(mem: &mut Memory) {
+        keyboard::empty_buffer(mem);
+    }
+
+    /// Whether Ctrl-Break has been pressed since this was last asked.
+    pub(crate) fn take_break(mem: &mut Memory) -> bool {
+        keyboard::take_break(mem)
+    }
+
+    /// Prints a character at the cursor, as a teletype would.
+    pub(crate) fn print(mem: &mut Memory, ports: &mut Ports, character: u8) {
+        video::print(mem, ports, character);
+    }
+
+    /// The column the cursor is in, counted from 0.
+    pub(crate) fn cursor_column(mem: &Memory) -> u8 {
+        video::cursor_column(mem)
+    }
+
+    /// Puts a key in the buffer as though it had been typed.
+    #[cfg(test)]
+    pub(crate) fn type_key(mem: &mut Memory, code: u16) {
+        keyboard::queue(mem, code);
+    }
+}
+
 /// Sets or clears flags as the caller of a service will see them.
 ///
 /// A service is reached by an interrupt, which saved the caller's
