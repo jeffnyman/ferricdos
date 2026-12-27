@@ -183,7 +183,7 @@ fn one_program_can_run_after_another_on_the_same_machine() {
 }
 
 #[test]
-fn an_exe_program_cannot_be_run_yet() {
+fn a_file_that_only_starts_like_an_exe_is_refused() {
     let mut guest = Guest::new(&[("BIG.EXE", b"MZ\x90\x00\x03\x00")]);
     assert_eq!(guest.run("BIG.EXE", ""), Err(DosError::InvalidFormat));
 }
@@ -912,4 +912,231 @@ fn the_clock_runs_while_a_program_does() {
     // Two seconds of the machine's time is about 140 frames.
     let frames = guest.emulator().frames();
     assert!((70..=160).contains(&frames), "{frames}");
+}
+
+// --- .EXE programs, and programs that start programs ------------------
+
+/// Builds an `.EXE` file. The program is given as its segments, each
+/// padded to 16 bytes so that the next one starts a paragraph on.
+/// `relocations` are the places that hold a segment number, each a
+/// segment and an offset. The program starts at the beginning of the
+/// first segment, and gets a stack of 256 bytes after the last.
+fn exe(segments: &[&[u8]], relocations: &[(u16, u16)]) -> Vec<u8> {
+    let mut module = Vec::new();
+    for segment in segments {
+        module.extend_from_slice(segment);
+        module.resize(module.len().next_multiple_of(16), 0);
+    }
+    let stack_segment = (module.len() / 16) as u16;
+
+    let header_size = (0x1C + relocations.len() * 4).next_multiple_of(16);
+    let length = header_size + module.len();
+    let mut image = vec![0; header_size];
+    let mut put = |offset: usize, word: u16| {
+        image[offset..offset + 2].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, u16::from_le_bytes(*b"MZ"));
+    put(0x02, (length % 512) as u16); //            bytes in the last page
+    put(0x04, length.div_ceil(512) as u16); //      pages
+    put(0x06, relocations.len() as u16);
+    put(0x08, (header_size / 16) as u16); //        header paragraphs
+    put(0x0A, 0x0010); //                           least memory past the end: the stack
+    put(0x0C, 0x0010); //                           and the most
+    put(0x0E, stack_segment); //                    SS
+    put(0x10, 0x0100); //                           SP
+    put(0x14, 0x0000); //                           IP
+    put(0x16, 0x0000); //                           CS
+    put(0x18, 0x001C); //                           where the relocations are
+    for (entry, (segment, offset)) in relocations.iter().enumerate() {
+        put(0x1C + entry * 4, *offset);
+        put(0x1C + entry * 4 + 2, *segment);
+    }
+    image.extend_from_slice(&module);
+    image
+}
+
+/// An `.EXE` with its code and its data in separate segments. It has
+/// to load `DS` itself, with a segment number DOS fixes up.
+fn hello_exe() -> Vec<u8> {
+    exe(
+        &[
+            &[
+                0xB8, 0x02, 0x00, // 0000: MOV AX, 0002h   ; the data segment
+                0x8E, 0xD8, //       0003: MOV DS, AX
+                0xB4, 0x09, //       0005: MOV AH, 09h
+                0xBA, 0x00, 0x00, // 0007: MOV DX, 0000h
+                0xCD, 0x21, //       000A: INT 21h         ; print the message
+                0xB8, 0x05, 0x4C, // 000C: MOV AX, 4C05h
+                0xCD, 0x21, //       000F: INT 21h
+            ],
+            b"Hello from an EXE!$",
+        ],
+        // The 0002h in the first instruction.
+        &[(0x0000, 0x0001)],
+    )
+}
+
+#[test]
+fn an_exe_program_runs() {
+    let program = hello_exe();
+    let mut guest = Guest::new(&[("HELLO.EXE", &program)]);
+    assert_eq!(guest.run("HELLO.EXE", ""), Ok(Some(5)));
+    assert_eq!(guest.screen(), ["Hello from an EXE!"]);
+}
+
+#[test]
+fn an_exe_is_known_by_its_first_bytes_and_not_its_name() {
+    let program = hello_exe();
+    let mut guest = Guest::new(&[("HELLO.COM", &program)]);
+    assert_eq!(guest.run("HELLO.COM", ""), Ok(Some(5)));
+    assert_eq!(guest.screen(), ["Hello from an EXE!"]);
+}
+
+#[test]
+fn an_exe_finds_its_command_line_through_es() {
+    // Prints its command tail, which is in the PSP that ES points at.
+    let program = exe(
+        &[&[
+            0x26, 0x8A, 0x0E, 0x80, 0x00, // 0000: MOV CL, ES:[0080h]  ; the length
+            0x30, 0xED, //                   0005: XOR CH, CH
+            0xBE, 0x81, 0x00, //             0007: MOV SI, 0081h
+            0xE3, 0x0B, //                   000A: JCXZ done
+            0x26, 0x8A, 0x14, //             000C: next: MOV DL, ES:[SI]
+            0xB4, 0x02, //                   000F: MOV AH, 02h
+            0xCD, 0x21, //                   0011: INT 21h
+            0x46, //                         0013: INC SI
+            0xE2, 0xF6, //                   0014: LOOP next
+            0x90, //                         0016: NOP
+            0xB8, 0x00, 0x4C, //             0017: done: MOV AX, 4C00h
+            0xCD, 0x21, //                   001A: INT 21h
+        ]],
+        &[],
+    );
+    let mut guest = Guest::new(&[("ARGS.EXE", &program)]);
+    assert_eq!(guest.run("ARGS.EXE", "one two"), Ok(Some(0)));
+    assert_eq!(guest.screen(), [" one two"]);
+}
+
+/// A `.COM` program that starts the program named at 0140h and ends
+/// with that program's return code, or with DOS's error code if it
+/// could not be started.
+///
+/// A `.COM` program is given all of memory, so before it can start
+/// anything it has to give most of it back. This one keeps 4 KB, and
+/// moves its stack inside that first. `gives_memory_back` leaves that
+/// part out, to see what happens to a program that forgets.
+fn starts_a_program(child: &str, gives_memory_back: bool) -> Vec<u8> {
+    let mut code = vec![
+        0xBC, 0x00, 0x08, //       0100: MOV SP, 0800h
+        0xB4, 0x4A, //             0103: MOV AH, 4Ah
+        0xBB, 0x00, 0x01, //       0105: MOV BX, 0100h   ; keep 4 KB
+        0xCD, 0x21, //             0108: INT 21h         ; ES is the PSP already
+        0x8C, 0x0E, 0x64, 0x01, // 010A: MOV [0164h], CS ; fill in the segments
+        0x8C, 0x0E, 0x68, 0x01, // 010E: MOV [0168h], CS ; of the three pointers
+        0x8C, 0x0E, 0x6C, 0x01, // 0112: MOV [016Ch], CS
+        0xB8, 0x00, 0x4B, //       0116: MOV AX, 4B00h
+        0xBA, 0x40, 0x01, //       0119: MOV DX, 0140h   ; the program's name
+        0xBB, 0x60, 0x01, //       011C: MOV BX, 0160h   ; what to give it
+        0xCD, 0x21, //             011F: INT 21h         ; run it
+        0x72, 0x08, //             0121: JC failed
+        0xB4, 0x4D, //             0123: MOV AH, 4Dh
+        0xCD, 0x21, //             0125: INT 21h         ; AL = its return code
+        0xB4, 0x4C, //             0127: MOV AH, 4Ch
+        0xCD, 0x21, //             0129: INT 21h
+        0xB4, 0x4C, //             012B: failed: MOV AH, 4Ch
+        0xCD, 0x21, //             012D: INT 21h         ; AL = the error
+    ];
+    if !gives_memory_back {
+        code[3..10].fill(0x90);
+    }
+    let name = format!("{child}\0");
+    with_data(
+        &code,
+        &[
+            (0x0140, name.as_bytes()),
+            // The command tail: a length, the characters, a return.
+            (0x0150, b"\x08 for you\r"),
+            // An environment of 0 means a copy of this program's own.
+            // Then the tail, and two file control blocks, each an
+            // offset with its segment filled in above.
+            (
+                0x0160,
+                &[
+                    0x00, 0x00, 0x50, 0x01, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x90, 0x01, 0x00,
+                    0x00,
+                ],
+            ),
+        ],
+    )
+}
+
+/// Prints "child:" and its command tail, and ends with code 42.
+const CHILD: [u8; 43] = [
+    0xB4, 0x09, //             0100: MOV AH, 09h
+    0xBA, 0x24, 0x01, //       0102: MOV DX, 0124h
+    0xCD, 0x21, //             0105: INT 21h         ; "child:"
+    0x8A, 0x0E, 0x80, 0x00, // 0107: MOV CL, [0080h] ; the tail's length
+    0x30, 0xED, //             010B: XOR CH, CH
+    0xBE, 0x81, 0x00, //       010D: MOV SI, 0081h
+    0xE3, 0x0A, //             0110: JCXZ done
+    0x8A, 0x14, //             0112: next: MOV DL, [SI]
+    0xB4, 0x02, //             0114: MOV AH, 02h
+    0xCD, 0x21, //             0116: INT 21h
+    0x46, //                   0118: INC SI
+    0xE2, 0xF7, //             0119: LOOP next
+    0x90, //                   011B: NOP
+    0xB8, 0x2A, 0x4C, //       011C: done: MOV AX, 4C2Ah
+    0xCD, 0x21, //             011F: INT 21h
+    0x90, 0x90, //             0121: NOP / NOP
+    0x90, //                   0123: NOP
+    b'c', b'h', b'i', b'l', b'd', b':', b'$', // 0124
+];
+
+#[test]
+fn a_program_starts_another_and_gets_its_return_code() {
+    let parent = starts_a_program("CHILD.COM", true);
+    let mut guest = Guest::new(&[("PARENT.COM", &parent), ("CHILD.COM", &CHILD)]);
+    // The machine is done when the parent ends, and the parent ends
+    // with what the child returned.
+    assert_eq!(guest.run("PARENT.COM", ""), Ok(Some(42)));
+    assert_eq!(guest.screen(), ["child: for you"]);
+}
+
+#[test]
+fn a_program_starts_an_exe() {
+    let parent = starts_a_program("HELLO.EXE", true);
+    let hello = hello_exe();
+    let mut guest = Guest::new(&[("PARENT.COM", &parent), ("HELLO.EXE", &hello)]);
+    assert_eq!(guest.run("PARENT.COM", ""), Ok(Some(5)));
+    assert_eq!(guest.screen(), ["Hello from an EXE!"]);
+}
+
+#[test]
+fn a_program_that_keeps_all_of_memory_cannot_start_another() {
+    let parent = starts_a_program("CHILD.COM", false);
+    let mut guest = Guest::new(&[("PARENT.COM", &parent), ("CHILD.COM", &CHILD)]);
+    // 8 is "insufficient memory".
+    assert_eq!(guest.run("PARENT.COM", ""), Ok(Some(8)));
+    assert_eq!(guest.screen(), [""; 0]);
+}
+
+#[test]
+fn a_program_is_told_when_the_one_it_wants_is_not_there() {
+    let parent = starts_a_program("MISSING.COM", true);
+    let mut guest = Guest::new(&[("PARENT.COM", &parent)]);
+    assert_eq!(guest.run("PARENT.COM", ""), Ok(Some(2)));
+}
+
+#[test]
+fn a_program_can_start_a_program_that_starts_a_program() {
+    let first = starts_a_program("SECOND.COM", true);
+    let second = starts_a_program("CHILD.COM", true);
+    let mut guest = Guest::new(&[
+        ("FIRST.COM", &first),
+        ("SECOND.COM", &second),
+        ("CHILD.COM", &CHILD),
+    ]);
+    // The return code comes back up through both.
+    assert_eq!(guest.run("FIRST.COM", ""), Ok(Some(42)));
+    assert_eq!(guest.screen(), ["child: for you"]);
 }
