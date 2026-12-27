@@ -54,6 +54,9 @@ pub(super) const EQUIPMENT: u16 = 0xF84D;
 /// collection of system services.
 pub(super) const SYSTEM_SERVICES: u16 = 0xF859;
 
+/// The routine for interrupt 8, the timer's tick.
+pub(super) const TIMER_TICK: u16 = 0xFEA5;
+
 /// A routine that returns at once, for interrupts nothing handles.
 const DUMMY: u16 = 0xFF53;
 
@@ -78,6 +81,10 @@ const IRET: u8 = 0xCF;
 const STI: u8 = 0xFB;
 const HLT: u8 = 0xF4;
 const INT: u8 = 0xCD;
+const PUSH_AX: u8 = 0x50;
+const POP_AX: u8 = 0x58;
+const MOV_AL: u8 = 0xB0;
+const OUT_AL: u8 = 0xE6;
 const JMP_SHORT: u8 = 0xEB;
 const JMP_NEAR: u8 = 0xE9;
 const JMP_FAR: u8 = 0xEA;
@@ -104,6 +111,18 @@ pub(crate) fn install(mem: &mut Memory) {
         put(mem, service, &[NOP, IRET]);
     }
 
+    // The tick is counted in Rust at the entry point. The rest has to
+    // be real code: interrupt 1Ch, so that a program's own routine for
+    // it runs, and then the end-of-interrupt command to the interrupt
+    // controller, with AX saved around it.
+    put(
+        mem,
+        TIMER_TICK,
+        &[
+            NOP, INT, 0x1C, PUSH_AX, MOV_AL, 0x20, OUT_AL, 0x20, POP_AX, IRET,
+        ],
+    );
+
     put(mem, DUMMY, &[IRET]);
     put(mem, PRINT_SCREEN, &[IRET]);
 
@@ -126,6 +145,7 @@ pub(super) fn routine(interrupt: u8) -> Option<u16> {
     match interrupt {
         0x02 => Some(NON_MASKABLE),
         0x05 => Some(PRINT_SCREEN),
+        0x08 => Some(TIMER_TICK),
         0x11 => Some(EQUIPMENT),
         0x12 => Some(MEMORY_SIZE),
         0x15 => Some(SYSTEM_SERVICES),
@@ -221,7 +241,7 @@ mod tests {
     #[test]
     fn unhandled_interrupts_get_the_dummy_routine() {
         assert_eq!(routine(0x00), Some(0xFF53));
-        assert_eq!(routine(0x08), Some(0xFF53));
+        assert_eq!(routine(0x09), Some(0xFF53));
         assert_eq!(routine(0x1C), Some(0xFF53));
         assert_eq!(byte(&rom(), 0xFF53), 0xCF);
     }
@@ -237,6 +257,22 @@ mod tests {
         assert_eq!(routine(0x11), Some(0xF84D));
         assert_eq!(routine(0x12), Some(0xF841));
         assert_eq!(routine(0x15), Some(0xF859));
+    }
+
+    #[test]
+    fn the_timer_routine_calls_interrupt_1c_and_then_ends_the_interrupt() {
+        let mem = rom();
+
+        // The entry point, then:
+        //   INT 1Ch
+        //   PUSH AX / MOV AL, 20h / OUT 20h, AL / POP AX
+        //   IRET
+        let code: Vec<u8> = (0..10).map(|i| byte(&mem, 0xFEA5 + i)).collect();
+        assert_eq!(
+            code,
+            [0x90, 0xCD, 0x1C, 0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF]
+        );
+        assert_eq!(routine(0x08), Some(0xFEA5));
     }
 
     #[test]

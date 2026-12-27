@@ -32,6 +32,7 @@ mod data_area;
 mod post;
 mod rom;
 mod system;
+mod timer;
 
 pub(crate) use rom::{SEGMENT, install};
 
@@ -48,6 +49,8 @@ pub(crate) enum Service {
     Equipment,
     /// Interrupt 12h: how much memory the machine has.
     MemorySize,
+    /// Interrupt 8: counting a tick of the timer.
+    TimerTick,
     /// Interrupt 15h: system services, none of which an XT has.
     SystemServices,
 }
@@ -60,6 +63,7 @@ pub(crate) fn service_at(offset: u16) -> Option<Service> {
         rom::EQUIPMENT => Some(Service::Equipment),
         rom::MEMORY_SIZE => Some(Service::MemorySize),
         rom::SYSTEM_SERVICES => Some(Service::SystemServices),
+        rom::TIMER_TICK => Some(Service::TimerTick),
         _ => None,
     }
 }
@@ -73,6 +77,7 @@ pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut
         Service::Equipment => system::equipment(cpu, mem),
         Service::MemorySize => system::memory_size(cpu, mem),
         Service::SystemServices => system::system_services(cpu, mem),
+        Service::TimerTick => timer::tick(mem),
     }
 }
 
