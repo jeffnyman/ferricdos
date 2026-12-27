@@ -46,8 +46,14 @@
 
 pub mod dac;
 
+mod font;
+mod render;
+
+pub use render::{HEIGHT, WIDTH};
+
 use crate::io::UNCONNECTED;
 use dac::Dac;
+use render::Picture;
 
 /// The attribute controller's one port for both the register number and
 /// the register's new value.
@@ -212,6 +218,8 @@ pub struct Vga {
     part_dot: u64,
     /// How many vertical retraces have started since power-on.
     frames: u64,
+    /// The picture as it was last drawn.
+    picture: Picture,
 }
 
 impl Vga {
