@@ -6,7 +6,7 @@
 //! then looks at what a person would see, which is the program's
 //! return code and the screen.
 
-use ferricdos::host::DosError;
+use ferricdos::host::{DateTime, DosError};
 use ferricdos_harness::guest::{F1, Guest};
 
 /// Runs one program with no arguments and returns the machine it ran
@@ -730,4 +730,186 @@ fn a_program_reads_a_line_from_standard_input() {
     // Eight characters, a carriage return and a line feed.
     assert_eq!(code, Some(10));
     assert_eq!(guest.screen(), ["hi there", "hi there"]);
+}
+
+// --- Directories and the clock -------------------------------------------
+
+/// Lists what fits the pattern at 0140h, directories included, one
+/// name to a line.
+fn lists_a_directory(pattern: &[u8]) -> Vec<u8> {
+    with_data(
+        &[
+            0xB4, 0x4E, //       0100: MOV AH, 4Eh
+            0xB9, 0x10, 0x00, // 0102: MOV CX, 0010h   ; and directories
+            0xBA, 0x40, 0x01, // 0105: MOV DX, 0140h
+            0xCD, 0x21, //       0108: INT 21h         ; find the first
+            0x72, 0x22, //       010A: next: JC done
+            0xBE, 0x9E, 0x00, // 010C: MOV SI, 009Eh   ; the name, in the PSP
+            0xAC, //             010F: char: LODSB
+            0x08, 0xC0, //       0110: OR AL, AL
+            0x74, 0x08, //       0112: JZ eol
+            0x88, 0xC2, //       0114: MOV DL, AL
+            0xB4, 0x02, //       0116: MOV AH, 02h
+            0xCD, 0x21, //       0118: INT 21h         ; print a character
+            0xEB, 0xF3, //       011A: JMP char
+            0xB4, 0x02, //       011C: eol: MOV AH, 02h
+            0xB2, 0x0D, //       011E: MOV DL, 0Dh
+            0xCD, 0x21, //       0120: INT 21h
+            0xB4, 0x02, //       0122: MOV AH, 02h
+            0xB2, 0x0A, //       0124: MOV DL, 0Ah
+            0xCD, 0x21, //       0126: INT 21h
+            0xB4, 0x4F, //       0128: MOV AH, 4Fh
+            0xCD, 0x21, //       012A: INT 21h         ; find the next
+            0xEB, 0xDC, //       012C: JMP next
+            0xB8, 0x00, 0x4C, // 012E: done: MOV AX, 4C00h
+            0xCD, 0x21, //       0131: INT 21h
+        ],
+        &[(0x0140, pattern)],
+    )
+}
+
+#[test]
+fn a_program_lists_a_directory() {
+    let program = lists_a_directory(b"*.*\0");
+    let mut guest = Guest::new(&[
+        ("DIR.COM", &program),
+        ("README.TXT", b"read me"),
+        ("GAMES\\ROGUE.EXE", b"MZ"),
+        ("AUTOEXEC.BAT", b""),
+    ]);
+    assert_eq!(guest.run("DIR.COM", ""), Ok(Some(0)));
+    assert_eq!(
+        guest.screen(),
+        ["AUTOEXEC.BAT", "DIR.COM", "GAMES", "README.TXT"]
+    );
+}
+
+#[test]
+fn a_program_lists_part_of_another_directory() {
+    let program = lists_a_directory(b"C:\\GAMES\\*.EXE\0");
+    let mut guest = Guest::new(&[
+        ("DIR.COM", &program),
+        ("GAMES\\ROGUE.EXE", b"MZ"),
+        ("GAMES\\HACK.EXE", b"MZ"),
+        ("GAMES\\README.TXT", b"read me"),
+    ]);
+    assert_eq!(guest.run("DIR.COM", ""), Ok(Some(0)));
+    assert_eq!(guest.screen(), ["HACK.EXE", "ROGUE.EXE"]);
+}
+
+#[test]
+fn a_program_that_finds_nothing_lists_nothing() {
+    let program = lists_a_directory(b"*.DOC\0");
+    let mut guest = Guest::new(&[("DIR.COM", &program)]);
+    assert_eq!(guest.run("DIR.COM", ""), Ok(Some(0)));
+    assert_eq!(guest.screen(), [""; 0]);
+}
+
+/// The afternoon the tests' clock is set to.
+const AFTERNOON: DateTime = DateTime {
+    year: 1994,
+    month: 6,
+    day: 15,
+    hour: 14,
+    minute: 30,
+    second: 0,
+    hundredths: 0,
+};
+
+#[test]
+fn a_program_makes_a_directory_and_saves_a_file_in_it() {
+    let image = with_data(
+        &[
+            0xB4, 0x39, //       0100: MOV AH, 39h
+            0xBA, 0x40, 0x01, // 0102: MOV DX, 0140h
+            0xCD, 0x21, //       0105: INT 21h         ; make SAVES
+            0xB4, 0x3B, //       0107: MOV AH, 3Bh
+            0xBA, 0x40, 0x01, // 0109: MOV DX, 0140h
+            0xCD, 0x21, //       010C: INT 21h         ; and go into it
+            0xB4, 0x3C, //       010E: MOV AH, 3Ch
+            0x31, 0xC9, //       0110: XOR CX, CX
+            0xBA, 0x48, 0x01, // 0112: MOV DX, 0148h
+            0xCD, 0x21, //       0115: INT 21h         ; create GAME.SAV there
+            0x89, 0xC3, //       0117: MOV BX, AX
+            0xB4, 0x40, //       0119: MOV AH, 40h
+            0xB9, 0x05, 0x00, // 011B: MOV CX, 5
+            0xBA, 0x58, 0x01, // 011E: MOV DX, 0158h
+            0xCD, 0x21, //       0121: INT 21h         ; write
+            0xB4, 0x3E, //       0123: MOV AH, 3Eh
+            0xCD, 0x21, //       0125: INT 21h         ; close
+            0xB4, 0x19, //       0127: MOV AH, 19h
+            0xCD, 0x21, //       0129: INT 21h         ; AL = the current drive
+            0xB4, 0x4C, //       012B: MOV AH, 4Ch
+            0xCD, 0x21, //       012D: INT 21h         ; end with it
+        ],
+        &[
+            (0x0140, b"SAVES\0"),
+            (0x0148, b"GAME.SAV\0"),
+            (0x0158, b"saved"),
+        ],
+    );
+    let mut guest = Guest::at(AFTERNOON, &[("TEST.COM", &image)]);
+    // Drive C is drive 2.
+    assert_eq!(guest.run("TEST.COM", ""), Ok(Some(2)));
+    assert_eq!(guest.file("SAVES\\GAME.SAV").unwrap(), b"saved");
+    assert_eq!(guest.file("GAME.SAV"), None);
+
+    // The file is dated by the machine's clock, to the two seconds a
+    // DOS time is good for.
+    let modified = guest.modified("SAVES\\GAME.SAV").unwrap();
+    assert_eq!(
+        DateTime {
+            second: 0,
+            ..modified
+        },
+        AFTERNOON
+    );
+    assert!(modified.second < 2);
+}
+
+#[test]
+fn a_program_asks_the_date_and_the_time() {
+    let day = [
+        0xB4, 0x2A, // MOV AH, 2Ah
+        0xCD, 0x21, // INT 21h       ; DL = the day of the month
+        0x88, 0xD0, // MOV AL, DL
+        0xB4, 0x4C, // MOV AH, 4Ch
+        0xCD, 0x21, // INT 21h
+    ];
+    let hour = [
+        0xB4, 0x2C, // MOV AH, 2Ch
+        0xCD, 0x21, // INT 21h       ; CH = the hour
+        0x88, 0xE8, // MOV AL, CH
+        0xB4, 0x4C, // MOV AH, 4Ch
+        0xCD, 0x21, // INT 21h
+    ];
+    let mut guest = Guest::at(AFTERNOON, &[("DAY.COM", &day), ("HOUR.COM", &hour)]);
+    assert_eq!(guest.run("DAY.COM", ""), Ok(Some(15)));
+    assert_eq!(guest.run("HOUR.COM", ""), Ok(Some(14)));
+}
+
+#[test]
+fn the_clock_runs_while_a_program_does() {
+    // Ends with the second it is, once the second has changed twice.
+    let image = [
+        0xB3, 0x02, // 0100: MOV BL, 2
+        0xB4, 0x2C, // 0102: MOV AH, 2Ch
+        0xCD, 0x21, // 0104: INT 21h       ; DH = the second
+        0x88, 0xF7, // 0106: MOV BH, DH
+        0xB4, 0x2C, // 0108: same: MOV AH, 2Ch
+        0xCD, 0x21, // 010A: INT 21h
+        0x38, 0xF7, // 010C: CMP BH, DH
+        0x74, 0xF8, // 010E: JE same
+        0x88, 0xF7, // 0110: MOV BH, DH
+        0xFE, 0xCB, // 0112: DEC BL
+        0x75, 0xF2, // 0114: JNZ same
+        0x88, 0xF0, // 0116: MOV AL, DH
+        0xB4, 0x4C, // 0118: MOV AH, 4Ch
+        0xCD, 0x21, // 011A: INT 21h
+    ];
+    let mut guest = Guest::at(AFTERNOON, &[("TEST.COM", &image)]);
+    assert_eq!(guest.run("TEST.COM", ""), Ok(Some(2)));
+    // Two seconds of the machine's time is about 140 frames.
+    let frames = guest.emulator().frames();
+    assert!((70..=160).contains(&frames), "{frames}");
 }
