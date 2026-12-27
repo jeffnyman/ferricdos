@@ -154,6 +154,7 @@ mod tests {
         assert_eq!(vector(&mem, 0x05), (0xF000, 0xFF54));
         assert_eq!(vector(&mem, 0x08), (0xF000, 0xFEA5));
         assert_eq!(vector(&mem, 0x19), (0xF000, 0xE6F2));
+        assert_eq!(vector(&mem, 0x1A), (0xF000, 0xFE6E));
         assert_eq!(vector(&mem, 0x00), (0xF000, 0xFF53));
         assert_eq!(vector(&mem, 0x1C), (0xF000, 0xFF53));
     }

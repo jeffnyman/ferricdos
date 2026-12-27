@@ -54,6 +54,10 @@ pub(super) const EQUIPMENT: u16 = 0xF84D;
 /// collection of system services.
 pub(super) const SYSTEM_SERVICES: u16 = 0xF859;
 
+/// The routine for interrupt 1Ah, which reads and sets the time of
+/// day.
+pub(super) const TIME_OF_DAY: u16 = 0xFE6E;
+
 /// The routine for interrupt 8, the timer's tick.
 pub(super) const TIMER_TICK: u16 = 0xFEA5;
 
@@ -107,7 +111,7 @@ pub(crate) fn install(mem: &mut Memory) {
 
     // Services that are done when the Rust code is: the entry point,
     // then a return.
-    for service in [MEMORY_SIZE, EQUIPMENT, SYSTEM_SERVICES] {
+    for service in [MEMORY_SIZE, EQUIPMENT, SYSTEM_SERVICES, TIME_OF_DAY] {
         put(mem, service, &[NOP, IRET]);
     }
 
@@ -150,6 +154,7 @@ pub(super) fn routine(interrupt: u8) -> Option<u16> {
         0x12 => Some(MEMORY_SIZE),
         0x15 => Some(SYSTEM_SERVICES),
         0x19 => Some(BOOTSTRAP),
+        0x1A => Some(TIME_OF_DAY),
         0x00..=0x1C => Some(DUMMY),
         _ => None,
     }
@@ -250,13 +255,14 @@ mod tests {
     fn a_service_is_an_entry_point_followed_by_a_return() {
         let mem = rom();
 
-        for offset in [0xF841, 0xF84D, 0xF859] {
+        for offset in [0xF841, 0xF84D, 0xF859, 0xFE6E] {
             assert_eq!(byte(&mem, offset), 0x90);
             assert_eq!(byte(&mem, offset + 1), 0xCF);
         }
         assert_eq!(routine(0x11), Some(0xF84D));
         assert_eq!(routine(0x12), Some(0xF841));
         assert_eq!(routine(0x15), Some(0xF859));
+        assert_eq!(routine(0x1A), Some(0xFE6E));
     }
 
     #[test]

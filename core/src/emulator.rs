@@ -636,6 +636,30 @@ mod tests {
     }
 
     #[test]
+    fn a_program_sets_the_time_and_reads_it_back_as_it_moves_on() {
+        let mut emu = started();
+        // The program sets the count to 0001:0000, then spins:
+        //   MOV AH, 1 / MOV CX, 1 / XOR DX, DX / INT 1Ah
+        //   JMP $
+        run_from_ram(
+            &mut emu,
+            &[
+                0xB4, 0x01, 0xB9, 0x01, 0x00, 0x31, 0xD2, 0xCD, 0x1A, 0xEB, 0xFE,
+            ],
+        );
+        emu.step_cycles(1_000_000).unwrap();
+
+        // Then it asks: MOV AH, 0 / INT 1Ah
+        run_from_ram(&mut emu, &[0xB4, 0x00, 0xCD, 0x1A, 0xEB, 0xFE]);
+        emu.step_cycles(120).unwrap();
+
+        // Three ticks came due after the count was set.
+        assert_eq!(emu.cpu().regs.get16(Reg16::CX), 0x0001);
+        assert_eq!(emu.cpu().regs.get16(Reg16::DX), 0x0003);
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), 0x0000);
+    }
+
+    #[test]
     fn each_tick_calls_interrupt_1c_for_a_program_to_use() {
         let mut emu = started();
         // The program points interrupt 1Ch at its own routine, then

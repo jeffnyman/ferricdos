@@ -17,6 +17,7 @@
 //! drive.
 
 use super::data_area;
+use crate::cpu::{Cpu, Reg8, Reg16};
 use crate::memory::Memory;
 
 /// How many ticks there are in 24 hours. The timer divides its clock
@@ -41,6 +42,37 @@ pub(super) fn tick(mem: &mut Memory) {
     set_tick_count(mem, count);
 }
 
+/// Interrupt 1Ah: reads or sets the time of day, as `AH` asks.
+///
+/// - `AH` = 0 reads the tick count into `CX` (the high word) and `DX`
+///   (the low word). `AL` is nonzero if midnight has passed since the
+///   last time anyone asked, and asking clears that.
+/// - `AH` = 1 sets the tick count from `CX` and `DX`, and clears the
+///   midnight flag.
+///
+/// Anything else belongs to the clock chip of later machines. An XT
+/// has none, and returns with every register as it was.
+pub(super) fn time_of_day(cpu: &mut Cpu, mem: &mut Memory) {
+    let midnight_flag = data_area::address(data_area::MIDNIGHT_FLAG);
+
+    match cpu.regs.get8(Reg8::AH) {
+        0 => {
+            let count = tick_count(mem);
+            cpu.regs.set16(Reg16::CX, (count >> 16) as u16);
+            cpu.regs.set16(Reg16::DX, count as u16);
+            cpu.regs.set8(Reg8::AL, mem.read_u8(midnight_flag));
+            mem.write_u8(midnight_flag, 0);
+        }
+        1 => {
+            let high = u32::from(cpu.regs.get16(Reg16::CX));
+            let low = u32::from(cpu.regs.get16(Reg16::DX));
+            set_tick_count(mem, high << 16 | low);
+            mem.write_u8(midnight_flag, 0);
+        }
+        _ => {}
+    }
+}
+
 /// Reads the 32-bit tick count, which is stored low word first.
 fn tick_count(mem: &Memory) -> u32 {
     let low = mem.read_u16(data_area::address(data_area::TICK_COUNT));
@@ -60,6 +92,77 @@ fn set_tick_count(mem: &mut Memory, count: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::CpuModel;
+
+    /// A processor asking for function `ah` of interrupt 1Ah.
+    fn asking_for(ah: u8) -> Cpu {
+        let mut cpu = Cpu::new(CpuModel::Intel8088);
+        cpu.regs.set8(Reg8::AH, ah);
+        cpu
+    }
+
+    #[test]
+    fn function_0_reads_the_count_into_cx_and_dx() {
+        let mut mem = Memory::new();
+        set_tick_count(&mut mem, 0x0012_3456);
+        let mut cpu = asking_for(0);
+        cpu.regs.set8(Reg8::AL, 0x77);
+
+        time_of_day(&mut cpu, &mut mem);
+
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0x0012);
+        assert_eq!(cpu.regs.get16(Reg16::DX), 0x3456);
+        // Midnight has not passed.
+        assert_eq!(cpu.regs.get8(Reg8::AL), 0);
+    }
+
+    #[test]
+    fn function_0_reports_midnight_once_and_clears_the_flag() {
+        let mut mem = Memory::new();
+        mem.write_u8(0x00470, 1);
+
+        let mut cpu = asking_for(0);
+        time_of_day(&mut cpu, &mut mem);
+        assert_eq!(cpu.regs.get8(Reg8::AL), 1);
+        assert_eq!(mem.read_u8(0x00470), 0);
+
+        let mut cpu = asking_for(0);
+        time_of_day(&mut cpu, &mut mem);
+        assert_eq!(cpu.regs.get8(Reg8::AL), 0);
+    }
+
+    #[test]
+    fn function_1_sets_the_count_and_clears_the_midnight_flag() {
+        let mut mem = Memory::new();
+        mem.write_u8(0x00470, 1);
+        let mut cpu = asking_for(1);
+        cpu.regs.set16(Reg16::CX, 0x000C);
+        cpu.regs.set16(Reg16::DX, 0x0058);
+
+        time_of_day(&mut cpu, &mut mem);
+
+        assert_eq!(tick_count(&mem), 0x000C_0058);
+        assert_eq!(mem.read_u8(0x00470), 0);
+        // Setting the time gives nothing back.
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0100);
+    }
+
+    #[test]
+    fn the_clock_chip_functions_change_nothing() {
+        let mut mem = Memory::new();
+        set_tick_count(&mut mem, 0x0001_0002);
+        mem.write_u8(0x00470, 1);
+        let mut cpu = asking_for(2);
+        cpu.regs.set16(Reg16::CX, 0x1111);
+        cpu.regs.set16(Reg16::DX, 0x2222);
+        let before = cpu.clone();
+
+        time_of_day(&mut cpu, &mut mem);
+
+        assert_eq!(cpu, before);
+        assert_eq!(tick_count(&mem), 0x0001_0002);
+        assert_eq!(mem.read_u8(0x00470), 1);
+    }
 
     #[test]
     fn a_tick_adds_one_to_the_count() {

@@ -51,6 +51,8 @@ pub(crate) enum Service {
     MemorySize,
     /// Interrupt 8: counting a tick of the timer.
     TimerTick,
+    /// Interrupt 1Ah: reading and setting the time of day.
+    TimeOfDay,
     /// Interrupt 15h: system services, none of which an XT has.
     SystemServices,
 }
@@ -64,6 +66,7 @@ pub(crate) fn service_at(offset: u16) -> Option<Service> {
         rom::MEMORY_SIZE => Some(Service::MemorySize),
         rom::SYSTEM_SERVICES => Some(Service::SystemServices),
         rom::TIMER_TICK => Some(Service::TimerTick),
+        rom::TIME_OF_DAY => Some(Service::TimeOfDay),
         _ => None,
     }
 }
@@ -78,6 +81,7 @@ pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut
         Service::MemorySize => system::memory_size(cpu, mem),
         Service::SystemServices => system::system_services(cpu, mem),
         Service::TimerTick => timer::tick(mem),
+        Service::TimeOfDay => timer::time_of_day(cpu, mem),
     }
 }
 

@@ -28,8 +28,8 @@ Intel's manual and on unit tests.
 
 What it cannot do yet is run a program you would recognize. There is a
 processor, a megabyte of memory, an interrupt controller, a timer, a
-keyboard, and the beginnings of a BIOS that sets them up. There is no
-screen and no DOS. Those come next.
+keyboard, and the beginnings of a BIOS that sets them up and keeps the
+time of day. There is no screen and no DOS. Those come next.
 
 ## A clean-room implementation
 
