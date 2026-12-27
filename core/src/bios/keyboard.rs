@@ -8,18 +8,23 @@
 //! area for a program to collect later. That buffer is why you can
 //! type ahead of a busy program.
 //!
-//! This follows the description of the keyboard routine and its data
-//! in IBM's Technical Reference for the Personal Computer XT, and of
-//! interrupts 9 and 1Bh in Ralf Brown's Interrupt List.
+//! Collecting is interrupt 16h. A program asks it for the next key,
+//! and waits there if nothing has been typed yet. It can also ask
+//! whether a key is ready without taking it, or how the Shift keys
+//! and locks stand.
+//!
+//! This follows the description of the keyboard routines and their
+//! data in IBM's Technical Reference for the Personal Computer XT, and
+//! of interrupts 9, 16h, and 1Bh in Ralf Brown's Interrupt List.
 //!
 //! Some of what the real routine does is left out for now: Ctrl-Alt-Del
 //! restarting the machine, Ctrl-Num Lock pausing it, typing a character
 //! by its number on the keypad with Alt held, and the beep when the
 //! buffer is full.
 
-use super::data_area;
 use super::keys::{self, Modifiers};
-use crate::cpu::Cpu;
+use super::{data_area, rom, set_returned_flags};
+use crate::cpu::{Cpu, Flags, Reg8, Reg16};
 use crate::io::{IoBus, Ports};
 use crate::keyboard::OVERRUN;
 use crate::memory::Memory;
@@ -153,6 +158,58 @@ pub(super) fn key_pressed(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     }
 }
 
+/// Interrupt 16h: gives a program what was typed, as `AH` asks.
+///
+/// - `AH` = 0 takes the next key out of the buffer and returns it in
+///   `AX`: the character in `AL` and the scan code in `AH`. If there
+///   is no key, the call does not return until there is one.
+/// - `AH` = 1 looks without taking. With a key ready, the zero flag
+///   comes back clear and the key is in `AX`, still in the buffer.
+///   With none, the zero flag comes back set.
+/// - `AH` = 2 returns the keyboard flags in `AL`.
+///
+/// Anything else returns with every register as it was.
+///
+/// Waiting cannot be done here, since a key only arrives when the
+/// processor takes the keyboard's interrupt. So for a wait the
+/// processor is sent to a spot in the ROM where it halts until an
+/// interrupt has been handled and then comes back to ask again.
+pub(super) fn keyboard_service(cpu: &mut Cpu, mem: &mut Memory) {
+    match cpu.regs.get8(Reg8::AH) {
+        0 => match next_key(mem) {
+            Some(code) => {
+                cpu.regs.set16(Reg16::AX, code);
+                let head = pointer(mem, data_area::KEYBOARD_HEAD);
+                let next = position_after(mem, head);
+                mem.write_u16(data_area::address(data_area::KEYBOARD_HEAD), next);
+            }
+            None => cpu.ip = rom::KEYBOARD_WAIT,
+        },
+        1 => {
+            let key = next_key(mem);
+            if let Some(code) = key {
+                cpu.regs.set16(Reg16::AX, code);
+            }
+            set_returned_flags(cpu, mem, Flags::ZF, key.is_none());
+        }
+        2 => {
+            let flags = mem.read_u8(data_area::address(data_area::KEYBOARD_FLAGS));
+            cpu.regs.set8(Reg8::AL, flags);
+        }
+        _ => {}
+    }
+}
+
+/// The oldest key in the keyboard buffer, if there is one. The key
+/// stays in the buffer.
+fn next_key(mem: &Memory) -> Option<u16> {
+    let head = pointer(mem, data_area::KEYBOARD_HEAD);
+    if head == pointer(mem, data_area::KEYBOARD_TAIL) {
+        return None;
+    }
+    Some(mem.read_u16(data_area::address(head)))
+}
+
 /// Reads the keyboard's byte, then clears it so the keyboard can send
 /// the next one: bit 7 of port 61h raised and lowered again, with the
 /// other bits of the port as they were.
@@ -232,7 +289,7 @@ fn empty_buffer(mem: &mut Memory) {
 mod tests {
     use super::*;
     use crate::bios::{self, post};
-    use crate::cpu::{CpuModel, Flags, Reg16, SegReg};
+    use crate::cpu::{CpuModel, SegReg};
 
     /// A machine's parts just after the BIOS has set them up.
     fn set_up() -> (Cpu, Memory, Ports) {
@@ -573,6 +630,125 @@ mod tests {
         assert_eq!(machine.0.regs.seg(SegReg::CS), 0x2000);
         assert_eq!(machine.0.ip, 0x0010);
         assert!(!machine.0.flags.contains(Flags::IF));
+    }
+
+    /// Calls the keyboard service with `ah` as the function, as an
+    /// interrupt from 1000:0102 with the zero flag as given would,
+    /// and returns the flags the caller would get back.
+    fn ask(machine: &mut (Cpu, Memory, Ports), ah: u8, zero: bool) -> Flags {
+        let (cpu, mem, _) = machine;
+        let caller_flags = if zero {
+            Flags::IF | Flags::ZF
+        } else {
+            Flags::IF
+        };
+        cpu.regs.set_seg(SegReg::SS, 0x3000);
+        cpu.regs.set16(Reg16::SP, 0x00FA);
+        mem.write_u16(0x300FA, 0x0102);
+        mem.write_u16(0x300FC, 0x1000);
+        mem.write_u16(0x300FE, caller_flags.image());
+        cpu.regs.set_seg(SegReg::CS, 0xF000);
+        cpu.ip = 0xE830;
+        cpu.regs.set8(Reg8::AH, ah);
+
+        keyboard_service(cpu, mem);
+        Flags::from_image(mem.read_u16(0x300FE))
+    }
+
+    #[test]
+    fn function_0_takes_the_oldest_key_out_of_the_buffer() {
+        let mut machine = set_up();
+        tap(&mut machine, 0x1E);
+        tap(&mut machine, 0x30);
+
+        ask(&mut machine, 0, false);
+        assert_eq!(machine.0.regs.get16(Reg16::AX), 0x1E61);
+        assert_eq!(buffered(&machine.1), [0x3062]);
+        // The processor goes on to the return.
+        assert_eq!(machine.0.ip, 0xE830);
+
+        ask(&mut machine, 0, false);
+        assert_eq!(machine.0.regs.get16(Reg16::AX), 0x3062);
+        assert_eq!(buffered(&machine.1), []);
+    }
+
+    #[test]
+    fn function_0_with_no_key_sends_the_processor_to_wait() {
+        let mut machine = set_up();
+
+        ask(&mut machine, 0, false);
+
+        assert_eq!(machine.0.ip, 0xE831);
+        // Nothing else has changed: the question is still in AH, and
+        // the return address is still on the stack.
+        assert_eq!(machine.0.regs.get8(Reg8::AH), 0);
+        assert_eq!(machine.0.regs.get16(Reg16::SP), 0x00FA);
+    }
+
+    #[test]
+    fn function_0_follows_the_buffer_around_its_end() {
+        let mut machine = set_up();
+        machine.1.write_u16(0x0041A, 0x003C);
+        machine.1.write_u16(0x0041C, 0x003C);
+        tap(&mut machine, 0x1E);
+        tap(&mut machine, 0x30);
+
+        ask(&mut machine, 0, false);
+        assert_eq!(machine.0.regs.get16(Reg16::AX), 0x1E61);
+        assert_eq!(machine.1.read_u16(0x0041A), 0x001E);
+
+        ask(&mut machine, 0, false);
+        assert_eq!(machine.0.regs.get16(Reg16::AX), 0x3062);
+    }
+
+    #[test]
+    fn function_1_reports_a_waiting_key_and_leaves_it_there() {
+        let mut machine = set_up();
+        tap(&mut machine, 0x1E);
+
+        let returned = ask(&mut machine, 1, true);
+
+        assert!(!returned.contains(Flags::ZF));
+        assert_eq!(machine.0.regs.get16(Reg16::AX), 0x1E61);
+        assert_eq!(buffered(&machine.1), [0x1E61]);
+        // The caller's other flags come back as they were.
+        assert!(returned.contains(Flags::IF));
+    }
+
+    #[test]
+    fn function_1_with_no_key_sets_the_zero_flag_and_returns() {
+        let mut machine = set_up();
+
+        let returned = ask(&mut machine, 1, false);
+
+        assert!(returned.contains(Flags::ZF));
+        assert_eq!(machine.0.regs.get8(Reg8::AH), 1);
+        assert_eq!(machine.0.ip, 0xE830);
+    }
+
+    #[test]
+    fn function_2_returns_the_keyboard_flags() {
+        let mut machine = set_up();
+        key(&mut machine, 0x2A, true);
+        tap(&mut machine, 0x3A);
+
+        ask(&mut machine, 2, false);
+
+        // Left Shift down and Caps Lock on.
+        assert_eq!(machine.0.regs.get16(Reg16::AX), 0x0242);
+    }
+
+    #[test]
+    fn other_functions_change_nothing() {
+        let mut machine = set_up();
+        tap(&mut machine, 0x1E);
+        machine.0.regs.set8(Reg8::AL, 0x55);
+
+        let returned = ask(&mut machine, 3, true);
+
+        assert_eq!(machine.0.regs.get16(Reg16::AX), 0x0355);
+        assert_eq!(returned, Flags::IF | Flags::ZF);
+        assert_eq!(buffered(&machine.1), [0x1E61]);
     }
 
     #[test]

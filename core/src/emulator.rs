@@ -699,6 +699,60 @@ mod tests {
     }
 
     #[test]
+    fn a_program_waits_in_the_bios_until_a_key_is_typed() {
+        let mut emu = started();
+        // MOV AH, 0 / INT 16h / MOV BX, AX / JMP $
+        run_from_ram(&mut emu, &[0xB4, 0x00, 0xCD, 0x16, 0x89, 0xC3, 0xEB, 0xFE]);
+
+        // With nothing typed the program is stuck inside the BIOS,
+        // halted between interrupts, however long it runs. Timer ticks
+        // come and go without ending the wait.
+        emu.step_cycles(600_000).unwrap();
+        assert!(emu.cpu().is_halted());
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(emu.cpu().ip, 0xE832);
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 0);
+
+        emu.key_event(0x1E, true);
+        emu.key_event(0x1E, false);
+        emu.step_cycles(1_000).unwrap();
+
+        // The call returned with the key, which is no longer waiting.
+        assert_eq!(emu.cpu().regs.seg(SegReg::CS), 0x1000);
+        assert_eq!(emu.cpu().ip, 6);
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 0x1E61);
+        assert_eq!(typed(&emu), []);
+        assert_eq!(emu.cpu().regs.get16(Reg16::SP), 0x0100);
+        assert!(emu.cpu().flags.contains(Flags::IF));
+    }
+
+    #[test]
+    fn a_program_can_check_for_a_key_without_waiting() {
+        let mut emu = started();
+        // The program asks until a key is ready, then stops:
+        //   again: MOV AH, 1 / INT 16h / JZ again
+        //   MOV BX, AX / JMP $
+        run_from_ram(
+            &mut emu,
+            &[0xB4, 0x01, 0xCD, 0x16, 0x74, 0xFA, 0x89, 0xC3, 0xEB, 0xFE],
+        );
+
+        // Asking never halts the processor: it is the program's own
+        // loop that keeps going round.
+        emu.step_cycles(1_000).unwrap();
+        assert!(!emu.cpu().is_halted());
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 0);
+
+        emu.key_event(0x39, true);
+        emu.step_cycles(1_000).unwrap();
+
+        assert_eq!(emu.cpu().ip, 8);
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 0x3920);
+        // The key was looked at, not taken.
+        assert_eq!(typed(&emu), [0x3920]);
+    }
+
+    #[test]
     fn ctrl_break_calls_a_programs_routine_for_interrupt_1b() {
         let mut emu = started();
         // The program points interrupt 1Bh at its own routine, then

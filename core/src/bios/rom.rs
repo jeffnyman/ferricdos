@@ -42,6 +42,17 @@ const NON_MASKABLE: u16 = 0xE2C3;
 /// The routine for interrupt 19h, which starts an operating system.
 const BOOTSTRAP: u16 = 0xE6F2;
 
+/// The routine for interrupt 16h, which gives programs the keys that
+/// were typed. It begins by enabling interrupts.
+const KEYBOARD: u16 = 0xE82E;
+
+/// The entry point of the keyboard service, after that.
+pub(super) const KEYBOARD_SERVICE: u16 = KEYBOARD + 1;
+
+/// Where the keyboard service sends the processor to wait for a key:
+/// a halt, and then a jump back to the entry point to look again.
+pub(super) const KEYBOARD_WAIT: u16 = KEYBOARD + 3;
+
 /// The routine for interrupt 9, a byte arriving from the keyboard.
 pub(super) const KEY_PRESSED: u16 = 0xE987;
 
@@ -138,6 +149,13 @@ pub(crate) fn install(mem: &mut Memory) {
         &[NOP, PUSH_AX, MOV_AL, 0x20, OUT_AL, 0x20, POP_AX, IRET],
     );
 
+    // The keyboard service can be asked to wait for a key, and a key
+    // can only arrive through an interrupt. So interrupts are enabled
+    // first, and past the return there is a place to wait: halt until
+    // some interrupt has come and gone, then go back to the entry
+    // point, where the Rust code looks for a key again.
+    put(mem, KEYBOARD, &[STI, NOP, IRET, HLT, JMP_SHORT, 0xFB]);
+
     put(mem, DUMMY, &[IRET]);
     put(mem, PRINT_SCREEN, &[IRET]);
 
@@ -165,6 +183,7 @@ pub(super) fn routine(interrupt: u8) -> Option<u16> {
         0x11 => Some(EQUIPMENT),
         0x12 => Some(MEMORY_SIZE),
         0x15 => Some(SYSTEM_SERVICES),
+        0x16 => Some(KEYBOARD),
         0x19 => Some(BOOTSTRAP),
         0x1A => Some(TIME_OF_DAY),
         0x00..=0x1C => Some(DUMMY),
@@ -303,6 +322,22 @@ mod tests {
         let code: Vec<u8> = (0..8).map(|i| byte(&mem, 0xE987 + i)).collect();
         assert_eq!(code, [0x90, 0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF]);
         assert_eq!(routine(0x09), Some(0xE987));
+    }
+
+    #[test]
+    fn the_keyboard_service_has_a_place_to_wait_for_a_key() {
+        let mem = rom();
+
+        //   E82E: STI
+        //   E82F: the entry point
+        //   E830: IRET
+        //   E831: HLT
+        //   E832: JMP E82F
+        let code: Vec<u8> = (0..6).map(|i| byte(&mem, 0xE82E + i)).collect();
+        assert_eq!(code, [0xFB, 0x90, 0xCF, 0xF4, 0xEB, 0xFB]);
+        assert_eq!(routine(0x16), Some(0xE82E));
+        assert_eq!(KEYBOARD_SERVICE, 0xE82F);
+        assert_eq!(KEYBOARD_WAIT, 0xE831);
     }
 
     #[test]

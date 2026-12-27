@@ -49,6 +49,8 @@ pub(crate) enum Service {
     PowerOn,
     /// Interrupt 9: taking a byte from the keyboard.
     KeyPressed,
+    /// Interrupt 16h: giving a program the keys that were typed.
+    Keyboard,
     /// Interrupt 11h: what equipment the machine has.
     Equipment,
     /// Interrupt 12h: how much memory the machine has.
@@ -67,6 +69,7 @@ pub(crate) fn service_at(offset: u16) -> Option<Service> {
     match offset {
         rom::POWER_ON => Some(Service::PowerOn),
         rom::KEY_PRESSED => Some(Service::KeyPressed),
+        rom::KEYBOARD_SERVICE => Some(Service::Keyboard),
         rom::EQUIPMENT => Some(Service::Equipment),
         rom::MEMORY_SIZE => Some(Service::MemorySize),
         rom::SYSTEM_SERVICES => Some(Service::SystemServices),
@@ -87,6 +90,7 @@ pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut
     match service {
         Service::PowerOn => post::power_on(cpu, mem, ports),
         Service::KeyPressed => keyboard::key_pressed(cpu, mem, ports),
+        Service::Keyboard => keyboard::keyboard_service(cpu, mem),
         Service::Equipment => system::equipment(cpu, mem),
         Service::MemorySize => system::memory_size(cpu, mem),
         Service::SystemServices => system::system_services(cpu, mem),
