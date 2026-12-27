@@ -4,6 +4,7 @@ use crate::bios;
 use crate::cpu::{Cpu, CpuModel, SegReg, StepError};
 use crate::io::Ports;
 use crate::memory::Memory;
+use crate::vga;
 
 /// What software a machine has built in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -112,7 +113,8 @@ impl Emulator {
     ///
     /// Either way the step takes time, and the rest of the machine moves
     /// forward by that much: the timer counts, and may raise an interrupt
-    /// for the next step to find.
+    /// for the next step to find. If the video adapter finishes a frame
+    /// in that time, the picture is drawn.
     ///
     /// When the processor has arrived at the entry point of a BIOS
     /// service, the service runs in place of an instruction, and that
@@ -125,7 +127,12 @@ impl Emulator {
             self.cpu.step_instruction(&mut self.mem, &mut self.ports)?;
         }
         self.cycles += self.cycles_per_step;
+
+        let frames = self.ports.frames();
         self.ports.advance(self.cycles_per_step);
+        if self.ports.frames() != frames {
+            self.ports.draw_frame(&self.mem);
+        }
         Ok(())
     }
 
@@ -180,6 +187,61 @@ impl Emulator {
             self.step_instruction()?;
         }
         Ok(self.cycles - start)
+    }
+
+    /// Runs the machine until the video adapter finishes a frame, and
+    /// returns how many cycles that took.
+    ///
+    /// This is the other way a frontend drives the machine, and the
+    /// natural one for a frontend that shows the picture: run a frame,
+    /// show [`framebuffer`](Self::framebuffer), repeat. A frame is
+    /// finished when the vertical retrace starts, which is the moment
+    /// everything on the screen has been drawn. There are a little over
+    /// 70 frames a second, and one takes about 68,098 cycles.
+    ///
+    /// The frame comes around whatever the program does, so this
+    /// returns even when the processor is halted.
+    ///
+    /// If an instruction cannot be executed, the machine stops in front
+    /// of it and this returns the error, as with
+    /// [`step_cycles`](Self::step_cycles).
+    pub fn step_frame(&mut self) -> Result<u64, StepError> {
+        let start = self.cycles;
+        let frames = self.ports.frames();
+        while self.ports.frames() == frames {
+            self.step_instruction()?;
+        }
+        Ok(self.cycles - start)
+    }
+
+    /// The picture, as of the last frame the video adapter finished.
+    ///
+    /// It is [`frame_size`](Self::frame_size) dots, row after row from
+    /// the top left with no gaps between rows. Each dot is a `u32`
+    /// holding `0xAARRGGBB`. Read as bytes on a little-endian machine
+    /// that is blue, green, red, alpha: the layout usually called BGRA.
+    ///
+    /// The alpha is always `FFh`, with one exception: before the first
+    /// frame is finished nothing has been drawn, and every dot is zero.
+    ///
+    /// The picture only changes when a frame is finished. Whatever the
+    /// program does to the screen in between shows up then.
+    pub fn framebuffer(&self) -> &[u32] {
+        self.ports.framebuffer()
+    }
+
+    /// The width and height of the picture, in dots.
+    ///
+    /// For now this is always 720 by 400, the size of 80 columns by 25
+    /// rows of text.
+    pub fn frame_size(&self) -> (usize, usize) {
+        (vga::WIDTH, vga::HEIGHT)
+    }
+
+    /// How many frames the video adapter has finished since the
+    /// machine was built.
+    pub fn frames(&self) -> u64 {
+        self.ports.frames()
     }
 
     /// Reports that a key on the keyboard went down or came up.
@@ -1020,5 +1082,137 @@ mod tests {
 
         assert_eq!(second.cpu().regs.get16(Reg16::BX), 0);
         assert_eq!(second.mem().read_u8(0x00010), 0);
+    }
+
+    /// A program that sets up one color and puts one character on the
+    /// screen: a solid block in color 7, made a medium gray.
+    const SHOWS_A_BLOCK: [u8; 38] = [
+        0xBA, 0xC6, 0x03, // MOV DX, 03C6h
+        0xB0, 0xFF, // MOV AL, FFh
+        0xEE, // OUT DX, AL       ; let every color number through
+        0xBA, 0xC8, 0x03, // MOV DX, 03C8h
+        0xB0, 0x07, // MOV AL, 07h
+        0xEE, // OUT DX, AL       ; color table entry 7
+        0x42, // INC DX
+        0xB0, 0x2A, // MOV AL, 2Ah
+        0xEE, // OUT DX, AL       ; red
+        0xEE, // OUT DX, AL       ; green
+        0xEE, // OUT DX, AL       ; blue
+        0xBA, 0xC0, 0x03, // MOV DX, 03C0h
+        0xB0, 0x07, // MOV AL, 07h
+        0xEE, // OUT DX, AL       ; palette register 7
+        0xEE, // OUT DX, AL       ; is color table entry 7
+        0xB8, 0x00, 0xB8, // MOV AX, B800h
+        0x8E, 0xC0, // MOV ES, AX
+        0x26, 0xC7, 0x06, 0x00, 0x00, 0xDB, 0x07, // MOV WORD PTR ES:[0], 07DBh
+        0xF4, // HLT
+    ];
+
+    /// A machine with no BIOS, about to run [`SHOWS_A_BLOCK`].
+    fn machine_showing_a_block() -> Emulator {
+        let mut emu = Emulator::new(bare());
+        run_from_ram(&mut emu, &SHOWS_A_BLOCK);
+        emu
+    }
+
+    #[test]
+    fn the_picture_is_720_by_400_and_empty_before_the_first_frame() {
+        let emu = Emulator::new(bare());
+
+        assert_eq!(emu.frame_size(), (720, 400));
+        assert_eq!(emu.framebuffer().len(), 720 * 400);
+        assert!(emu.framebuffer().iter().all(|&dot| dot == 0));
+        assert_eq!(emu.frames(), 0);
+    }
+
+    #[test]
+    fn stepping_a_frame_runs_until_the_vertical_retrace_starts() {
+        let mut emu = machine_showing_a_block();
+
+        let cycles = emu.step_frame().unwrap();
+
+        // The first frame is short, because the beam starts at the top
+        // of the picture and the retrace is 412 lines down of 449.
+        assert_eq!(emu.frames(), 1);
+        assert_eq!(cycles, emu.cycles());
+        assert!((62_486..=62_496).contains(&cycles), "{cycles}");
+
+        // After that a frame is a frame: 404,100 dots, 68,098 cycles
+        // or so, to the nearest step.
+        let cycles = emu.step_frame().unwrap();
+        assert_eq!(emu.frames(), 2);
+        assert!((68_088..=68_112).contains(&cycles), "{cycles}");
+    }
+
+    #[test]
+    fn what_a_program_puts_in_video_memory_is_in_the_picture_after_a_frame() {
+        let mut emu = machine_showing_a_block();
+
+        emu.step_frame().unwrap();
+
+        let picture = emu.framebuffer();
+        // The block fills the eight dots of the first cell that the
+        // font draws in, on all sixteen lines.
+        assert_eq!(picture[0], 0xFFAA_AAAA);
+        assert_eq!(picture[720 + 7], 0xFFAA_AAAA);
+        assert_eq!(picture[15 * 720 + 7], 0xFFAA_AAAA);
+        // Everything else is black, starting with the cell's ninth dot.
+        assert_eq!(picture[720 + 8], 0xFF00_0000);
+        assert_eq!(picture[720 + 9], 0xFF00_0000);
+        assert_eq!(picture[16 * 720], 0xFF00_0000);
+        assert_eq!(picture[720 * 400 - 1], 0xFF00_0000);
+    }
+
+    #[test]
+    fn the_picture_only_changes_when_a_frame_is_finished() {
+        let mut emu = machine_showing_a_block();
+
+        // Long enough for the program to have run, but not a frame.
+        emu.step_cycles(10_000).unwrap();
+        assert_eq!(emu.mem().read_u8(0xB8000), 0xDB);
+        assert!(emu.framebuffer().iter().all(|&dot| dot == 0));
+
+        // Running by cycles draws the picture as well, once a frame
+        // has gone by.
+        emu.step_cycles(60_000).unwrap();
+        assert_eq!(emu.frames(), 1);
+        assert_eq!(emu.framebuffer()[0], 0xFFAA_AAAA);
+    }
+
+    #[test]
+    fn a_frame_goes_by_even_when_the_processor_is_halted() {
+        let mut emu = machine_showing_a_block();
+        emu.step_frame().unwrap();
+        assert!(emu.cpu().is_halted());
+
+        emu.step_frame().unwrap();
+        emu.step_frame().unwrap();
+
+        assert_eq!(emu.frames(), 3);
+    }
+
+    #[test]
+    fn stepping_a_frame_stops_at_an_instruction_that_cannot_be_executed() {
+        let mut emu = Emulator::new(bare());
+        // NOP, then an opcode the processor does not have.
+        run_from_ram(&mut emu, &[0x90, 0xF1]);
+
+        assert!(emu.step_frame().is_err());
+        assert_eq!(emu.cpu().ip, 1);
+        assert_eq!(emu.frames(), 0);
+    }
+
+    #[test]
+    fn two_machines_given_the_same_program_draw_the_same_picture() {
+        let mut first = machine_showing_a_block();
+        let mut second = machine_showing_a_block();
+
+        for _ in 0..40 {
+            first.step_frame().unwrap();
+            second.step_frame().unwrap();
+        }
+
+        assert_eq!(first.cycles(), second.cycles());
+        assert_eq!(first.framebuffer(), second.framebuffer());
     }
 }

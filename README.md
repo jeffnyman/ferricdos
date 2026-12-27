@@ -28,9 +28,10 @@ Intel's manual and on unit tests.
 
 What it cannot do yet is run a program you would recognize. There is a
 processor, a megabyte of memory, an interrupt controller, a timer, a
-keyboard, and a BIOS that sets them up, keeps the time of day, and
-turns key presses into typing. There is no screen and no DOS. Those
-come next.
+keyboard, a video adapter that draws 80 columns of text, and a BIOS
+that sets most of them up, keeps the time of day, and turns key presses
+into typing. The BIOS cannot put text on the screen yet, and there is
+no DOS. Those come next.
 
 ## A clean-room implementation
 
