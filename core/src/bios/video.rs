@@ -22,9 +22,9 @@
 //! programmed follows the FreeVGA Project's pages on the VGA.
 
 use super::data_area;
-use crate::cpu::{Cpu, Reg8, Reg16};
+use crate::cpu::{Cpu, Reg8, Reg16, SegReg};
 use crate::io::{IoBus, Ports};
-use crate::memory::Memory;
+use crate::memory::{Memory, physical_address};
 
 /// The one video mode there is, and the bit a program adds to the mode
 /// number to keep what is on the screen.
@@ -48,6 +48,19 @@ const VIDEO_MEMORY_MASK: u32 = 0x7FFF;
 /// What an empty place on the screen holds: a space, in gray on black.
 const BLANK: u8 = b' ';
 const GRAY_ON_BLACK: u8 = 0x07;
+
+/// The characters that do something when written as on a teletype,
+/// where everything else is put on the screen.
+const BELL: u8 = 0x07;
+const BACKSPACE: u8 = 0x08;
+const LINE_FEED: u8 = 0x0A;
+const CARRIAGE_RETURN: u8 = 0x0D;
+
+/// The bits of the write string function's mode: whether the cursor
+/// ends up after the string, and whether the string carries an
+/// attribute after each character.
+const STRING_MOVES_CURSOR: u8 = 0x01;
+const STRING_HAS_ATTRIBUTES: u8 = 0x02;
 
 /// The cursor a mode starts with, as programs name it: lines 6 and 7,
 /// the bottom two of the eight a character had on IBM's first color
@@ -120,12 +133,14 @@ const DISPLAY_VGA_COLOR: u8 = 0x08;
 pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     let al = cpu.regs.get8(Reg8::AL);
     let bh = cpu.regs.get8(Reg8::BH);
+    let bl = cpu.regs.get8(Reg8::BL);
+    let cx = cpu.regs.get16(Reg16::CX);
     let dh = cpu.regs.get8(Reg8::DH);
     let dl = cpu.regs.get8(Reg8::DL);
 
     match cpu.regs.get8(Reg8::AH) {
         0x00 => set_mode(mem, ports, al),
-        0x01 => set_cursor_shape(mem, ports, cpu.regs.get16(Reg16::CX)),
+        0x01 => set_cursor_shape(mem, ports, cx),
         0x02 => set_cursor_position(mem, ports, bh, dh, dl),
         0x03 => {
             // The shape comes back as it was asked for, and the place
@@ -135,12 +150,29 @@ pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
             cpu.regs.set16(Reg16::DX, cursor_word(mem, bh));
         }
         0x05 => select_page(mem, ports, al),
+        0x06 | 0x07 => {
+            let down = cpu.regs.get8(Reg8::AH) == 0x07;
+            let top_left = (cpu.regs.get8(Reg8::CH), cpu.regs.get8(Reg8::CL));
+            scroll(mem, active_page(mem), down, al, bh, top_left, (dh, dl));
+        }
+        0x08 => {
+            let [column, row] = cursor_word(mem, bh).to_le_bytes();
+            let place = cell(bh.min(PAGES - 1), row, column);
+            cpu.regs.set16(Reg16::AX, mem.read_u16(place));
+        }
+        0x09 => write_character(mem, bh, al, Some(bl), cx),
+        0x0A => write_character(mem, bh, al, None, cx),
+        0x0E => teletype(mem, ports, active_page(mem), al, None),
         0x0F => {
             let mode = mem.read_u8(data_area::address(data_area::VIDEO_MODE));
             let kept = mem.read_u8(data_area::address(data_area::ADAPTER_INFO)) & KEEP_SCREEN;
             cpu.regs.set8(Reg8::AL, mode | kept);
             cpu.regs.set8(Reg8::AH, COLUMNS);
             cpu.regs.set8(Reg8::BH, active_page(mem));
+        }
+        0x13 => {
+            let string = (cpu.regs.seg(SegReg::ES), cpu.regs.get16(Reg16::BP));
+            write_string(mem, ports, al, bh, bl, cx, (dh, dl), string);
         }
         // Function 1Ah with AL zero asks what display there is. AL
         // comes back as 1Ah to say the function exists, which is how a
@@ -357,6 +389,181 @@ fn cursor_word(mem: &Memory, page: u8) -> u16 {
     mem.read_u16(data_area::address(
         data_area::CURSOR_POSITIONS + u16::from(page) * 2,
     ))
+}
+
+/// The address in video memory of a row and column of a page. The
+/// character is there and its attribute is in the byte after.
+///
+/// A cursor can be set to a row or column that is off the screen, so
+/// the address is kept inside video memory whatever it is given.
+fn cell(page: u8, row: u8, column: u8) -> u32 {
+    let place = u32::from(row) * u32::from(COLUMNS) + u32::from(column);
+    let offset = u32::from(page) * u32::from(PAGE_BYTES) + place * 2;
+    VIDEO_MEMORY + (offset & VIDEO_MEMORY_MASK)
+}
+
+/// Scrolls a window of a page up or down by some lines, and fills the
+/// lines left empty with spaces in the attribute given.
+///
+/// The window is named by its top left and bottom right corners, each
+/// a row and a column. No lines at all, or as many as the window is
+/// tall, means clear the whole window.
+fn scroll(
+    mem: &mut Memory,
+    page: u8,
+    down: bool,
+    lines: u8,
+    attribute: u8,
+    (top, left): (u8, u8),
+    (bottom, right): (u8, u8),
+) {
+    let bottom = bottom.min(ROWS - 1);
+    let right = right.min(COLUMNS - 1);
+    if top > bottom || left > right {
+        return;
+    }
+    let height = bottom - top + 1;
+    let lines = if lines == 0 || lines > height {
+        height
+    } else {
+        lines
+    };
+
+    // Going up, rows are filled from the top of the window, each from
+    // the row some lines below it. Going down, it is the other way
+    // around. Either way a row is read before anything writes to it.
+    for step in 0..height {
+        let (row, from) = if down {
+            (bottom - step, (bottom - step).checked_sub(lines))
+        } else {
+            (top + step, Some(top + step + lines))
+        };
+        let from = from.filter(|from| (top..=bottom).contains(from));
+
+        for column in left..=right {
+            let moved = match from {
+                Some(from) => mem.read_u16(cell(page, from, column)),
+                None => u16::from_le_bytes([BLANK, attribute]),
+            };
+            mem.write_u16(cell(page, row, column), moved);
+        }
+    }
+}
+
+/// Writes a character at a page's cursor, some number of times over,
+/// without moving the cursor. With an attribute, each place gets it.
+/// Without, each place keeps the attribute it had.
+///
+/// The copies run on from the cursor across the row and onto the rows
+/// below, and stop at the end of the page.
+fn write_character(mem: &mut Memory, page: u8, character: u8, attribute: Option<u8>, count: u16) {
+    if page >= PAGES {
+        return;
+    }
+    let [column, row] = cursor_word(mem, page).to_le_bytes();
+    let first = u32::from(row) * u32::from(COLUMNS) + u32::from(column);
+    let end = u32::from(ROWS) * u32::from(COLUMNS);
+
+    for place in (first..end).take(usize::from(count)) {
+        let row = (place / u32::from(COLUMNS)) as u8;
+        let column = (place % u32::from(COLUMNS)) as u8;
+        put(mem, page, row, column, character, attribute);
+    }
+}
+
+/// Puts one character at a row and column of a page, with an attribute
+/// if one is given.
+fn put(mem: &mut Memory, page: u8, row: u8, column: u8, character: u8, attribute: Option<u8>) {
+    let place = cell(page, row, column);
+    mem.write_u8(place, character);
+    if let Some(attribute) = attribute {
+        mem.write_u8(place + 1, attribute);
+    }
+}
+
+/// Writes a character the way a teletype prints one: at the cursor,
+/// which then moves along. At the end of a row the cursor goes to the
+/// start of the next, and from the last row the page scrolls up to
+/// make room.
+///
+/// Four characters are not printed but obeyed: a carriage return goes
+/// to the start of the row, a line feed goes down a row, a backspace
+/// goes back a column, and a bell would sound the speaker if there
+/// were one.
+fn teletype(mem: &mut Memory, ports: &mut Ports, page: u8, character: u8, attribute: Option<u8>) {
+    let [column, row] = cursor_word(mem, page).to_le_bytes();
+    let mut column = column.min(COLUMNS - 1);
+    let mut row = row.min(ROWS - 1);
+
+    match character {
+        BELL => return,
+        BACKSPACE => column = column.saturating_sub(1),
+        LINE_FEED => row += 1,
+        CARRIAGE_RETURN => column = 0,
+        _ => {
+            put(mem, page, row, column, character, attribute);
+            column += 1;
+            if column == COLUMNS {
+                column = 0;
+                row += 1;
+            }
+        }
+    }
+
+    if row == ROWS {
+        row = ROWS - 1;
+        // The new row at the bottom takes the attribute of what the
+        // cursor was over before the scroll.
+        let fill = mem.read_u8(cell(page, row, column) + 1);
+        scroll(mem, page, false, 1, fill, (0, 0), (ROWS - 1, COLUMNS - 1));
+    }
+    set_cursor_position(mem, ports, page, row, column);
+}
+
+/// Writes a string at a row and column of a page, a character at a
+/// time as a teletype would.
+///
+/// The string is either characters alone, all written in one
+/// attribute, or characters each followed by an attribute of its own.
+/// Afterward the cursor is either left after the string or put back
+/// where it was before.
+#[allow(clippy::too_many_arguments)]
+fn write_string(
+    mem: &mut Memory,
+    ports: &mut Ports,
+    mode: u8,
+    page: u8,
+    attribute: u8,
+    length: u16,
+    (row, column): (u8, u8),
+    (segment, offset): (u16, u16),
+) {
+    if page >= PAGES {
+        return;
+    }
+    let cursor_before = cursor_word(mem, page).to_le_bytes();
+    set_cursor_position(mem, ports, page, row, column);
+
+    let mut offset = offset;
+    let mut next = |mem: &Memory| {
+        let byte = mem.read_u8(physical_address(segment, offset));
+        offset = offset.wrapping_add(1);
+        byte
+    };
+    for _ in 0..length {
+        let character = next(mem);
+        let attribute = if mode & STRING_HAS_ATTRIBUTES != 0 {
+            next(mem)
+        } else {
+            attribute
+        };
+        teletype(mem, ports, page, character, Some(attribute));
+    }
+
+    if mode & STRING_MOVES_CURSOR == 0 {
+        let [column, row] = cursor_before;
+        set_cursor_position(mem, ports, page, row, column);
+    }
 }
 
 /// Writes one of the CRT controller's registers.
@@ -712,5 +919,420 @@ mod tests {
 
         assert_eq!(machine.1, before.1);
         assert_eq!(machine.2, before.2);
+    }
+
+    /// Fills the screen so that every place holds its row number as
+    /// the character and its column number as the attribute.
+    fn fill_with_coordinates(mem: &mut Memory) {
+        for row in 0..25u8 {
+            for column in 0..80u8 {
+                mem.write_u16(cell(0, row, column), u16::from_le_bytes([row, column]));
+            }
+        }
+    }
+
+    /// The character at a row and column of the first page.
+    fn character(mem: &Memory, row: u8, column: u8) -> u8 {
+        mem.read_u8(cell(0, row, column))
+    }
+
+    /// The attribute at a row and column of the first page.
+    fn attribute(mem: &Memory, row: u8, column: u8) -> u8 {
+        mem.read_u8(cell(0, row, column) + 1)
+    }
+
+    /// The text on a row of the first page, without the spaces after
+    /// it.
+    fn text(mem: &Memory, row: u8) -> String {
+        let line: String = (0..80)
+            .map(|column| character(mem, row, column) as char)
+            .collect();
+        line.trim_end().to_string()
+    }
+
+    /// Writes each byte of a string as a teletype would.
+    fn type_out(machine: &mut (Cpu, Memory, Ports), string: &str) {
+        for byte in string.bytes() {
+            call(machine, 0x0E00 | u16::from(byte), 0, 0, 0);
+        }
+    }
+
+    #[test]
+    fn function_6_scrolls_a_window_up() {
+        let mut machine = set_up();
+        fill_with_coordinates(&mut machine.1);
+
+        // Two lines, in the window from row 5, column 10 to row 9,
+        // column 19, filling with attribute 1Fh.
+        call(&mut machine, 0x0602, 0x1F00, 0x050A, 0x0913);
+
+        let mem = &machine.1;
+        // Rows 7 to 9 moved up to 5 to 7.
+        assert_eq!(character(mem, 5, 10), 7);
+        assert_eq!(character(mem, 7, 19), 9);
+        assert_eq!(attribute(mem, 7, 19), 19);
+        // The two rows left at the bottom are blank.
+        assert_eq!(mem.read_u16(cell(0, 8, 10)), 0x1F20);
+        assert_eq!(mem.read_u16(cell(0, 9, 19)), 0x1F20);
+        // Nothing outside the window moved.
+        assert_eq!(character(mem, 4, 10), 4);
+        assert_eq!(character(mem, 10, 10), 10);
+        assert_eq!(character(mem, 5, 9), 5);
+        assert_eq!(character(mem, 5, 20), 5);
+    }
+
+    #[test]
+    fn function_7_scrolls_a_window_down() {
+        let mut machine = set_up();
+        fill_with_coordinates(&mut machine.1);
+
+        call(&mut machine, 0x0702, 0x1F00, 0x050A, 0x0913);
+
+        let mem = &machine.1;
+        // Rows 5 to 7 moved down to 7 to 9.
+        assert_eq!(character(mem, 7, 10), 5);
+        assert_eq!(character(mem, 9, 19), 7);
+        // The two rows left at the top are blank.
+        assert_eq!(mem.read_u16(cell(0, 5, 10)), 0x1F20);
+        assert_eq!(mem.read_u16(cell(0, 6, 19)), 0x1F20);
+        assert_eq!(character(mem, 4, 10), 4);
+        assert_eq!(character(mem, 10, 10), 10);
+    }
+
+    #[test]
+    fn scrolling_by_no_lines_clears_the_window() {
+        let mut machine = set_up();
+        fill_with_coordinates(&mut machine.1);
+
+        // The whole screen, which is how programs clear it.
+        call(&mut machine, 0x0600, 0x1700, 0x0000, 0x184F);
+
+        let mem = &machine.1;
+        assert_eq!(mem.read_u16(cell(0, 0, 0)), 0x1720);
+        assert_eq!(mem.read_u16(cell(0, 12, 40)), 0x1720);
+        assert_eq!(mem.read_u16(cell(0, 24, 79)), 0x1720);
+        // The next page is untouched.
+        assert_eq!(mem.read_u16(cell(1, 0, 0)), 0x0720);
+    }
+
+    #[test]
+    fn scrolling_by_more_lines_than_the_window_has_clears_it() {
+        let mut machine = set_up();
+        fill_with_coordinates(&mut machine.1);
+
+        call(&mut machine, 0x0609, 0x0700, 0x0500, 0x094F);
+
+        assert_eq!(text(&machine.1, 5), "");
+        assert_eq!(text(&machine.1, 9), "");
+        assert_eq!(character(&machine.1, 4, 0), 4);
+        assert_eq!(character(&machine.1, 10, 0), 10);
+    }
+
+    #[test]
+    fn a_window_that_runs_off_the_screen_stops_at_the_edge() {
+        let mut machine = set_up();
+        fill_with_coordinates(&mut machine.1);
+
+        call(&mut machine, 0x0601, 0x0700, 0x1700, 0xFFFF);
+
+        let mem = &machine.1;
+        assert_eq!(character(mem, 23, 0), 24);
+        assert_eq!(character(mem, 23, 79), 24);
+        assert_eq!(text(mem, 24), "");
+        // The page after is not scrolled into.
+        assert_eq!(mem.read_u16(cell(1, 0, 0)), 0x0720);
+    }
+
+    #[test]
+    fn a_window_with_its_corners_the_wrong_way_around_is_left_alone() {
+        let mut machine = set_up();
+        fill_with_coordinates(&mut machine.1);
+        let before = machine.1.clone();
+
+        call(&mut machine, 0x0601, 0x0700, 0x0A0A, 0x0505);
+
+        assert_eq!(machine.1, before);
+    }
+
+    #[test]
+    fn scrolling_works_on_the_page_being_shown() {
+        let mut machine = set_up();
+        machine.1.write_u16(cell(2, 1, 0), 0x0741);
+        call(&mut machine, 0x0502, 0, 0, 0);
+
+        call(&mut machine, 0x0601, 0x0700, 0x0000, 0x184F);
+
+        assert_eq!(machine.1.read_u16(cell(2, 0, 0)), 0x0741);
+    }
+
+    #[test]
+    fn function_8_reads_the_character_and_attribute_at_the_cursor() {
+        let mut machine = set_up();
+        machine.1.write_u16(cell(0, 3, 4), 0x1E41);
+        machine.1.write_u16(cell(1, 0, 0), 0x2F42);
+        call(&mut machine, 0x0200, 0x0000, 0, 0x0304);
+
+        let [ax, ..] = call(&mut machine, 0x0800, 0x0000, 0, 0);
+        assert_eq!(ax, 0x1E41);
+
+        // Another page, at its own cursor.
+        let [ax, ..] = call(&mut machine, 0x0800, 0x0100, 0, 0);
+        assert_eq!(ax, 0x2F42);
+    }
+
+    #[test]
+    fn function_9_writes_a_character_and_attribute_without_moving_the_cursor() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0200, 0x0000, 0, 0x0204);
+
+        call(&mut machine, 0x0941, 0x001E, 3, 0);
+
+        let mem = &machine.1;
+        assert_eq!(mem.read_u16(cell(0, 2, 4)), 0x1E41);
+        assert_eq!(mem.read_u16(cell(0, 2, 6)), 0x1E41);
+        assert_eq!(mem.read_u16(cell(0, 2, 7)), 0x0720);
+        assert_eq!(mem.read_u16(0x00450), 0x0204);
+    }
+
+    #[test]
+    fn function_0a_writes_a_character_and_keeps_the_attribute_there() {
+        let mut machine = set_up();
+        machine.1.write_u16(cell(0, 0, 0), 0x4E20);
+
+        call(&mut machine, 0x0A41, 0x00FF, 2, 0);
+
+        assert_eq!(machine.1.read_u16(cell(0, 0, 0)), 0x4E41);
+        assert_eq!(machine.1.read_u16(cell(0, 0, 1)), 0x0741);
+    }
+
+    #[test]
+    fn copies_of_a_character_run_on_to_the_next_row_and_stop_at_the_end_of_the_page() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0200, 0x0000, 0, 0x184E);
+
+        call(&mut machine, 0x0941, 0x001E, 0xFFFF, 0);
+
+        let mem = &machine.1;
+        assert_eq!(mem.read_u16(cell(0, 24, 78)), 0x1E41);
+        assert_eq!(mem.read_u16(cell(0, 24, 79)), 0x1E41);
+        assert_eq!(mem.read_u16(cell(0, 24, 77)), 0x0720);
+        // Not into the 96 bytes between pages, or the page after.
+        assert_eq!(mem.read_u16(0xB8FA0), 0x0720);
+        assert_eq!(mem.read_u16(cell(1, 0, 0)), 0x0720);
+
+        call(&mut machine, 0x0200, 0x0000, 0, 0x004F);
+        call(&mut machine, 0x0942, 0x001E, 2, 0);
+        assert_eq!(machine.1.read_u16(cell(0, 0, 79)), 0x1E42);
+        assert_eq!(machine.1.read_u16(cell(0, 1, 0)), 0x1E42);
+    }
+
+    #[test]
+    fn a_character_can_be_written_to_a_page_that_is_not_showing() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0200, 0x0300, 0, 0x0102);
+
+        call(&mut machine, 0x0941, 0x031E, 1, 0);
+
+        assert_eq!(machine.1.read_u16(cell(3, 1, 2)), 0x1E41);
+        assert_eq!(machine.1.read_u16(0xBB000 + 82 * 2), 0x1E41);
+    }
+
+    #[test]
+    fn function_0e_writes_a_character_and_moves_the_cursor_along() {
+        let mut machine = set_up();
+
+        type_out(&mut machine, "Hello");
+
+        assert_eq!(text(&machine.1, 0), "Hello");
+        assert_eq!(machine.1.read_u16(0x00450), 0x0005);
+        assert_eq!(cursor_on_screen(&mut machine.2), 5);
+        // The attribute that was there stays.
+        assert_eq!(attribute(&machine.1, 0, 0), 0x07);
+    }
+
+    #[test]
+    fn a_carriage_return_and_a_line_feed_start_a_new_line() {
+        let mut machine = set_up();
+
+        type_out(&mut machine, "one\r\ntwo");
+
+        assert_eq!(text(&machine.1, 0), "one");
+        assert_eq!(text(&machine.1, 1), "two");
+        assert_eq!(machine.1.read_u16(0x00450), 0x0103);
+    }
+
+    #[test]
+    fn a_line_feed_alone_goes_straight_down() {
+        let mut machine = set_up();
+
+        type_out(&mut machine, "ab\ncd");
+
+        assert_eq!(text(&machine.1, 0), "ab");
+        assert_eq!(text(&machine.1, 1), "  cd");
+    }
+
+    #[test]
+    fn a_backspace_moves_back_without_erasing_and_stops_at_the_left_edge() {
+        let mut machine = set_up();
+
+        type_out(&mut machine, "ab\x08");
+        assert_eq!(text(&machine.1, 0), "ab");
+        assert_eq!(machine.1.read_u16(0x00450), 0x0001);
+
+        type_out(&mut machine, "\x08\x08\x08");
+        assert_eq!(machine.1.read_u16(0x00450), 0x0000);
+    }
+
+    #[test]
+    fn a_bell_prints_nothing_and_moves_nothing() {
+        let mut machine = set_up();
+        type_out(&mut machine, "a");
+        let before = machine.clone();
+
+        type_out(&mut machine, "\x07");
+
+        assert_eq!(machine.1, before.1);
+        assert_eq!(machine.2, before.2);
+    }
+
+    #[test]
+    fn typing_past_the_right_edge_wraps_to_the_next_row() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0200, 0x0000, 0, 0x034E);
+
+        type_out(&mut machine, "abc");
+
+        assert_eq!(character(&machine.1, 3, 78), b'a');
+        assert_eq!(character(&machine.1, 3, 79), b'b');
+        assert_eq!(character(&machine.1, 4, 0), b'c');
+        assert_eq!(machine.1.read_u16(0x00450), 0x0401);
+    }
+
+    #[test]
+    fn a_line_feed_on_the_last_row_scrolls_the_screen() {
+        let mut machine = set_up();
+        type_out(&mut machine, "top");
+        call(&mut machine, 0x0200, 0x0000, 0, 0x0100);
+        type_out(&mut machine, "second");
+        call(&mut machine, 0x0200, 0x0000, 0, 0x1800);
+        type_out(&mut machine, "last");
+
+        type_out(&mut machine, "\r\n");
+
+        assert_eq!(text(&machine.1, 0), "second");
+        assert_eq!(text(&machine.1, 23), "last");
+        assert_eq!(text(&machine.1, 24), "");
+        assert_eq!(machine.1.read_u16(0x00450), 0x1800);
+    }
+
+    #[test]
+    fn typing_into_the_last_place_on_the_screen_scrolls_it() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0200, 0x0000, 0, 0x184F);
+
+        type_out(&mut machine, "x");
+
+        assert_eq!(character(&machine.1, 23, 79), b'x');
+        assert_eq!(text(&machine.1, 24), "");
+        assert_eq!(machine.1.read_u16(0x00450), 0x1800);
+    }
+
+    #[test]
+    fn the_row_a_scroll_brings_in_takes_the_attribute_under_the_cursor() {
+        let mut machine = set_up();
+        // A blue bottom row, as a program with a colored screen has.
+        call(&mut machine, 0x0600, 0x1F00, 0x1800, 0x184F);
+        call(&mut machine, 0x0200, 0x0000, 0, 0x1800);
+
+        type_out(&mut machine, "\n");
+
+        assert_eq!(attribute(&machine.1, 23, 0), 0x1F);
+        assert_eq!(machine.1.read_u16(cell(0, 24, 0)), 0x1F20);
+        assert_eq!(machine.1.read_u16(cell(0, 24, 79)), 0x1F20);
+    }
+
+    #[test]
+    fn typing_goes_to_the_page_being_shown() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0501, 0, 0, 0);
+
+        // Whatever BH says.
+        call(&mut machine, 0x0E41, 0x0500, 0, 0);
+
+        assert_eq!(machine.1.read_u8(cell(1, 0, 0)), b'A');
+        assert_eq!(machine.1.read_u16(0x00452), 0x0001);
+        assert_eq!(machine.1.read_u8(cell(5, 0, 0)), b' ');
+    }
+
+    /// Calls the write string function on a string placed in memory at
+    /// 2000:0010.
+    fn write(machine: &mut (Cpu, Memory, Ports), mode: u8, bx: u16, at: u16, string: &[u8]) {
+        machine.1.load(0x20010, string);
+        machine.0.regs.set_seg(SegReg::ES, 0x2000);
+        machine.0.regs.set16(Reg16::BP, 0x0010);
+        let length = if mode & 0x02 != 0 {
+            string.len() / 2
+        } else {
+            string.len()
+        };
+        call(machine, 0x1300 | u16::from(mode), bx, length as u16, at);
+    }
+
+    #[test]
+    fn function_13_writes_a_string_in_one_attribute() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0200, 0x0000, 0, 0x0A0A);
+
+        write(&mut machine, 0x00, 0x001E, 0x0205, b"Hello");
+
+        assert_eq!(text(&machine.1, 2), "     Hello");
+        assert_eq!(attribute(&machine.1, 2, 5), 0x1E);
+        assert_eq!(attribute(&machine.1, 2, 9), 0x1E);
+        assert_eq!(attribute(&machine.1, 2, 10), 0x07);
+        // The cursor is back where it was.
+        assert_eq!(machine.1.read_u16(0x00450), 0x0A0A);
+        assert_eq!(cursor_on_screen(&mut machine.2), 10 * 80 + 10);
+    }
+
+    #[test]
+    fn function_13_can_leave_the_cursor_after_the_string() {
+        let mut machine = set_up();
+
+        write(&mut machine, 0x01, 0x001E, 0x0205, b"Hello");
+
+        assert_eq!(machine.1.read_u16(0x00450), 0x020A);
+    }
+
+    #[test]
+    fn function_13_can_take_an_attribute_with_each_character() {
+        let mut machine = set_up();
+
+        write(&mut machine, 0x03, 0x00FF, 0x0000, b"H\x1Ei\x2F");
+
+        assert_eq!(machine.1.read_u16(cell(0, 0, 0)), 0x1E48);
+        assert_eq!(machine.1.read_u16(cell(0, 0, 1)), 0x2F69);
+        assert_eq!(machine.1.read_u16(0x00450), 0x0002);
+    }
+
+    #[test]
+    fn a_string_obeys_carriage_returns_and_line_feeds() {
+        let mut machine = set_up();
+
+        write(&mut machine, 0x01, 0x0007, 0x0000, b"one\r\ntwo");
+
+        assert_eq!(text(&machine.1, 0), "one");
+        assert_eq!(text(&machine.1, 1), "two");
+    }
+
+    #[test]
+    fn a_string_can_go_to_a_page_that_is_not_showing() {
+        let mut machine = set_up();
+
+        write(&mut machine, 0x01, 0x021E, 0x0100, b"Hi");
+
+        assert_eq!(machine.1.read_u16(cell(2, 1, 0)), 0x1E48);
+        assert_eq!(machine.1.read_u16(0x00454), 0x0102);
+        // The cursor on the screen belongs to the first page still.
+        assert_eq!(cursor_on_screen(&mut machine.2), 0);
     }
 }
