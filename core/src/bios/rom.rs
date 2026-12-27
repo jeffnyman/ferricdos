@@ -40,7 +40,9 @@ pub(super) const POWER_ON: u16 = 0xE05B;
 const NON_MASKABLE: u16 = 0xE2C3;
 
 /// The routine for interrupt 19h, which starts an operating system.
-const BOOTSTRAP: u16 = 0xE6F2;
+/// It begins with an entry point, where an operating system that is
+/// built into the emulator takes over.
+pub(super) const BOOTSTRAP: u16 = 0xE6F2;
 
 /// The routine for interrupt 16h, which gives programs the keys that
 /// were typed. It begins by enabling interrupts.
@@ -123,9 +125,11 @@ pub(crate) fn install(mem: &mut Memory) {
 
     put(mem, NON_MASKABLE, &[IRET]);
 
-    // There is nothing to start yet, so starting an operating system
-    // means waiting.
-    put(mem, BOOTSTRAP, &jump_near(BOOTSTRAP, IDLE));
+    // The entry point, where DOS takes over if the machine has it. If
+    // it does not, there is nothing to start, and starting an
+    // operating system means waiting.
+    put(mem, BOOTSTRAP, &[NOP]);
+    put(mem, BOOTSTRAP + 1, &jump_near(BOOTSTRAP + 1, IDLE));
 
     // Services that are done when the Rust code is: the entry point,
     // then a return.
@@ -267,13 +271,15 @@ mod tests {
     }
 
     #[test]
-    fn the_bootstrap_routine_jumps_to_the_idle_loop() {
+    fn the_bootstrap_routine_is_an_entry_point_and_a_jump_to_the_idle_loop() {
         let mem = rom();
 
-        // From E6F2 the jump ends at E6F5, and E000 is 06F5h below that.
-        assert_eq!(byte(&mem, 0xE6F2), 0xE9);
-        assert_eq!(byte(&mem, 0xE6F3), 0x0B);
-        assert_eq!(byte(&mem, 0xE6F4), 0xF9);
+        // The entry point, then a jump. From E6F3 the jump ends at
+        // E6F6, and E000 is 06F6h below that.
+        assert_eq!(byte(&mem, 0xE6F2), 0x90);
+        assert_eq!(byte(&mem, 0xE6F3), 0xE9);
+        assert_eq!(byte(&mem, 0xE6F4), 0x0A);
+        assert_eq!(byte(&mem, 0xE6F5), 0xF9);
         // The idle loop: STI / HLT / JMP back to the STI.
         let idle: Vec<u8> = (0..4).map(|i| byte(&mem, 0xE000 + i)).collect();
         assert_eq!(idle, [0xFB, 0xF4, 0xEB, 0xFC]);

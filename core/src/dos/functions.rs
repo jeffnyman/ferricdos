@@ -1,0 +1,363 @@
+//! Interrupt 21h: the functions DOS offers a program.
+//!
+//! Nearly everything a program asks of DOS goes through this one
+//! interrupt, with a function number in `AH`. The functions here are
+//! built from their descriptions in Ralf Brown's Interrupt List.
+//!
+//! The functions DOS 2 added, and every one since, report failure the
+//! same way: the carry flag set and an error code in `AX`. Success is
+//! the carry flag clear. The older functions inherited from CP/M each
+//! have their own convention, usually a value in `AL`.
+//!
+//! What is here so far is what a program needs to start, look around
+//! and end:
+//!
+//! ```text
+//! 00h  end the program
+//! 25h  set an interrupt vector
+//! 30h  get the DOS version
+//! 35h  get an interrupt vector
+//! 48h  allocate memory
+//! 49h  free memory
+//! 4Ah  resize a block of memory
+//! 4Ch  end the program with a return code
+//! 50h  set the current PSP
+//! 51h  get the current PSP
+//! 62h  get the current PSP
+//! ```
+//!
+//! Any other function fails with the carry flag set and the "invalid
+//! function" code in `AX`. A real DOS answers a function it does not
+//! have with zero in `AL`. I chose the error because most of what is
+//! missing are functions a real DOS does have, and a program told
+//! plainly that one failed has a chance of coping.
+
+use super::{Dos, arena, program, rom};
+use crate::bios::set_returned_flags;
+use crate::cpu::{Cpu, Flags, Reg8, Reg16, SegReg};
+use crate::host::DosError;
+use crate::memory::{Memory, physical_address};
+
+/// The version of DOS this says it is: 5.0.
+const VERSION_MAJOR: u8 = 5;
+const VERSION_MINOR: u8 = 0;
+
+/// Who made this DOS, as function 30h reports it. FFh is the number
+/// Microsoft's own releases use, and the one a program is least likely
+/// to treat specially.
+const MANUFACTURER: u8 = 0xFF;
+
+/// Runs the function a program asked for.
+pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory) {
+    // DOS notes where the program's stack was on the way in, for
+    // getting back to a program that has started another.
+    if let Some(psp) = dos.current_psp {
+        let stack = physical_address(psp, program::PSP_STACK);
+        mem.write_u16(stack, cpu.regs.get16(Reg16::SP));
+        mem.write_u16(stack + 2, cpu.regs.seg(SegReg::SS));
+    }
+
+    let result = match cpu.regs.get8(Reg8::AH) {
+        0x00 => {
+            dos.end_program(cpu, mem, 0);
+            return;
+        }
+        0x4C => {
+            let code = cpu.regs.get8(Reg8::AL);
+            dos.end_program(cpu, mem, code);
+            return;
+        }
+        // These three have no way to fail and leave the flags alone.
+        0x25 => return set_vector(cpu, mem),
+        0x30 => return version(cpu),
+        0x35 => return get_vector(cpu, mem),
+        0x48 => allocate(dos, cpu, mem),
+        0x49 => arena::free(mem, cpu.regs.seg(SegReg::ES)),
+        0x4A => resize(cpu, mem),
+        0x50 => {
+            let psp = cpu.regs.get16(Reg16::BX);
+            dos.current_psp = (psp != 0).then_some(psp);
+            return;
+        }
+        0x51 | 0x62 => {
+            cpu.regs.set16(Reg16::BX, dos.current_psp.unwrap_or(0));
+            return;
+        }
+        _ => Err(DosError::InvalidFunction),
+    };
+
+    if let Err(error) = result {
+        cpu.regs.set16(Reg16::AX, error.code());
+    }
+    set_returned_flags(cpu, mem, Flags::CF, result.is_err());
+}
+
+/// Function 25h: points interrupt `AL` at `DS:DX`.
+fn set_vector(cpu: &Cpu, mem: &mut Memory) {
+    rom::set_vector(
+        mem,
+        cpu.regs.get8(Reg8::AL),
+        cpu.regs.seg(SegReg::DS),
+        cpu.regs.get16(Reg16::DX),
+    );
+}
+
+/// Function 35h: returns where interrupt `AL` points in `ES:BX`.
+fn get_vector(cpu: &mut Cpu, mem: &Memory) {
+    let (segment, offset) = rom::vector(mem, cpu.regs.get8(Reg8::AL));
+    cpu.regs.set_seg(SegReg::ES, segment);
+    cpu.regs.set16(Reg16::BX, offset);
+}
+
+/// Function 30h: returns the version in `AL` and `AH`, major first,
+/// and who made this DOS in `BH`. The serial number in `BL` and `CX`
+/// is zero.
+///
+/// From DOS 5 a program can put 1 in `AL` to ask for a flag byte in
+/// `BH` instead, saying whether DOS is in ROM or in the high memory
+/// area. It is in neither.
+fn version(cpu: &mut Cpu) {
+    let wants_flags = cpu.regs.get8(Reg8::AL) == 0x01;
+    cpu.regs.set8(Reg8::AL, VERSION_MAJOR);
+    cpu.regs.set8(Reg8::AH, VERSION_MINOR);
+    cpu.regs
+        .set8(Reg8::BH, if wants_flags { 0 } else { MANUFACTURER });
+    cpu.regs.set8(Reg8::BL, 0);
+    cpu.regs.set16(Reg16::CX, 0);
+}
+
+/// Function 48h: allocates `BX` paragraphs and returns the segment in
+/// `AX`. On failure `BX` is the size of the largest block there is.
+fn allocate(dos: &Dos, cpu: &mut Cpu, mem: &mut Memory) -> Result<(), DosError> {
+    let owner = dos.current_psp.unwrap_or(arena::DOS);
+    match arena::allocate(mem, cpu.regs.get16(Reg16::BX), owner) {
+        Ok(segment) => {
+            cpu.regs.set16(Reg16::AX, segment);
+            Ok(())
+        }
+        Err(shortage) => {
+            cpu.regs.set16(Reg16::BX, shortage.largest);
+            Err(shortage.error)
+        }
+    }
+}
+
+/// Function 4Ah: makes the block at segment `ES` `BX` paragraphs long.
+/// On failure `BX` is the largest the block can be.
+fn resize(cpu: &mut Cpu, mem: &mut Memory) -> Result<(), DosError> {
+    let segment = cpu.regs.seg(SegReg::ES);
+    arena::resize(mem, segment, cpu.regs.get16(Reg16::BX)).map_err(|shortage| {
+        cpu.regs.set16(Reg16::BX, shortage.largest);
+        shortage.error
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::CpuModel;
+
+    /// Where the tests' program has its stack when it calls DOS.
+    const STACK: u16 = 0x8000;
+
+    /// DOS with a small program loaded, and the processor as the
+    /// program's `INT 21h` leaves it: the return address and `flags`
+    /// on the program's stack.
+    fn in_call(flags: Flags) -> (Dos, Cpu, Memory, u16) {
+        let mut cpu = Cpu::new(CpuModel::Intel8088);
+        let mut mem = Memory::new();
+        let mut dos = Dos::default();
+        dos.boot(&mut cpu, &mut mem);
+        let image = program::Program {
+            path: "C:\\TEST.COM".into(),
+            name: "TEST".into(),
+            image: vec![0x90],
+            tail: Vec::new(),
+        };
+        let psp = program::load(&mut cpu, &mut mem, &image, None).unwrap();
+        dos.current_psp = Some(psp);
+
+        cpu.regs.set16(Reg16::SP, STACK);
+        mem.write_u16(physical_address(psp, STACK), 0x0102);
+        mem.write_u16(physical_address(psp, STACK + 2), psp);
+        mem.write_u16(physical_address(psp, STACK + 4), flags.image());
+        (dos, cpu, mem, psp)
+    }
+
+    /// The flags the program gets back.
+    fn returned(cpu: &Cpu, mem: &Memory) -> Flags {
+        let saved = physical_address(cpu.regs.seg(SegReg::SS), STACK + 4);
+        Flags::from_image(mem.read_u16(saved))
+    }
+
+    fn function(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ah: u8) {
+        cpu.regs.set8(Reg8::AH, ah);
+        call(dos, cpu, mem);
+    }
+
+    #[test]
+    fn dos_says_it_is_version_five() {
+        let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
+        cpu.regs.set16(Reg16::CX, 0x1234);
+        cpu.regs.set8(Reg8::AL, 0x00);
+        function(&mut dos, &mut cpu, &mut mem, 0x30);
+        assert_eq!(cpu.regs.get8(Reg8::AL), 5);
+        assert_eq!(cpu.regs.get8(Reg8::AH), 0);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0xFF00);
+        assert_eq!(cpu.regs.get16(Reg16::CX), 0);
+    }
+
+    #[test]
+    fn asked_for_its_flags_dos_says_it_is_not_in_rom_or_high_memory() {
+        let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
+        cpu.regs.set8(Reg8::AL, 0x01);
+        function(&mut dos, &mut cpu, &mut mem, 0x30);
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0005);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0000);
+    }
+
+    #[test]
+    fn a_program_can_set_a_vector_and_read_it_back() {
+        let (mut dos, mut cpu, mut mem, psp) = in_call(Flags::CF);
+        cpu.regs.set8(Reg8::AL, 0x60);
+        cpu.regs.set16(Reg16::DX, 0x0180);
+        function(&mut dos, &mut cpu, &mut mem, 0x25);
+        assert_eq!(rom::vector(&mem, 0x60), (psp, 0x0180));
+
+        cpu.regs.set_seg(SegReg::ES, 0);
+        cpu.regs.set16(Reg16::BX, 0);
+        cpu.regs.set8(Reg8::AL, 0x60);
+        function(&mut dos, &mut cpu, &mut mem, 0x35);
+        assert_eq!(cpu.regs.seg(SegReg::ES), psp);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0180);
+        // Neither touches the flags the program gets back.
+        assert_eq!(returned(&cpu, &mem), Flags::CF);
+    }
+
+    #[test]
+    fn a_program_can_ask_which_psp_is_current_and_change_it() {
+        let (mut dos, mut cpu, mut mem, psp) = in_call(Flags::empty());
+        function(&mut dos, &mut cpu, &mut mem, 0x51);
+        assert_eq!(cpu.regs.get16(Reg16::BX), psp);
+        cpu.regs.set16(Reg16::BX, 0);
+        function(&mut dos, &mut cpu, &mut mem, 0x62);
+        assert_eq!(cpu.regs.get16(Reg16::BX), psp);
+
+        cpu.regs.set16(Reg16::BX, 0x0777);
+        function(&mut dos, &mut cpu, &mut mem, 0x50);
+        assert_eq!(dos.current_psp, Some(0x0777));
+        cpu.regs.set16(Reg16::BX, 0);
+        function(&mut dos, &mut cpu, &mut mem, 0x51);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0777);
+    }
+
+    #[test]
+    fn a_call_notes_where_the_programs_stack_was() {
+        let (mut dos, mut cpu, mut mem, psp) = in_call(Flags::empty());
+        function(&mut dos, &mut cpu, &mut mem, 0x30);
+        assert_eq!(mem.read_u16(physical_address(psp, 0x2E)), STACK);
+        assert_eq!(mem.read_u16(physical_address(psp, 0x30)), psp);
+    }
+
+    #[test]
+    fn a_program_that_gives_memory_back_can_ask_for_some() {
+        let (mut dos, mut cpu, mut mem, psp) = in_call(Flags::CF);
+        // Shrink the program to 64 KB.
+        cpu.regs.set_seg(SegReg::ES, psp);
+        cpu.regs.set16(Reg16::BX, 0x1000);
+        function(&mut dos, &mut cpu, &mut mem, 0x4A);
+        assert!(!returned(&cpu, &mem).contains(Flags::CF));
+
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        function(&mut dos, &mut cpu, &mut mem, 0x48);
+        assert!(!returned(&cpu, &mem).contains(Flags::CF));
+        let block = cpu.regs.get16(Reg16::AX);
+        assert_eq!(block, psp + 0x1001);
+        // The new block is the program's.
+        let chain = arena::blocks(&mem).unwrap();
+        assert_eq!(
+            (chain[2].segment(), chain[2].owner, chain[2].size),
+            (block, psp, 0x10)
+        );
+
+        cpu.regs.set_seg(SegReg::ES, block);
+        function(&mut dos, &mut cpu, &mut mem, 0x49);
+        assert!(!returned(&cpu, &mem).contains(Flags::CF));
+        assert_eq!(arena::largest_free(&mut mem), Ok(0xA000 - psp - 0x1001));
+    }
+
+    #[test]
+    fn asking_for_memory_when_there_is_none_says_how_much_there_is() {
+        let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
+        // The program has all of memory, as a .COM program does.
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        function(&mut dos, &mut cpu, &mut mem, 0x48);
+        assert!(returned(&cpu, &mem).contains(Flags::CF));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0008);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0x0000);
+    }
+
+    #[test]
+    fn a_block_that_cannot_grow_says_how_large_it_can_be() {
+        let (mut dos, mut cpu, mut mem, psp) = in_call(Flags::empty());
+        cpu.regs.set_seg(SegReg::ES, psp);
+        cpu.regs.set16(Reg16::BX, 0xF000);
+        function(&mut dos, &mut cpu, &mut mem, 0x4A);
+        assert!(returned(&cpu, &mem).contains(Flags::CF));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0008);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0xA000 - psp);
+    }
+
+    #[test]
+    fn freeing_or_resizing_what_is_not_a_block_fails() {
+        let (mut dos, mut cpu, mut mem, psp) = in_call(Flags::empty());
+        cpu.regs.set_seg(SegReg::ES, psp + 5);
+        function(&mut dos, &mut cpu, &mut mem, 0x49);
+        assert!(returned(&cpu, &mem).contains(Flags::CF));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0009);
+
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        function(&mut dos, &mut cpu, &mut mem, 0x4A);
+        assert!(returned(&cpu, &mem).contains(Flags::CF));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0009);
+    }
+
+    #[test]
+    fn a_damaged_chain_of_blocks_is_reported() {
+        let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
+        mem.write_u8(0x01000, 0x00);
+        cpu.regs.set16(Reg16::BX, 0x0010);
+        function(&mut dos, &mut cpu, &mut mem, 0x48);
+        assert!(returned(&cpu, &mem).contains(Flags::CF));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0007);
+    }
+
+    #[test]
+    fn a_function_that_is_not_there_fails_as_invalid() {
+        let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
+        function(&mut dos, &mut cpu, &mut mem, 0xF0);
+        assert!(returned(&cpu, &mem).contains(Flags::CF));
+        assert_eq!(cpu.regs.get16(Reg16::AX), 0x0001);
+    }
+
+    #[test]
+    fn function_4ch_ends_the_program_with_its_return_code() {
+        let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
+        cpu.regs.set8(Reg8::AL, 0x2A);
+        function(&mut dos, &mut cpu, &mut mem, 0x4C);
+        assert_eq!(dos.exit_code, Some(0x2A));
+        assert_eq!(dos.current_psp, None);
+        assert_eq!(cpu.regs.seg(SegReg::CS), 0xF000);
+        assert_eq!(cpu.ip, 0xD000);
+        assert_eq!(arena::largest_free(&mut mem), Ok(0x9EFF));
+    }
+
+    #[test]
+    fn function_00h_ends_the_program_with_a_return_code_of_zero() {
+        let (mut dos, mut cpu, mut mem, _) = in_call(Flags::empty());
+        cpu.regs.set8(Reg8::AL, 0x2A);
+        function(&mut dos, &mut cpu, &mut mem, 0x00);
+        assert_eq!(dos.exit_code, Some(0));
+        assert_eq!(dos.current_psp, None);
+    }
+}

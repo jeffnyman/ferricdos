@@ -15,6 +15,7 @@ pub mod ppi;
 pub mod vga;
 
 mod bios;
+mod dos;
 mod emulator;
 
 pub use emulator::{Config, Emulator, Firmware};
