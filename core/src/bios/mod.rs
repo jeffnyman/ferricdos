@@ -29,6 +29,8 @@
 //! where programs expect to find it.
 
 mod data_area;
+mod keyboard;
+mod keys;
 mod post;
 mod rom;
 mod system;
@@ -45,6 +47,10 @@ use crate::memory::{Memory, physical_address};
 pub(crate) enum Service {
     /// Setting the machine up after power-on or a reset.
     PowerOn,
+    /// Interrupt 9: taking a byte from the keyboard.
+    KeyPressed,
+    /// Interrupt 16h: giving a program the keys that were typed.
+    Keyboard,
     /// Interrupt 11h: what equipment the machine has.
     Equipment,
     /// Interrupt 12h: how much memory the machine has.
@@ -62,6 +68,8 @@ pub(crate) enum Service {
 pub(crate) fn service_at(offset: u16) -> Option<Service> {
     match offset {
         rom::POWER_ON => Some(Service::PowerOn),
+        rom::KEY_PRESSED => Some(Service::KeyPressed),
+        rom::KEYBOARD_SERVICE => Some(Service::Keyboard),
         rom::EQUIPMENT => Some(Service::Equipment),
         rom::MEMORY_SIZE => Some(Service::MemorySize),
         rom::SYSTEM_SERVICES => Some(Service::SystemServices),
@@ -73,10 +81,16 @@ pub(crate) fn service_at(offset: u16) -> Option<Service> {
 
 /// Runs a service against the machine.
 ///
-/// The caller moves the processor past the entry point afterward.
+/// The caller has already moved the processor past the entry point, so
+/// that it carries on with the code after it. A service that wants the
+/// processor to go somewhere else first is free to send it there.
+/// Raising an interrupt of its own is one way, and the return from
+/// that leads back to the code after the entry point.
 pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     match service {
         Service::PowerOn => post::power_on(cpu, mem, ports),
+        Service::KeyPressed => keyboard::key_pressed(cpu, mem, ports),
+        Service::Keyboard => keyboard::keyboard_service(cpu, mem),
         Service::Equipment => system::equipment(cpu, mem),
         Service::MemorySize => system::memory_size(cpu, mem),
         Service::SystemServices => system::system_services(cpu, mem),
