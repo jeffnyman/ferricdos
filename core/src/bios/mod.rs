@@ -161,6 +161,35 @@ pub(crate) mod console {
     }
 }
 
+/// The time of day, for DOS.
+///
+/// A real DOS reads and sets the BIOS's count of ticks through
+/// interrupt 1Ah. As with the console, DOS here calls the code behind
+/// that interrupt directly.
+pub(crate) mod clock {
+    use super::timer;
+    use crate::memory::Memory;
+
+    /// How many ticks the BIOS counts in a day.
+    pub(crate) const TICKS_PER_DAY: u32 = timer::TICKS_PER_DAY;
+
+    /// How many ticks have been counted since midnight.
+    pub(crate) fn ticks(mem: &Memory) -> u32 {
+        timer::tick_count(mem)
+    }
+
+    /// Sets the count of ticks since midnight.
+    pub(crate) fn set_ticks(mem: &mut Memory, count: u32) {
+        timer::set_tick_count(mem, count);
+    }
+
+    /// Whether the count has passed midnight and started over since
+    /// this was last asked.
+    pub(crate) fn take_midnight(mem: &mut Memory) -> bool {
+        timer::take_midnight(mem)
+    }
+}
+
 /// Sets or clears flags as the caller of a service will see them.
 ///
 /// A service is reached by an interrupt, which saved the caller's

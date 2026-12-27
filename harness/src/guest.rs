@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 
-use ferricdos::host::{Access, DosError, DosPath, Host, MemoryDrive};
+use ferricdos::host::{Access, DateTime, DosError, DosPath, FixedClock, Host, MemoryDrive};
 use ferricdos::{Config, Emulator};
 
 /// How many frames a program gets before the test gives up on it:
@@ -53,13 +53,23 @@ impl Guest {
     ///
     /// Panics if a path is not one DOS could hold.
     pub fn new(files: &[(&str, &[u8])]) -> Guest {
+        Guest::at(DateTime::EARLIEST, files)
+    }
+
+    /// Builds the same machine, switched on at a date and time of the
+    /// test's choosing. Without one, it is the first moment of 1980.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a path is not one DOS could hold.
+    pub fn at(now: DateTime, files: &[(&str, &[u8])]) -> Guest {
         let mut drive = MemoryDrive::new();
         for (path, contents) in files {
             drive
                 .insert(path, contents)
                 .unwrap_or_else(|error| panic!("cannot put {path} on the drive: {error}"));
         }
-        let mut host = Host::default();
+        let mut host = Host::new(Box::new(FixedClock(now)));
         host.mount('C', Box::new(drive))
             .expect("C is a drive letter");
         let mut guest = Guest {
@@ -183,6 +193,14 @@ impl Guest {
         drive.close(file);
         contents.truncate(read.ok()?);
         Some(contents)
+    }
+
+    /// The date and time on a file or directory on drive C, or `None`
+    /// if it is not there.
+    pub fn modified(&mut self, path: &str) -> Option<DateTime> {
+        let path = DosPath::parse(path).ok()?;
+        let drive = self.emu.host_mut().drive('C')?;
+        Some(drive.entry(&path).ok()?.modified)
     }
 
     /// The machine itself, for a test that wants to look closer.
