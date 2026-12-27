@@ -10,6 +10,7 @@
 //! IBM's Technical Reference for the Personal Computer.
 
 use crate::keyboard::Keyboard;
+use crate::memory::Memory;
 use crate::pic::Pic;
 use crate::pit::Pit;
 use crate::ppi::Ppi;
@@ -166,6 +167,21 @@ impl Ports {
         }
         self.pic
             .set_line(KEYBOARD_REQUEST_LINE, self.ppi.interrupt_request());
+    }
+
+    /// How many frames the video adapter has finished since power-on.
+    pub(crate) fn frames(&self) -> u64 {
+        self.vga.frames()
+    }
+
+    /// Has the video adapter draw its picture from what is in memory.
+    pub(crate) fn draw_frame(&mut self, mem: &Memory) {
+        self.vga.render(mem);
+    }
+
+    /// The picture the video adapter last drew.
+    pub(crate) fn framebuffer(&self) -> &[u32] {
+        self.vga.framebuffer()
     }
 
     /// Reports that a key went down or came up. See
