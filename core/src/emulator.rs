@@ -1215,4 +1215,54 @@ mod tests {
         assert_eq!(first.cycles(), second.cycles());
         assert_eq!(first.framebuffer(), second.framebuffer());
     }
+
+    #[test]
+    fn a_machine_with_the_bios_starts_with_a_blank_screen_and_a_cursor() {
+        let mut emu = started();
+
+        emu.step_frame().unwrap();
+
+        let picture = emu.framebuffer();
+        // The cursor: lines 13 and 14 of the first cell, in gray.
+        assert_eq!(picture[12 * 720], 0xFF00_0000);
+        assert_eq!(picture[13 * 720], 0xFFAA_AAAA);
+        assert_eq!(picture[14 * 720 + 8], 0xFFAA_AAAA);
+        assert_eq!(picture[15 * 720], 0xFF00_0000);
+        // And nothing else.
+        let lit = picture.iter().filter(|&&dot| dot != 0xFF00_0000).count();
+        assert_eq!(lit, 18);
+    }
+
+    #[test]
+    fn a_program_can_print_through_interrupt_10h() {
+        let mut emu = started();
+        run_from_ram(
+            &mut emu,
+            &[
+                0xB4, 0x0E, // MOV AH, 0Eh
+                0xB0, 0xDB, // MOV AL, DBh   ; a solid block
+                0xCD, 0x10, // INT 10h
+                0xB0, 0x48, // MOV AL, 'H'
+                0xCD, 0x10, // INT 10h
+                0xF4, // HLT
+            ],
+        );
+
+        emu.step_frame().unwrap();
+
+        assert_eq!(emu.mem().read_u16(0xB8000), 0x07DB);
+        assert_eq!(emu.mem().read_u16(0xB8002), 0x0748);
+
+        let picture = emu.framebuffer();
+        // The block fills its cell, ninth dot included.
+        assert_eq!(picture[0], 0xFFAA_AAAA);
+        assert_eq!(picture[15 * 720 + 8], 0xFFAA_AAAA);
+        // The H has its two uprights and nothing on its top line.
+        assert_eq!(picture[9], 0xFF00_0000);
+        assert_eq!(picture[5 * 720 + 9 + 1], 0xFFAA_AAAA);
+        assert_eq!(picture[5 * 720 + 9 + 5], 0xFFAA_AAAA);
+        // The cursor has moved on to the third cell.
+        assert_eq!(picture[13 * 720 + 18], 0xFFAA_AAAA);
+        assert_eq!(picture[13 * 720 + 9], 0xFF00_0000);
+    }
 }
