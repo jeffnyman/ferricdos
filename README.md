@@ -35,13 +35,14 @@ On top of that there is the start of a DOS. It can load a `.COM` program
 from a drive, hand it a command line and memory, and take the machine back
 when the program ends. The program can print, read keys, and read a line
 of typing through DOS, and Ctrl-C stops it. It can open, create, read,
-write, rename, and delete files on its drives. A drive is either a
-directory on the host or a set of files held in memory.
+write, rename, and delete files on its drives, make and list
+directories, and ask the date and time. A drive is either a directory on
+the host or a set of files held in memory. The clock is set once from a
+time the frontend supplies and then keeps the machine's own time.
 
-What it cannot do yet is run a program you would recognize. A program has
-no way to list a directory, change to another one, or ask the time, and
-only `.COM` programs load. Directories and the clock come next, and
-`.EXE` programs after them.
+What it cannot do yet is run a program you would recognize, because only
+`.COM` programs load, and nearly everything worth running is an `.EXE`.
+Those come next, along with a program starting another.
 
 ## A clean-room implementation
 
