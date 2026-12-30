@@ -1225,3 +1225,20 @@ fn a_program_asks_the_driver_where_the_cursor_is() {
     assert_eq!(code, Some(b'3'));
     assert!(guest.screen().is_empty());
 }
+
+// --- Interrupts nobody answers ---------------------------------------------
+
+#[test]
+fn a_program_that_asks_for_a_mouse_is_told_there_is_none() {
+    // The way to ask is to call the mouse driver with zero in AX. A
+    // driver answers with FFFFh. With no driver, the call comes back
+    // with AX as it was.
+    let (_, code) = run(&[
+        0xB8, 0x00, 0x00, // MOV AX, 0
+        0xCD, 0x33, //       INT 33h
+        0x04, 0x07, //       ADD AL, 7       ; 7 if nothing answered
+        0xB4, 0x4C, //       MOV AH, 4Ch
+        0xCD, 0x21, //       INT 21h
+    ]);
+    assert_eq!(code, Some(7));
+}

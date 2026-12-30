@@ -24,6 +24,10 @@ use crate::keys::Step;
 use crate::screen;
 use crate::trace::Tracer;
 
+/// Where the table of interrupt vectors ends: 256 of them, four bytes
+/// each, from the bottom of memory.
+const VECTORS_END: u32 = 0x400;
+
 /// How a run is to go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -60,6 +64,10 @@ pub enum Outcome {
     /// The processor halted with interrupts off, which nothing wakes
     /// it from.
     Halted,
+    /// The processor went to execute the table of interrupt vectors
+    /// at the bottom of memory, which is not code. Something sent it
+    /// through a pointer that was zero.
+    Lost,
 }
 
 /// The processor's registers at one moment.
@@ -227,6 +235,10 @@ fn frame(emu: &mut Emulator, tracer: &mut Tracer) -> Option<Outcome> {
         if emu.cpu().is_halted() && !emu.cpu().flags.contains(Flags::IF) {
             return Some(Outcome::Halted);
         }
+        let at = physical_address(emu.cpu().regs.seg(SegReg::CS), emu.cpu().ip);
+        if at < VECTORS_END {
+            return Some(Outcome::Lost);
+        }
         if let Err(error) = tracer.step(emu) {
             return Some(Outcome::Stopped(error));
         }
@@ -301,9 +313,22 @@ impl fmt::Display for Report {
                 f,
                 "{program} halted the processor with interrupts off at {place} after {frames} frames."
             )?,
+            Outcome::Lost => writeln!(
+                f,
+                "{program} sent the processor into the interrupt vectors at {place} after {frames} frames."
+            )?,
         }
         if !matches!(self.outcome, Outcome::Ended(_)) {
             write!(f, "{}", self.registers)?;
+        }
+        if matches!(
+            self.outcome,
+            Outcome::Stopped(_) | Outcome::Halted | Outcome::Lost
+        ) {
+            writeln!(f, "\nThe last instructions before that:")?;
+            for instruction in self.tracer.trail() {
+                writeln!(f, "  {instruction}")?;
+            }
         }
 
         for snapshot in &self.snapshots {
@@ -444,6 +469,18 @@ mod tests {
         let report = run_with(&[0xFA, 0xF4], "", 700);
         assert_eq!(report.outcome, Outcome::Halted);
         assert!(report.frames < 700);
+    }
+
+    #[test]
+    fn a_processor_sent_into_the_interrupt_vectors_stops_the_run() {
+        // JMP 0000:0000, as a call through an empty pointer would.
+        let report = run_with(&[0xEA, 0x00, 0x00, 0x00, 0x00], "", 700);
+        assert_eq!(report.outcome, Outcome::Lost);
+        assert_eq!((report.registers.cs, report.registers.ip), (0, 0));
+        let text = report.to_string();
+        assert!(text.contains("into the interrupt vectors at 0000:0000"));
+        assert!(text.contains("The last instructions before that:"));
+        assert!(text.contains(":0100  EA 00 00 00 00"));
     }
 
     #[test]
