@@ -84,6 +84,32 @@ cargo test -p ferricdos-harness --test cpu_8088 -- --nocapture
 
 Without the download, that test reports that it was skipped and passes.
 
+## Running a DOS program
+
+There is no frontend yet, but the test harness can run a program from a
+directory on your computer and report what it did:
+
+```
+cargo run --release -p ferricdos-harness -- testdata/programs HELLO.COM
+```
+
+The directory becomes drive C. Anything after the program's name is its
+command line. The report says how the program ended, shows the text on the
+screen, and lists every software interrupt the program called, with the DOS
+functions that failed marked. That list is how I find out what a program
+needs that FerricDOS does not have yet.
+
+Keys can be typed at the program, and the screen looked at along the way:
+
+```
+cargo run --release -p ferricdos-harness -- \
+    --keys 'y{enter}{wait 70}{screen}{f1}{alt-x}' testdata/programs GAME.EXE
+```
+
+Run it with `--help` for the rest of the options. The `testdata` directory
+is ignored by git, which makes it a good place to keep programs that are
+not mine to share.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

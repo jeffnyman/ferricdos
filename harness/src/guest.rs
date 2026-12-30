@@ -16,25 +16,15 @@ use std::collections::VecDeque;
 use ferricdos::host::{Access, DateTime, DosError, DosPath, FixedClock, Host, MemoryDrive};
 use ferricdos::{Config, Emulator};
 
+use crate::keys::{self, KeyEvent};
+use crate::screen;
+
 /// How many frames a program gets before the test gives up on it:
 /// about ten seconds of the machine's time.
 const FRAME_LIMIT: u32 = 700;
 
-/// Where the text on the screen is kept: two bytes for each of 80
-/// columns by 25 rows, a character and then its color.
-const TEXT_MEMORY: u32 = 0xB8000;
-const COLUMNS: u32 = 80;
-const ROWS: u32 = 25;
-
-/// Scan codes of the keys that are held while another is struck.
-const CTRL: u8 = 0x1D;
-const LEFT_SHIFT: u8 = 0x2A;
-
 /// The scan code of F1, for tests that want a key with no character.
-pub const F1: u8 = 0x3B;
-
-/// One key going down or coming up: its scan code, and which.
-type KeyEvent = (u8, bool);
+pub use crate::keys::F1;
 
 /// A machine with DOS and a drive C, for running programs on.
 pub struct Guest {
@@ -86,16 +76,18 @@ impl Guest {
     /// Types text at the program that runs next, one character each
     /// frame from when it starts.
     ///
-    /// The text can hold letters, digits, spaces, and four control
-    /// characters: `\r` is Enter, `\x08` is Backspace, `\x1B` is Esc
-    /// and `\x03` is Ctrl-C.
+    /// The text can hold anything [`keys::keystroke`] knows the key
+    /// for: the characters on a US keyboard, and a few control
+    /// characters such as `\r` for Enter and `\x03` for Ctrl-C.
     ///
     /// # Panics
     ///
     /// Panics on a character it does not know the key for.
     pub fn type_text(&mut self, text: &str) {
         for character in text.chars() {
-            self.typing.push_back(keystroke(character));
+            let keys = keys::keystroke(character)
+                .unwrap_or_else(|| panic!("no key is known for {character:?}"));
+            self.typing.push_back(keys);
         }
     }
 
@@ -157,27 +149,16 @@ impl Guest {
     /// One row of the screen as text, counted from 0 at the top,
     /// without the blanks at its end.
     ///
-    /// Each character is the one with that number in Unicode, which is
-    /// the right character for the plain ASCII a test prints and not
-    /// for the line-drawing characters above 7Fh.
+    /// The PC's own characters, such as the pieces boxes are drawn
+    /// with, come back as the Unicode characters that look like them.
     pub fn row(&self, row: u32) -> String {
-        let text: String = (0..COLUMNS)
-            .map(|column| {
-                let cell = TEXT_MEMORY + (row * COLUMNS + column) * 2;
-                char::from(self.emu.mem().read_u8(cell))
-            })
-            .collect();
-        text.trim_end().to_string()
+        screen::row(self.emu.mem(), row)
     }
 
     /// The whole screen as text, down to the last row with anything on
     /// it.
     pub fn screen(&self) -> Vec<String> {
-        let mut rows: Vec<String> = (0..ROWS).map(|row| self.row(row)).collect();
-        while rows.last().is_some_and(String::is_empty) {
-            rows.pop();
-        }
-        rows
+        screen::rows(self.emu.mem())
     }
 
     /// What a file on drive C holds, or `None` if there is no such
@@ -206,51 +187,6 @@ impl Guest {
     /// The machine itself, for a test that wants to look closer.
     pub fn emulator(&self) -> &Emulator {
         &self.emu
-    }
-}
-
-/// The keys that go down and come up to type a character.
-fn keystroke(character: char) -> Vec<KeyEvent> {
-    /// The keys of each row of the keyboard, left to right, and the
-    /// scan code of the first.
-    const ROWS: [(&str, u8); 4] = [
-        ("1234567890", 0x02),
-        ("qwertyuiop", 0x10),
-        ("asdfghjkl", 0x1E),
-        ("zxcvbnm", 0x2C),
-    ];
-    let lookup = |wanted: char| {
-        ROWS.iter().find_map(|(keys, first)| {
-            let place = keys.chars().position(|key| key == wanted)?;
-            Some(first + place as u8)
-        })
-    };
-    let strike = |scan_code: u8| vec![(scan_code, true), (scan_code, false)];
-    let held = |holding: u8, scan_code: u8| {
-        vec![
-            (holding, true),
-            (scan_code, true),
-            (scan_code, false),
-            (holding, false),
-        ]
-    };
-
-    match character {
-        '\x1B' => strike(0x01),
-        '\x08' => strike(0x0E),
-        '\r' => strike(0x1C),
-        ' ' => strike(0x39),
-        '\x03' => held(CTRL, 0x2E),
-        _ => {
-            let lower = character.to_ascii_lowercase();
-            let scan_code =
-                lookup(lower).unwrap_or_else(|| panic!("no key is known for {character:?}"));
-            if character.is_ascii_uppercase() {
-                held(LEFT_SHIFT, scan_code)
-            } else {
-                strike(scan_code)
-            }
-        }
     }
 }
 
@@ -283,31 +219,9 @@ mod tests {
     }
 
     #[test]
-    fn a_character_is_typed_by_striking_its_key() {
-        assert_eq!(keystroke('a'), [(0x1E, true), (0x1E, false)]);
-        assert_eq!(keystroke('m'), [(0x32, true), (0x32, false)]);
-        assert_eq!(keystroke('1'), [(0x02, true), (0x02, false)]);
-        assert_eq!(keystroke('0'), [(0x0B, true), (0x0B, false)]);
-        assert_eq!(keystroke('\r'), [(0x1C, true), (0x1C, false)]);
-        assert_eq!(keystroke(' '), [(0x39, true), (0x39, false)]);
-    }
-
-    #[test]
-    fn a_capital_or_ctrl_c_is_typed_with_another_key_held() {
-        assert_eq!(
-            keystroke('A'),
-            [(0x2A, true), (0x1E, true), (0x1E, false), (0x2A, false)]
-        );
-        assert_eq!(
-            keystroke('\x03'),
-            [(0x1D, true), (0x2E, true), (0x2E, false), (0x1D, false)]
-        );
-    }
-
-    #[test]
     #[should_panic(expected = "no key is known")]
     fn a_character_with_no_known_key_cannot_be_typed() {
-        keystroke('~');
+        Guest::new(&[]).type_text("é");
     }
 
     #[test]
