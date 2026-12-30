@@ -4,5 +4,7 @@
 //! cycles so that the resulting state can be compared against what I expect.
 
 pub mod guest;
+pub mod keys;
 pub mod moo;
+pub mod screen;
 pub mod single_step;
