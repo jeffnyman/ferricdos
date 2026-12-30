@@ -44,6 +44,9 @@ const INVALID_FUNCTION: u16 = 1;
 /// How many of the latest calls are kept.
 const RECENT: usize = 16;
 
+/// How many of the latest instructions are kept.
+const TRAIL: usize = 24;
+
 /// How many calls can be waited on at once. One that never returns,
 /// such as the call that ends a program, is forgotten when this many
 /// newer ones are waiting.
@@ -135,6 +138,28 @@ pub struct Tracer {
     waiting: Vec<Waiting>,
     /// How many calls have been seen.
     count: u64,
+    /// Where the latest instructions were, oldest first, each with
+    /// its first bytes.
+    trail: VecDeque<Instruction>,
+}
+
+/// An instruction the processor executed: where it was, and its first
+/// bytes. How many of the bytes belong to it is not worked out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Instruction {
+    pub segment: u16,
+    pub offset: u16,
+    pub bytes: [u8; 6],
+}
+
+impl fmt::Display for Instruction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04X}:{:04X} ", self.segment, self.offset)?;
+        for byte in self.bytes {
+            write!(f, " {byte:02X}")?;
+        }
+        Ok(())
+    }
 }
 
 impl Tracer {
@@ -148,6 +173,7 @@ impl Tracer {
     /// program calling an interrupt.
     pub fn step(&mut self, emu: &mut Emulator) -> Result<(), StepError> {
         let about_to = self.look(emu);
+        self.follow(emu);
         emu.step_instruction()?;
         if let Some(call) = about_to {
             self.called(emu, call);
@@ -156,6 +182,35 @@ impl Tracer {
             self.returned(emu);
         }
         Ok(())
+    }
+
+    /// Notes the instruction the processor is about to execute. A
+    /// processor that stays where it is, halted or repeating a string
+    /// instruction, is noted once.
+    fn follow(&mut self, emu: &Emulator) {
+        let cpu = emu.cpu();
+        let segment = cpu.regs.seg(SegReg::CS);
+        let offset = cpu.ip;
+        if self
+            .trail
+            .back()
+            .is_some_and(|last| last.segment == segment && last.offset == offset)
+        {
+            return;
+        }
+        let mut bytes = [0; 6];
+        for (place, byte) in bytes.iter_mut().enumerate() {
+            let at = physical_address(segment, offset.wrapping_add(place as u16));
+            *byte = emu.mem().read_u8(at);
+        }
+        if self.trail.len() == TRAIL {
+            self.trail.pop_front();
+        }
+        self.trail.push_back(Instruction {
+            segment,
+            offset,
+            bytes,
+        });
     }
 
     /// The call the processor is about to make, if the instruction in
@@ -282,6 +337,11 @@ impl Tracer {
     /// The latest calls, oldest first.
     pub fn recent(&self) -> impl Iterator<Item = &Call> {
         self.recent.iter().map(|(_, call)| call)
+    }
+
+    /// The latest instructions the processor executed, oldest first.
+    pub fn trail(&self) -> impl Iterator<Item = &Instruction> {
+        self.trail.iter()
     }
 
     /// How many calls were seen in all.
@@ -484,6 +544,24 @@ mod tests {
         let tracer = trace(&[0xB8, 0x00, 0x4C, 0xCD, 0x21]);
         assert!(!tracer.recent().next().unwrap().unanswered);
         assert!(!tracer.tally().next().unwrap().2.unanswered);
+    }
+
+    #[test]
+    fn the_latest_instructions_are_kept() {
+        // NOP / NOP / MOV AX, 4C00h / INT 21h.
+        let tracer = trace(&[0x90, 0x90, 0xB8, 0x00, 0x4C, 0xCD, 0x21]);
+        let trail: Vec<_> = tracer.trail().collect();
+        // The last three are the program's own, and what follows the
+        // INT is the ROM's.
+        let own: Vec<_> = trail
+            .iter()
+            .filter(|instruction| instruction.segment != ROM)
+            .collect();
+        let offsets: Vec<u16> = own.iter().map(|instruction| instruction.offset).collect();
+        assert_eq!(offsets, [0x0100, 0x0101, 0x0102, 0x0105]);
+        assert_eq!(own[2].bytes[..3], [0xB8, 0x00, 0x4C]);
+        assert!(own[3].to_string().ends_with(":0105  CD 21 00 00 00 00"));
+        assert!(trail.len() <= TRAIL);
     }
 
     #[test]
