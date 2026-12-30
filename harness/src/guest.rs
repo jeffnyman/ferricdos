@@ -53,6 +53,16 @@ impl Guest {
     ///
     /// Panics if a path is not one DOS could hold.
     pub fn at(now: DateTime, files: &[(&str, &[u8])]) -> Guest {
+        Guest::with_config(Config::default(), now, files)
+    }
+
+    /// Builds the same machine with settings of the test's choosing,
+    /// such as a DOS without the ANSI driver.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a path is not one DOS could hold.
+    pub fn with_config(config: Config, now: DateTime, files: &[(&str, &[u8])]) -> Guest {
         let mut drive = MemoryDrive::new();
         for (path, contents) in files {
             drive
@@ -63,7 +73,7 @@ impl Guest {
         host.mount('C', Box::new(drive))
             .expect("C is a drive letter");
         let mut guest = Guest {
-            emu: Emulator::with_host(Config::default(), host),
+            emu: Emulator::with_host(config, host),
             typing: VecDeque::new(),
         };
         // Switch the machine on and let it come up. A key struck

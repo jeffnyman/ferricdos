@@ -41,12 +41,17 @@ directories, and ask the date and time. A drive is either a directory on
 the host or a set of files held in memory. The clock is set once from a
 time the frontend supplies and then keeps the machine's own time.
 
-That is enough DOS for a program that keeps to text. Everything so far
-has been tested with small programs written for the purpose, and no
-program from the period has been run yet, so expect the first real one to
-find something missing. Known gaps are the old file control block
-functions, programs that stay in memory after they end, and a command
-interpreter: the frontend names the program to run.
+DOS also has an ANSI console driver, the part `ANSI.SYS` plays on a PC, so
+a program can move the cursor and set colors by printing escape sequences.
+A frontend can leave it out.
+
+That is enough DOS for a program that keeps to text. Most of the testing
+is still done with small programs written for the purpose. A few programs
+from the period have run, an assembler and a text adventure among them,
+and that is a small sample, so expect the next one to find something
+missing. Known gaps are the old file control block functions, programs
+that stay in memory after they end, and a command interpreter: the
+frontend names the program to run.
 
 What comes next is graphics, the modes games draw in, and the PC speaker.
 

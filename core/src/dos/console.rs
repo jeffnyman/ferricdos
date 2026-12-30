@@ -21,6 +21,13 @@
 //! and interrupt 29h, which prints the character in `AL` and nothing
 //! more.
 //!
+//! **The ANSI driver.** Every character these functions send to the
+//! screen goes through one place. If the machine has the ANSI driver
+//! (see [`ansi`]), it goes to the driver, which obeys escape sequences
+//! and prints the rest. If not, it goes straight to the BIOS. What the
+//! driver has to say back to a program is read here as though it had
+//! been typed, ahead of whatever really was.
+//!
 //! **Keys.** A key comes from the BIOS's keyboard buffer as a
 //! character and a scan code. A key with no character, such as F1 or
 //! an arrow, reaches the program as two bytes: a zero, and then the
@@ -68,7 +75,7 @@
 use std::collections::VecDeque;
 
 use super::exec::Ending;
-use super::{Dos, rom};
+use super::{Dos, ansi, rom};
 use crate::bios::console as bios;
 use crate::bios::set_returned_flags;
 use crate::cpu::{Cpu, Flags, Reg8, Reg16, SegReg};
@@ -114,6 +121,9 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
 
     if function == 0x0C {
         bios::discard_keys(mem);
+        if let Some(ansi) = &mut dos.ansi {
+            ansi.discard_reply();
+        }
         dos.console.scan_code = None;
         dos.console.line.clear();
         dos.console.input.clear();
@@ -134,14 +144,14 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
     match function {
         0x01 => match read(dos, mem) {
             Some(character) => {
-                print(mem, ports, character);
+                print(dos, mem, ports, character);
                 cpu.regs.set8(Reg8::AL, character);
             }
             None => wait(cpu),
         },
         0x02 => {
             let character = cpu.regs.get8(Reg8::DL);
-            print(mem, ports, character);
+            print(dos, mem, ports, character);
             // DOS returns the last character it sent to the screen,
             // which for a tab is a space.
             let last = if character == TAB { b' ' } else { character };
@@ -152,7 +162,7 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
             Some(character) => cpu.regs.set8(Reg8::AL, character),
             None => wait(cpu),
         },
-        0x09 => print_string(cpu, mem, ports),
+        0x09 => print_string(dos, cpu, mem, ports),
         0x0A => read_line(dos, cpu, mem, ports),
         0x0B => {
             let waiting = has_input(dos, mem);
@@ -163,8 +173,8 @@ pub(super) fn call(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut P
 }
 
 /// Interrupt 29h: prints the character in `AL`.
-pub(super) fn fast_output(cpu: &Cpu, mem: &mut Memory, ports: &mut Ports) {
-    bios::print(mem, ports, cpu.regs.get8(Reg8::AL));
+pub(super) fn fast_output(dos: &mut Dos, cpu: &Cpu, mem: &mut Memory, ports: &mut Ports) {
+    emit(dos, mem, ports, cpu.regs.get8(Reg8::AL));
 }
 
 /// Function 06h: reads a key without waiting if `DL` is FFh, and
@@ -172,7 +182,7 @@ pub(super) fn fast_output(cpu: &Cpu, mem: &mut Memory, ports: &mut Ports) {
 fn direct(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     let character = cpu.regs.get8(Reg8::DL);
     if character != 0xFF {
-        bios::print(mem, ports, character);
+        emit(dos, mem, ports, character);
         cpu.regs.set8(Reg8::AL, character);
         return;
     }
@@ -182,7 +192,7 @@ fn direct(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
 }
 
 /// Function 09h: prints the string at `DS:DX` up to its dollar sign.
-fn print_string(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
+fn print_string(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     let segment = cpu.regs.seg(SegReg::DS);
     let start = cpu.regs.get16(Reg16::DX);
     // A string with no dollar sign runs once around the segment and
@@ -192,7 +202,7 @@ fn print_string(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
         if character == END_OF_STRING {
             break;
         }
-        print(mem, ports, character);
+        print(dos, mem, ports, character);
     }
     cpu.regs.set8(Reg8::AL, END_OF_STRING);
 }
@@ -217,7 +227,7 @@ fn read_line(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
                 mem.write_u8(at(2 + place), *character);
             }
             mem.write_u8(at(2 + line.len()), CARRIAGE_RETURN);
-            print(mem, ports, CARRIAGE_RETURN);
+            print(dos, mem, ports, CARRIAGE_RETURN);
         }
     }
 }
@@ -251,14 +261,14 @@ fn type_line(dos: &mut Dos, mem: &mut Memory, ports: &mut Ports, capacity: usize
                 if let Some(erased) = dos.console.line.pop() {
                     for _ in 0..width(erased) {
                         for step in [BACKSPACE, b' ', BACKSPACE] {
-                            bios::print(mem, ports, step);
+                            emit(dos, mem, ports, step);
                         }
                     }
                 }
             }
             ESCAPE => {
                 for step in [b'\\', CARRIAGE_RETURN, LINE_FEED] {
-                    bios::print(mem, ports, step);
+                    emit(dos, mem, ports, step);
                 }
                 dos.console.line.clear();
             }
@@ -271,13 +281,13 @@ fn type_line(dos: &mut Dos, mem: &mut Memory, ports: &mut Ports, capacity: usize
             _ if dos.console.line.len() < capacity => {
                 dos.console.line.push(character);
                 if width(character) == 2 {
-                    bios::print(mem, ports, b'^');
-                    bios::print(mem, ports, character + b'@');
+                    emit(dos, mem, ports, b'^');
+                    emit(dos, mem, ports, character + b'@');
                 } else {
-                    print(mem, ports, character);
+                    print(dos, mem, ports, character);
                 }
             }
-            _ => bios::print(mem, ports, BELL),
+            _ => emit(dos, mem, ports, BELL),
         }
     }
 }
@@ -320,8 +330,8 @@ pub(super) fn read_as_file(
                 return None;
             }
             Typed::Line(line) => {
-                print(mem, ports, CARRIAGE_RETURN);
-                print(mem, ports, LINE_FEED);
+                print(dos, mem, ports, CARRIAGE_RETURN);
+                print(dos, mem, ports, LINE_FEED);
                 if line.first() == Some(&END_OF_FILE) {
                     return Some(Vec::new());
                 }
@@ -350,7 +360,7 @@ pub(super) fn write_as_file(
         return None;
     }
     for &character in bytes {
-        print(mem, ports, character);
+        print(dos, mem, ports, character);
     }
     Some(bytes.len())
 }
@@ -359,6 +369,7 @@ pub(super) fn write_as_file(
 pub(super) fn has_input(dos: &Dos, mem: &Memory) -> bool {
     !dos.console.input.is_empty()
         || dos.console.scan_code.is_some()
+        || dos.ansi.as_ref().is_some_and(ansi::Ansi::has_reply)
         || bios::next_key(mem).is_some()
 }
 
@@ -379,6 +390,10 @@ fn read(dos: &mut Dos, mem: &mut Memory) -> Option<u8> {
     if let Some(scan_code) = dos.console.scan_code.take() {
         return Some(scan_code);
     }
+    // What the ANSI driver has to say comes before what was typed.
+    if let Some(reply) = dos.ansi.as_mut().and_then(ansi::Ansi::take_reply) {
+        return Some(reply);
+    }
     let [character, scan_code] = bios::take_key(mem)?.to_le_bytes();
     if character == 0 {
         dos.console.scan_code = Some(scan_code);
@@ -388,15 +403,24 @@ fn read(dos: &mut Dos, mem: &mut Memory) -> Option<u8> {
 
 /// Prints a character as DOS does, with a tab filled out with spaces
 /// to the next tab stop.
-fn print(mem: &mut Memory, ports: &mut Ports, character: u8) {
+fn print(dos: &mut Dos, mem: &mut Memory, ports: &mut Ports, character: u8) {
     if character != TAB {
-        return bios::print(mem, ports, character);
+        return emit(dos, mem, ports, character);
     }
     loop {
-        bios::print(mem, ports, b' ');
+        emit(dos, mem, ports, b' ');
         if bios::cursor_column(mem).is_multiple_of(TAB_WIDTH) {
             break;
         }
+    }
+}
+
+/// Sends a character to the screen: through the ANSI driver if the
+/// machine has one, and straight to the BIOS if not.
+fn emit(dos: &mut Dos, mem: &mut Memory, ports: &mut Ports, character: u8) {
+    match &mut dos.ansi {
+        Some(ansi) => ansi.write(mem, ports, character),
+        None => bios::print(mem, ports, character),
     }
 }
 
@@ -424,7 +448,7 @@ fn break_typed(mem: &mut Memory) -> bool {
 /// [`break_returned`] can tell how the routine came back.
 fn raise_break(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
     for character in [b'^', b'C', CARRIAGE_RETURN, LINE_FEED] {
-        bios::print(mem, ports, character);
+        emit(dos, mem, ports, character);
     }
     dos.console.scan_code = None;
     dos.console.line.clear();
@@ -457,7 +481,7 @@ pub(super) fn break_returned(dos: &mut Dos, cpu: &mut Cpu, mem: &mut Memory, hos
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dos::testing::{Machine, STACK};
+    use crate::dos::testing::{Machine, SCRATCH, STACK};
 
     // --- Printing ----------------------------------------------------------
 
@@ -554,7 +578,12 @@ mod tests {
     fn interrupt_29h_prints_the_character_in_al() {
         let mut machine = Machine::new();
         machine.cpu.regs.set8(Reg8::AL, b'Z');
-        fast_output(&machine.cpu, &mut machine.mem, &mut machine.ports);
+        fast_output(
+            &mut machine.dos,
+            &machine.cpu,
+            &mut machine.mem,
+            &mut machine.ports,
+        );
         assert_eq!(machine.row(0), "Z");
         assert_eq!(machine.cursor(), (0, 1));
     }
@@ -568,6 +597,105 @@ mod tests {
         // A tab is not filled out: the BIOS prints its symbol.
         machine.call(0x06, TAB);
         assert_eq!(machine.cursor(), (0, 2));
+    }
+
+    // --- The ANSI driver ---------------------------------------------------
+
+    #[test]
+    fn without_the_driver_an_escape_sequence_is_printed() {
+        let mut machine = Machine::new();
+        for character in *b"\x1B[5;10H" {
+            machine.call(0x02, character);
+        }
+        assert_eq!(machine.row(0), "\x1B[5;10H");
+        assert_eq!(machine.cursor(), (0, 7));
+    }
+
+    #[test]
+    fn with_the_driver_every_way_of_printing_obeys_a_sequence() {
+        // Functions 02h and 06h, a character at a time.
+        for function in [0x02, 0x06] {
+            let mut machine = Machine::with_ansi();
+            for character in *b"\x1B[5;10Hx" {
+                machine.call(function, character);
+            }
+            assert_eq!(machine.row(0), "", "function {function:02X}");
+            assert_eq!(machine.row(4), "         x");
+            assert_eq!(machine.cursor(), (4, 10));
+        }
+
+        // Function 09h, a string.
+        let mut machine = Machine::with_ansi();
+        machine.poke(SCRATCH, b"\x1B[5;10Hx$");
+        machine.cpu.regs.set16(Reg16::DX, SCRATCH);
+        machine.call(0x09, 0);
+        assert_eq!(machine.row(4), "         x");
+
+        // Interrupt 29h.
+        let mut machine = Machine::with_ansi();
+        for character in *b"\x1B[5;10Hx" {
+            machine.cpu.regs.set8(Reg8::AL, character);
+            fast_output(
+                &mut machine.dos,
+                &machine.cpu,
+                &mut machine.mem,
+                &mut machine.ports,
+            );
+        }
+        assert_eq!(machine.row(4), "         x");
+    }
+
+    #[test]
+    fn with_the_driver_a_tab_is_still_filled_out_by_dos() {
+        let mut machine = Machine::with_ansi();
+        machine.call(0x02, b'a');
+        machine.call(0x02, TAB);
+        machine.call(0x02, b'b');
+        assert_eq!(machine.row(0), "a       b");
+    }
+
+    #[test]
+    fn with_the_driver_the_line_being_typed_is_shown_in_its_colors() {
+        let mut machine = Machine::with_ansi();
+        for character in *b"\x1B[44m" {
+            machine.call(0x02, character);
+        }
+        machine.keys(b"ok\r");
+        machine.read_line(10);
+        assert_eq!(machine.row(0), "ok");
+        assert_eq!(machine.mem.read_u8(0xB8001), 0x17);
+    }
+
+    #[test]
+    fn the_drivers_answer_is_read_as_though_it_were_typed() {
+        let mut machine = Machine::with_ansi();
+        for character in *b"\x1B[3;7H\x1B[6n" {
+            machine.call(0x02, character);
+        }
+        // A key typed before the answer was asked for waits behind it.
+        machine.key(b'k');
+        machine.call(0x0B, 0);
+        assert_eq!(machine.al(), 0xFF);
+
+        let mut read = Vec::new();
+        for _ in 0..10 {
+            machine.call(0x07, 0);
+            read.push(machine.al());
+        }
+        assert_eq!(read, b"\x1B[03;07R\rk");
+        assert_eq!(machine.row(2), "", "nothing is shown of it");
+    }
+
+    #[test]
+    fn emptying_the_keyboard_throws_the_drivers_answer_away() {
+        let mut machine = Machine::with_ansi();
+        for character in *b"\x1B[6n" {
+            machine.call(0x02, character);
+        }
+        // Function 0Ch with a function that reads nothing.
+        machine.function(0x0C00);
+        machine.call(0x0B, 0);
+        assert_eq!(machine.al(), 0x00);
     }
 
     // --- Reading keys ------------------------------------------------------

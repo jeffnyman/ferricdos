@@ -29,6 +29,15 @@ pub(super) struct Machine {
 
 impl Machine {
     pub fn new() -> Machine {
+        Machine::build(false)
+    }
+
+    /// A machine whose DOS has the ANSI driver.
+    pub fn with_ansi() -> Machine {
+        Machine::build(true)
+    }
+
+    fn build(ansi: bool) -> Machine {
         let mut drive = MemoryDrive::new();
         drive.insert("TEST.COM", &[0x90]).unwrap();
         drive.insert("README.TXT", b"Hello, world").unwrap();
@@ -42,7 +51,7 @@ impl Machine {
         bios::install(&mut mem);
         rom::install(&mut mem);
         bios::run(bios::Service::PowerOn, &mut cpu, &mut mem, &mut ports);
-        let mut dos = Dos::default();
+        let mut dos = Dos::new(ansi);
         dos.boot(&mut cpu, &mut mem, &mut host);
         dos.run_program(&mut host, "C:\\TEST.COM", "").unwrap();
         dos.run(Service::Idle, &mut cpu, &mut mem, &mut ports, &mut host);

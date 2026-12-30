@@ -27,6 +27,7 @@
 //! has been named, it loads the program and lets it run. When the
 //! program ends, DOS goes back to waiting.
 
+mod ansi;
 mod arena;
 mod clock;
 mod console;
@@ -115,9 +116,21 @@ pub(crate) struct Dos {
     /// How the last program to end ended and its return code, as
     /// function 4Dh gives them, until one that started it has asked.
     child_ended: u16,
+    /// The ANSI driver, if the machine has one: what `ANSI.SYS` is on
+    /// a PC.
+    ansi: Option<ansi::Ansi>,
 }
 
 impl Dos {
+    /// A DOS that has not started yet, with or without the ANSI
+    /// driver.
+    pub(crate) fn new(ansi: bool) -> Dos {
+        Dos {
+            ansi: ansi.then(ansi::Ansi::default),
+            ..Dos::default()
+        }
+    }
+
     /// Sets DOS up, as it is when the machine has just started: its
     /// interrupt vectors in place, all of memory free, and no program
     /// running. A program that was named and has not started yet is
@@ -146,6 +159,9 @@ impl Dos {
         self.searches = search::Searches::default();
         self.break_checking = false;
         self.child_ended = 0;
+        if let Some(ansi) = &mut self.ansi {
+            *ansi = ansi::Ansi::default();
+        }
     }
 
     /// Runs a service against the machine. The caller has already
@@ -164,7 +180,7 @@ impl Dos {
             Service::Functions => functions::call(self, cpu, mem, ports, host),
             Service::BreakReturned => console::break_returned(self, cpu, mem, host),
             Service::BreakDefault => self.end_program(cpu, mem, host, 0, Ending::CtrlC),
-            Service::FastOutput => console::fast_output(cpu, mem, ports),
+            Service::FastOutput => console::fast_output(self, cpu, mem, ports),
         }
     }
 
