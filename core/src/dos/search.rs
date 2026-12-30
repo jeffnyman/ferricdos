@@ -50,8 +50,17 @@
 //!
 //! **Attributes.** A plain file always fits. A hidden file, a system
 //! file or a directory fits only if the search asked for that kind.
-//! Asking for the volume label finds nothing, since no drive here has
-//! one.
+//! Read-only and archive make no difference either way.
+//!
+//! The volume label is the odd one. Asking for it and nothing else
+//! finds only the label, and since no drive here has one, that finds
+//! nothing. Asking for it along with hidden files, system files or
+//! directories is an ordinary search that would also turn up the
+//! label. Programs that want everything ask for all the bits at once,
+//! so that case matters. Ralf Brown's list does not say where the
+//! line is; I took it from how MS-DOS 4.0 behaves. "Nothing else"
+//! leaves read-only and archive out of account, so 09h and 28h are
+//! searches for the label too.
 //!
 //! **Devices.** Searching for `NUL` finds it, in any directory that
 //! exists. Programs use that to ask whether a directory is there.
@@ -229,7 +238,15 @@ fn fits(pattern: &[u8; PATTERN_LENGTH], name: &[u8; PATTERN_LENGTH]) -> bool {
 /// asked for those.
 fn wanted(attributes: u8, asked: u8) -> bool {
     let special = (Attributes::HIDDEN | Attributes::SYSTEM | Attributes::DIRECTORY).bits();
-    asked & Attributes::VOLUME_LABEL.bits() == 0 && attributes & special & !asked == 0
+    !label_only(asked) && attributes & special & !asked == 0
+}
+
+/// Whether a search is for the volume label and nothing else: the
+/// label's bit is the only one asked for, not counting the bits that
+/// make no difference to a search.
+fn label_only(asked: u8) -> bool {
+    let ignored = (Attributes::READ_ONLY | Attributes::ARCHIVE).bits() | DEVICE;
+    asked & !ignored == Attributes::VOLUME_LABEL.bits()
 }
 
 /// Writes what was found where a program reads it.
@@ -285,7 +302,10 @@ pub(super) fn find_first(
     }
 
     let searches = &dos.searches;
-    if paths::device(pattern).is_some() {
+    // A search that asks for the volume label, alone or with anything
+    // else, does not find devices.
+    let finds_devices = asked & Attributes::VOLUME_LABEL.bits() == 0;
+    if finds_devices && paths::device(pattern).is_some() {
         // A device is found once, and there is nothing after it.
         mem.write_u16(searches.at(DTA_PLACE), FINISHED);
         let name = pattern
@@ -599,6 +619,41 @@ mod tests {
     fn asking_for_the_volume_label_finds_nothing() {
         let mut machine = machine();
         assert_eq!(machine.find_first("*.*", 0x08), Err(NO_MORE_FILES));
+        // Read-only and archive do not make it any other search.
+        for asked in [0x09, 0x28, 0x29] {
+            assert_eq!(machine.find_first("*.*", asked), Err(NO_MORE_FILES));
+        }
+    }
+
+    #[test]
+    fn asking_for_the_label_and_more_is_an_ordinary_search() {
+        let mut machine = machine();
+        // Everything at once, as a program that wants it all asks.
+        for asked in [0x3F, 0xFF, 0x1E] {
+            assert_eq!(
+                machine.find_all("GAMES\\*.*", asked),
+                machine.find_all("GAMES\\*.*", 0x16),
+                "asked {asked:02X}"
+            );
+        }
+        // With directories and not hidden or system files.
+        assert_eq!(
+            machine.find_all("GAMES\\*.*", 0x18),
+            machine.find_all("GAMES\\*.*", 0x10)
+        );
+        // With hidden and system files and not directories.
+        assert_eq!(
+            machine.find_all("GAMES\\*.*", 0x0E),
+            machine.find_all("GAMES\\*.*", 0x06)
+        );
+    }
+
+    #[test]
+    fn a_search_that_asks_for_the_label_does_not_find_a_device() {
+        let mut machine = machine();
+        assert_eq!(machine.find_first("NUL", 0x00), Ok("NUL".to_string()));
+        assert_eq!(machine.find_first("NUL", 0x3F), Err(NO_MORE_FILES));
+        assert_eq!(machine.find_first("NUL", 0x08), Err(NO_MORE_FILES));
     }
 
     #[test]
