@@ -44,6 +44,8 @@ Options, which come before the directory:
                      which is about ten seconds)
   --pace <frames>    frames from one keystroke to the next (default 4)
   --cpu <model>      8088 (the default) or 80186
+  --no-ansi          run without the ANSI console driver, as on a PC
+                     that has not loaded ANSI.SYS
   --read-only        do not let the program change the directory
   --picture <file>   save the last frame drawn as a PPM picture
   --help             show this
@@ -69,6 +71,7 @@ struct Request {
     options: Options,
     cpu_model: CpuModel,
     read_only: bool,
+    ansi: bool,
     picture: Option<String>,
 }
 
@@ -78,6 +81,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
     let mut options = Options::default();
     let mut cpu_model = CpuModel::default();
     let mut read_only = false;
+    let mut ansi = true;
     let mut picture = None;
 
     let directory = loop {
@@ -102,6 +106,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
                 }
             }
             "--read-only" => read_only = true,
+            "--no-ansi" => ansi = false,
             "--picture" => picture = Some(value("a file name")?),
             option if option.starts_with("--") => {
                 return Err(format!("{option} is not an option I know"));
@@ -121,6 +126,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
         options,
         cpu_model,
         read_only,
+        ansi,
         picture,
     }))
 }
@@ -156,6 +162,7 @@ fn run(request: &Request) -> Result<Outcome, String> {
 
     let config = Config {
         cpu_model: request.cpu_model,
+        ansi: request.ansi,
         ..Config::default()
     };
     let mut emu = Emulator::with_host(config, host);
@@ -214,6 +221,7 @@ mod tests {
         assert_eq!(request.options, Options::default());
         assert_eq!(request.cpu_model, CpuModel::Intel8088);
         assert!(!request.read_only);
+        assert!(request.ansi);
         assert_eq!(request.picture, None);
     }
 
@@ -238,6 +246,7 @@ mod tests {
             "--cpu",
             "80186",
             "--read-only",
+            "--no-ansi",
             "--picture",
             "out.ppm",
             "games",
@@ -250,6 +259,7 @@ mod tests {
         assert_eq!(request.options.script.len(), 2);
         assert_eq!(request.cpu_model, CpuModel::Intel80186);
         assert!(request.read_only);
+        assert!(!request.ansi);
         assert_eq!(request.picture.as_deref(), Some("out.ppm"));
     }
 
