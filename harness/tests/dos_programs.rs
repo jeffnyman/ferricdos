@@ -6,6 +6,7 @@
 //! then looks at what a person would see, which is the program's
 //! return code and the screen.
 
+use ferricdos::Config;
 use ferricdos::host::{DateTime, DosError};
 use ferricdos_harness::guest::{F1, Guest};
 
@@ -1139,4 +1140,88 @@ fn a_program_can_start_a_program_that_starts_a_program() {
     // The return code comes back up through both.
     assert_eq!(guest.run("FIRST.COM", ""), Ok(Some(42)));
     assert_eq!(guest.screen(), ["child: for you"]);
+}
+
+// --- The ANSI driver -------------------------------------------------------
+
+/// A program that prints a string with function 09h and ends.
+fn prints(text: &[u8]) -> Vec<u8> {
+    let mut image = vec![
+        0xB4, 0x09, //       0100: MOV AH, 09h
+        0xBA, 0x0C, 0x01, // 0102: MOV DX, 010Ch
+        0xCD, 0x21, //       0105: INT 21h       ; print the string
+        0xB8, 0x00, 0x4C, // 0107: MOV AX, 4C00h
+        0xCD, 0x21, //       010A: INT 21h
+    ];
+    image.extend_from_slice(text); // 010C
+    image.push(b'$');
+    image
+}
+
+/// What a text adventure of the time does: some text, and then a
+/// status line across the top of the screen in black on gray, before
+/// going back to where it was.
+const STATUS_LINE: &[u8] =
+    b"You are standing in an open field.\r\n\x1B[s\x1B[7m\x1B[1;1H West of House\x1B[K\x1B[0m\x1B[u>";
+
+#[test]
+fn a_program_draws_a_status_line_with_escape_sequences() {
+    // The text starts on the second row, to leave the first for the
+    // status line.
+    let mut text = b"\x1B[2J\x1B[2;1H".to_vec();
+    text.extend_from_slice(STATUS_LINE);
+    let (guest, code) = run(&prints(&text));
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        guest.screen(),
+        [" West of House", "You are standing in an open field.", ">"]
+    );
+
+    // The status line is black on gray from end to end, and the rest
+    // is gray on black.
+    let colors = |row: u32, column: u32| {
+        guest
+            .emulator()
+            .mem()
+            .read_u8(0xB8000 + (row * 80 + column) * 2 + 1)
+    };
+    assert_eq!(colors(0, 0), 0x70);
+    assert_eq!(colors(0, 79), 0x70);
+    assert_eq!(colors(1, 0), 0x07);
+    assert_eq!(colors(2, 0), 0x07);
+}
+
+#[test]
+fn without_the_driver_escape_sequences_are_only_text() {
+    let config = Config {
+        ansi: false,
+        ..Config::default()
+    };
+    let image = prints(b"\x1B[7mHi\x1B[0m");
+    let mut guest = Guest::with_config(config, DateTime::EARLIEST, &[("TEST.COM", &image)]);
+    assert_eq!(guest.run("TEST.COM", ""), Ok(Some(0)));
+    // The Escape character shows as a small arrow.
+    assert_eq!(guest.screen(), ["\u{2190}[7mHi\u{2190}[0m"]);
+}
+
+#[test]
+fn a_program_asks_the_driver_where_the_cursor_is() {
+    let mut image = vec![
+        0xB4, 0x09, //       0100: MOV AH, 09h
+        0xBA, 0x14, 0x01, // 0102: MOV DX, 0114h
+        0xCD, 0x21, //       0105: INT 21h       ; move, then ask
+        0xB9, 0x04, 0x00, // 0107: MOV CX, 4
+        0xB4, 0x08, //       010A: next: MOV AH, 08h
+        0xCD, 0x21, //       010C: INT 21h       ; read the answer
+        0xE2, 0xFA, //       010E: LOOP next
+        0xB4, 0x4C, //       0110: MOV AH, 4Ch   ; end with the fourth
+        0xCD, 0x21, //       0112: INT 21h
+    ];
+    image.extend_from_slice(b"\x1B[3;7H\x1B[6n$"); // 0114
+
+    // The answer is Escape, a bracket, and the row as two digits, so
+    // the fourth character is the 3 of row 03. Nobody types anything.
+    let (guest, code) = run(&image);
+    assert_eq!(code, Some(b'3'));
+    assert!(guest.screen().is_empty());
 }
