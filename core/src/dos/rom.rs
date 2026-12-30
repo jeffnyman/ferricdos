@@ -61,8 +61,22 @@ const JMP_SHORT: u8 = 0xEB;
 const INT: u8 = 0xCD;
 
 /// The first and last interrupts that belong to DOS.
+///
+/// DOS's own interrupts are 20h to 2Fh. The sixteen after them are
+/// set aside for it too, and MS-DOS points every one it has no use
+/// for at a routine that returns at once. That matters to programs
+/// that call one of them without looking first. Interrupt 33h is the
+/// mouse driver's, and a program that asks whether there is a mouse
+/// by calling it gets its registers back unchanged, which means no.
+/// Left at zero, the vector would send the processor to the bottom of
+/// memory.
+///
+/// I took the range from how MS-DOS 4.0 sets itself up. Ralf Brown's
+/// list notes that the mouse vector may be zero or may point at an
+/// `IRET`, depending on the version of DOS. MS-DOS also puts a jump
+/// to its old CP/M-style entry at 30h, which is not here.
 const FIRST_INTERRUPT: u8 = 0x20;
-const LAST_INTERRUPT: u8 = 0x2F;
+const LAST_INTERRUPT: u8 = 0x3F;
 
 /// Writes DOS's entry points into the ROM.
 pub(crate) fn install(mem: &mut Memory) {
@@ -84,8 +98,8 @@ pub(crate) fn install(mem: &mut Memory) {
     put(mem, FAST_OUTPUT, &[NOP, IRET]);
 }
 
-/// Points the interrupt vectors DOS owns, 20h to 2Fh, at their
-/// routines.
+/// Points the interrupt vectors that are DOS's, 20h to 3Fh, at their
+/// routines. Most of them do nothing but return.
 pub(super) fn set_up_vectors(mem: &mut Memory) {
     for interrupt in FIRST_INTERRUPT..=LAST_INTERRUPT {
         let routine = match interrupt {
@@ -185,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupts_20h_to_2fh_point_at_dos() {
+    fn interrupts_20h_to_3fh_point_at_dos() {
         let mut mem = Memory::new();
         set_up_vectors(&mut mem);
         assert_eq!(vector(&mem, 0x20), (0xF000, 0xD010));
@@ -195,9 +209,14 @@ mod tests {
         assert_eq!(vector(&mem, 0x24), (0xF000, 0xD030));
         assert_eq!(vector(&mem, 0x29), (0xF000, 0xD060));
         assert_eq!(vector(&mem, 0x2F), (0xF000, 0xD030));
+        // The ones DOS has no use for return at once, the mouse
+        // driver's among them.
+        for interrupt in 0x30..=0x3F {
+            assert_eq!(vector(&mem, interrupt), (0xF000, 0xD030), "{interrupt:02X}");
+        }
         // The neighbors on either side are not DOS's.
         assert_eq!(vector(&mem, 0x1F), (0, 0));
-        assert_eq!(vector(&mem, 0x30), (0, 0));
+        assert_eq!(vector(&mem, 0x40), (0, 0));
     }
 
     #[test]

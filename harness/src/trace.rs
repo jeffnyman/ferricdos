@@ -522,11 +522,11 @@ mod tests {
 
     #[test]
     fn an_interrupt_nothing_answers_is_pointed_out() {
-        // MOV AX, 0 / INT 33h, which asks for a mouse driver that is
-        // not there. The vector is zero, so the processor goes to the
-        // bottom of memory and the program never ends; a few steps
-        // are enough to see the call.
-        let mut emu = machine(&[0xB8, 0x00, 0x00, 0xCD, 0x33]);
+        // MOV AX, 0 / INT 60h, one of the interrupts left for
+        // programs to use, which nothing has claimed. The vector is
+        // zero, so the processor goes to the bottom of memory and the
+        // program never ends; a few steps are enough to see the call.
+        let mut emu = machine(&[0xB8, 0x00, 0x00, 0xCD, 0x60]);
         let mut tracer = Tracer::new();
         while tracer.count() == 0 {
             tracer.step(&mut emu).unwrap();
@@ -535,7 +535,7 @@ mod tests {
         assert!(call.unanswered);
         assert!(call.to_string().ends_with("nothing answers this interrupt"));
         let (interrupt, _, tally) = tracer.tally().next().unwrap();
-        assert_eq!(interrupt, 0x33);
+        assert_eq!(interrupt, 0x60);
         assert!(tally.unanswered);
     }
 
