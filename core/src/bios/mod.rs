@@ -154,6 +154,51 @@ pub(crate) mod console {
         video::cursor_column(mem)
     }
 
+    /// How many columns and rows the screen has.
+    pub(crate) const COLUMNS: u8 = video::COLUMNS;
+    pub(crate) const ROWS: u8 = video::ROWS;
+
+    /// Where the cursor is on the page being shown: its row and its
+    /// column, each counted from 0.
+    pub(crate) fn cursor(mem: &Memory) -> (u8, u8) {
+        video::cursor(mem)
+    }
+
+    /// Moves the cursor of the page being shown.
+    pub(crate) fn move_cursor(mem: &mut Memory, ports: &mut Ports, row: u8, column: u8) {
+        video::move_cursor(mem, ports, row, column);
+    }
+
+    /// Puts a character and its colors at a place on the page being
+    /// shown, without moving the cursor.
+    pub(crate) fn put(mem: &mut Memory, row: u8, column: u8, character: u8, attribute: u8) {
+        video::put_on_screen(mem, row, column, character, attribute);
+    }
+
+    /// Fills part of a row of the page being shown with spaces in the
+    /// colors given: the columns from `left` to `right`, both
+    /// included.
+    pub(crate) fn blank(mem: &mut Memory, attribute: u8, row: u8, left: u8, right: u8) {
+        video::scroll_screen(mem, 0, attribute, (row, left), (row, right));
+    }
+
+    /// Fills the whole page being shown with spaces in the colors
+    /// given.
+    pub(crate) fn clear(mem: &mut Memory, attribute: u8) {
+        video::scroll_screen(mem, 0, attribute, (0, 0), (ROWS - 1, COLUMNS - 1));
+    }
+
+    /// Moves the page being shown up a row, and fills the row left
+    /// empty at the bottom with spaces in the colors given.
+    pub(crate) fn scroll_up(mem: &mut Memory, attribute: u8) {
+        video::scroll_screen(mem, 1, attribute, (0, 0), (ROWS - 1, COLUMNS - 1));
+    }
+
+    /// Sets the video mode, as interrupt 10h function 00h does.
+    pub(crate) fn set_mode(mem: &mut Memory, ports: &mut Ports, mode: u8) {
+        video::set_mode(mem, ports, mode);
+    }
+
     /// Puts a key in the buffer as though it had been typed.
     #[cfg(test)]
     pub(crate) fn type_key(mem: &mut Memory, code: u16) {

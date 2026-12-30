@@ -32,8 +32,8 @@ const TEXT_MODE: u8 = 0x03;
 const KEEP_SCREEN: u8 = 0x80;
 
 /// The shape of the screen, and of the pages of text behind it.
-const COLUMNS: u8 = 80;
-const ROWS: u8 = 25;
+pub(super) const COLUMNS: u8 = 80;
+pub(super) const ROWS: u8 = 25;
 const PAGES: u8 = 8;
 
 /// How many bytes of video memory a page takes. A screenful needs
@@ -384,6 +384,37 @@ pub(super) fn print(mem: &mut Memory, ports: &mut Ports, character: u8) {
 /// The column the cursor is in on the page being shown.
 pub(super) fn cursor_column(mem: &Memory) -> u8 {
     cursor_word(mem, active_page(mem)).to_le_bytes()[0]
+}
+
+/// Where the cursor is on the page being shown: its row and column.
+pub(super) fn cursor(mem: &Memory) -> (u8, u8) {
+    let [column, row] = cursor_word(mem, active_page(mem)).to_le_bytes();
+    (row, column)
+}
+
+/// Moves the cursor of the page being shown.
+pub(super) fn move_cursor(mem: &mut Memory, ports: &mut Ports, row: u8, column: u8) {
+    let page = active_page(mem);
+    set_cursor_position(mem, ports, page, row, column);
+}
+
+/// Puts a character and its attribute on the page being shown.
+pub(super) fn put_on_screen(mem: &mut Memory, row: u8, column: u8, character: u8, attribute: u8) {
+    let page = active_page(mem);
+    put(mem, page, row, column, character, Some(attribute));
+}
+
+/// Scrolls a window of the page being shown up by some lines, as
+/// [`scroll`] does. No lines at all clears the window.
+pub(super) fn scroll_screen(
+    mem: &mut Memory,
+    lines: u8,
+    attribute: u8,
+    top_left: (u8, u8),
+    bottom_right: (u8, u8),
+) {
+    let page = active_page(mem);
+    scroll(mem, page, false, lines, attribute, top_left, bottom_right);
 }
 
 /// The page being shown.

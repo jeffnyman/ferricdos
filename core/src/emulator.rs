@@ -48,6 +48,17 @@ pub struct Config {
     ///
     /// Zero is treated as one, since a step has to take some time.
     pub cycles_per_step: u64,
+    /// Whether DOS has the ANSI console driver, which on a PC is
+    /// `ANSI.SYS`. With it, a program can move the cursor and change
+    /// colors by printing escape sequences, and many programs expect
+    /// to. Without it, DOS prints such a sequence as it would any
+    /// other characters.
+    ///
+    /// It is on by default. The one difference it makes to a program
+    /// that never prints a sequence is that text printed through DOS
+    /// is gray on black, where a DOS without the driver leaves the
+    /// colors on the screen as they were.
+    pub ansi: bool,
 }
 
 impl Default for Config {
@@ -56,6 +67,7 @@ impl Default for Config {
             cpu_model: CpuModel::default(),
             firmware: Firmware::default(),
             cycles_per_step: 12,
+            ansi: true,
         }
     }
 }
@@ -110,7 +122,7 @@ impl Emulator {
             cpu: Cpu::new(config.cpu_model),
             mem,
             ports: Ports::new(),
-            dos: Dos::default(),
+            dos: Dos::new(config.ansi),
             host,
             firmware: config.firmware,
             cycles: 0,
