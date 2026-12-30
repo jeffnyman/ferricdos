@@ -8,3 +8,4 @@ pub mod keys;
 pub mod moo;
 pub mod screen;
 pub mod single_step;
+pub mod trace;
