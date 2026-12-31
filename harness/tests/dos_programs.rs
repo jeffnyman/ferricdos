@@ -1452,6 +1452,141 @@ fn a_program_asks_the_bios_for_256_colors() {
 }
 
 #[test]
+fn a_program_prints_through_dos_in_a_graphics_mode() {
+    // Nothing draws characters for a program in a graphics mode but
+    // the BIOS, a dot at a time. DOS's print function ends up there.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB8, 0x13, 0x00, // MOV AX, 0013h
+            0xCD, 0x10, //       INT 10h          ; 320 by 200, 256 colors
+            0xB4, 0x09, //       MOV AH, 09h
+            0xBA, 0x25, 0x01, // MOV DX, 0125h
+            0xCD, 0x21, //       INT 21h          ; print the message
+            0xB4, 0x08, //       MOV AH, 08h
+            0xCD, 0x21, //       INT 21h          ; wait for a key
+            0xB8, 0x05, 0x0C, // MOV AX, 0C05h
+            0xB7, 0x00, //       MOV BH, 00h
+            0xB9, 0x3F, 0x01, // MOV CX, 319
+            0xBA, 0xC7, 0x00, // MOV DX, 199
+            0xCD, 0x10, //       INT 10h          ; a dot of color 5
+            0xB4, 0x0D, //       MOV AH, 0Dh
+            0xCD, 0x10, //       INT 10h          ; and read it back
+            0xB4, 0x4C, //       MOV AH, 4Ch
+            0xCD, 0x21, //       INT 21h
+            b'H', b'i', b'$',
+        ],
+    )]);
+    let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+    assert_eq!(code, None, "the program should be waiting for a key");
+
+    // The font is where interrupt vector 43h points, eight bytes to a
+    // character. Each dot of it is two wide and two tall on the
+    // screen, in gray.
+    let emu = guest.emulator();
+    let mem = emu.mem();
+    let font = u32::from(mem.read_u16(0x10E)) * 16 + u32::from(mem.read_u16(0x10C));
+    let picture = emu.framebuffer();
+    assert_eq!(emu.frame_size(), (640, 400));
+    let mut lit = 0;
+    for (column, character) in [(0, b'H'), (1, b'i'), (2, b' ')] {
+        for line in 0..8 {
+            let shape = mem.read_u8(font + u32::from(character) * 8 + line);
+            for dot in 0..8 {
+                let expected = if shape & 0x80 >> dot != 0 {
+                    lit += 1;
+                    0xFFAA_AAAA
+                } else {
+                    0xFF00_0000
+                };
+                let place = line as usize * 2 * 640 + (column * 8 + dot) * 2;
+                assert_eq!(
+                    picture[place], expected,
+                    "{character}, line {line}, dot {dot}"
+                );
+                assert_eq!(picture[place + 641], expected);
+            }
+        }
+    }
+    assert!(lit > 20, "the font should have shapes in it");
+
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(5));
+    assert_eq!(guest.emulator().framebuffer()[399 * 640 + 639], 0xFFAA_00AA);
+}
+
+#[test]
+fn a_program_changes_a_color_through_the_bios() {
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB8, 0x13, 0x00, //       MOV AX, 0013h
+            0xCD, 0x10, //             INT 10h
+            0xB8, 0x00, 0xA0, //       MOV AX, A000h
+            0x8E, 0xC0, //             MOV ES, AX
+            0x26, 0xC6, 0x06, 0x00, 0x00, 0x01, // MOV BYTE ES:[0000h], 01h
+            0xB8, 0x10, 0x10, //       MOV AX, 1010h
+            0xBB, 0x01, 0x00, //       MOV BX, 0001h
+            0xB6, 0x3F, //             MOV DH, 3Fh      ; all the red there is
+            0xB9, 0x00, 0x00, //       MOV CX, 0000h    ; no green or blue
+            0xCD, 0x10, //             INT 10h          ; color 1 is now red
+            0xB4, 0x08, //             MOV AH, 08h
+            0xCD, 0x21, //             INT 21h          ; wait for a key
+            0xB8, 0x15, 0x10, //       MOV AX, 1015h
+            0xB3, 0x01, //             MOV BL, 01h
+            0xCD, 0x10, //             INT 10h          ; read it back
+            0x88, 0xF0, //             MOV AL, DH
+            0xB4, 0x4C, //             MOV AH, 4Ch
+            0xCD, 0x21, //             INT 21h
+        ],
+    )]);
+    let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+    assert_eq!(code, None, "the program should be waiting for a key");
+
+    // Color 1 starts out blue, and the dot is red.
+    assert_eq!(guest.emulator().framebuffer()[0], 0xFFFF_0000);
+
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(0x3F));
+}
+
+#[test]
+fn a_program_picks_the_other_colors_of_the_four_color_mode() {
+    // What a game for the first color adapter does: the mode, then
+    // the set of colors it was drawn for, then bytes into memory.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB8, 0x04, 0x00, //       MOV AX, 0004h
+            0xCD, 0x10, //             INT 10h          ; 320 by 200, 4 colors
+            0xB4, 0x0B, //             MOV AH, 0Bh
+            0xB7, 0x01, //             MOV BH, 01h
+            0xB3, 0x00, //             MOV BL, 00h
+            0xCD, 0x10, //             INT 10h          ; green, red, brown
+            0xB8, 0x00, 0xB8, //       MOV AX, B800h
+            0x8E, 0xC0, //             MOV ES, AX
+            0x26, 0xC6, 0x06, 0x00, 0x00, 0x80, // MOV BYTE ES:[0000h], 80h
+            0xB4, 0x08, //             MOV AH, 08h
+            0xCD, 0x21, //             INT 21h          ; wait for a key
+            0xC3, //                   RET
+        ],
+    )]);
+    guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+
+    // The first dot is color 2, which in this set is red, and bright
+    // as the mode starts out.
+    let emu = guest.emulator();
+    assert_eq!(emu.frame_size(), (640, 400));
+    let picture = emu.framebuffer();
+    for place in [0, 1, 640, 641] {
+        assert_eq!(picture[place], 0xFFFF_5555);
+    }
+    assert_eq!(picture[2], 0xFF00_0000);
+}
+
+#[test]
 fn a_program_times_the_frames_of_a_480_line_mode() {
     // Games pace themselves by the vertical retrace. With 480 lines
     // there are sixty frames in a second and not seventy, so 120 of
