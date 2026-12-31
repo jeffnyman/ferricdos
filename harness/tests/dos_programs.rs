@@ -1401,3 +1401,98 @@ fn a_program_draws_in_sixteen_colors() {
     guest.step_frame();
     assert_eq!(guest.emulator().exit_code(), Some(0));
 }
+
+#[test]
+fn a_program_asks_the_bios_for_256_colors() {
+    // The usual way into graphics: one call to the BIOS, then bytes
+    // into video memory.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB8, 0x13, 0x00, //       MOV AX, 0013h
+            0xCD, 0x10, //             INT 10h          ; 320 by 200, 256 colors
+            0xB8, 0x00, 0xA0, //       MOV AX, A000h
+            0x8E, 0xC0, //             MOV ES, AX
+            0x26, 0xC6, 0x06, 0x00, 0x00, 0x0C, // MOV BYTE ES:[0000h], 0Ch
+            0x26, 0xC6, 0x06, 0xFF, 0xF9, 0x28, // MOV BYTE ES:[F9FFh], 28h
+            0xB4, 0x08, //             MOV AH, 08h
+            0xCD, 0x21, //             INT 21h          ; wait for a key
+            0xB8, 0x03, 0x00, //       MOV AX, 0003h
+            0xCD, 0x10, //             INT 10h          ; back to text
+            0xB4, 0x02, //             MOV AH, 02h
+            0xB2, 0x21, //             MOV DL, '!'
+            0xCD, 0x21, //             INT 21h
+            0xB8, 0x00, 0x4C, //       MOV AX, 4C00h
+            0xCD, 0x21, //             INT 21h
+        ],
+    )]);
+    let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+    assert_eq!(code, None, "the program should be waiting for a key");
+
+    let emu = guest.emulator();
+    assert_eq!(emu.frame_size(), (640, 400));
+    let picture = emu.framebuffer();
+    // Color 0Ch is the bright red of the older adapters, and 28h is
+    // the pure red of the color wheel.
+    for place in [0, 1, 640, 641] {
+        assert_eq!(picture[place], 0xFFFF_5555);
+    }
+    for place in [398 * 640 + 638, 399 * 640 + 639] {
+        assert_eq!(picture[place], 0xFFFF_0000);
+    }
+    let lit = picture.iter().filter(|&&dot| dot != 0xFF00_0000).count();
+    assert_eq!(lit, 8);
+
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(0));
+    // Text again, at the size text is, with the screen cleared.
+    assert_eq!(guest.emulator().frame_size(), (720, 400));
+    assert_eq!(guest.row(0), "!");
+}
+
+#[test]
+fn a_program_writes_in_40_columns() {
+    let message: Vec<u8> = (0..45).map(|n| b'a' + n % 26).collect();
+    let mut image = vec![
+        0xB8, 0x01, 0x00, // MOV AX, 0001h
+        0xCD, 0x10, //       INT 10h          ; 40 columns of text
+        0xB4, 0x09, //       MOV AH, 09h
+        0xBA, 0x11, 0x01, // MOV DX, 0111h
+        0xCD, 0x21, //       INT 21h          ; print the message
+        0xB4, 0x08, //       MOV AH, 08h
+        0xCD, 0x21, //       INT 21h          ; wait for a key
+        0xC3, //             RET
+    ];
+    image.extend(message);
+    image.push(b'$');
+    let mut guest = Guest::new(&[("TEST.COM", &image)]);
+    guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+
+    // DOS wrapped the line where the screen ends.
+    assert_eq!(guest.row(0), "abcdefghijklmnopqrstuvwxyzabcdefghijklmn");
+    assert_eq!(guest.row(1), "opqrs");
+
+    // The picture is as wide as ever, with each character twice as
+    // wide. The top left of the 'a' is nowhere near black all the way
+    // across its eighteen dots, and the cell after the fortieth is
+    // the start of the same row, not a forty-first column.
+    let emu = guest.emulator();
+    assert_eq!(emu.frame_size(), (720, 400));
+    let picture = emu.framebuffer();
+    let lit_in = |left: usize, top: usize| {
+        (0..16)
+            .flat_map(|line| (0..18).map(move |dot| (top + line) * 720 + left + dot))
+            .filter(|&place| picture[place] != 0xFF00_0000)
+            .count()
+    };
+    assert!(lit_in(0, 0) > 0);
+    assert!(lit_in(39 * 18, 0) > 0);
+    // Every lit dot of the 'a' has a twin beside it.
+    for line in 0..16 {
+        for pair in 0..9 {
+            let place = line * 720 + pair * 2;
+            assert_eq!(picture[place], picture[place + 1]);
+        }
+    }
+}
