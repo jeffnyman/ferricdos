@@ -58,6 +58,15 @@ pub struct Config {
     /// is gray on black, where a DOS without the driver leaves the
     /// colors on the screen as they were.
     pub ansi: bool,
+    /// How many samples of sound the machine makes for each channel
+    /// in a second of its own time. See
+    /// [`drain_audio`](Emulator::drain_audio).
+    ///
+    /// The default is 48,000. A frontend should ask for the rate its
+    /// sound device runs at, so that nothing has to be converted on
+    /// the way. Zero makes a machine with no sound, which costs a
+    /// little less to run.
+    pub sample_rate: u32,
 }
 
 impl Default for Config {
@@ -67,6 +76,7 @@ impl Default for Config {
             firmware: Firmware::default(),
             cycles_per_step: 12,
             ansi: true,
+            sample_rate: 48_000,
         }
     }
 }
@@ -120,7 +130,7 @@ impl Emulator {
         Self {
             cpu: Cpu::new(config.cpu_model),
             mem,
-            ports: Ports::new(),
+            ports: Ports::with_sample_rate(config.sample_rate),
             dos: Dos::new(config.ansi),
             host,
             firmware: config.firmware,
@@ -378,6 +388,38 @@ impl Emulator {
     /// machine was built.
     pub fn frames(&self) -> u64 {
         self.ports.frames()
+    }
+
+    /// How many moments of sound are waiting to be taken with
+    /// [`drain_audio`](Self::drain_audio). Each is two samples, left
+    /// and right.
+    pub fn audio_available(&self) -> usize {
+        self.ports.audio_available()
+    }
+
+    /// Moves the sound the machine has made into `out`, oldest first,
+    /// and returns how many moments of it were moved.
+    ///
+    /// The samples are signed 16-bit numbers, in stereo: left, right,
+    /// left, right. There are [`Config::sample_rate`] moments for
+    /// every second of the machine's time, so a frame at 70 frames a
+    /// second and 48,000 samples a second makes about 686 of them. As
+    /// many are moved as are waiting and fit in `out`, and the rest
+    /// of `out` is left alone.
+    ///
+    /// Sound is made as the machine runs and kept until it is taken.
+    /// Only about a second is kept. When more than that piles up the
+    /// oldest goes, so a frontend should take the sound after every
+    /// frame.
+    ///
+    /// The machine keeps its own time, which is not quite the sound
+    /// device's. A frontend that plays the samples has to deal with
+    /// the two drifting apart, by running the machine a little more
+    /// or less as its own buffer empties or fills.
+    ///
+    /// So far the only thing that makes sound is the PC speaker.
+    pub fn drain_audio(&mut self, out: &mut [i16]) -> usize {
+        self.ports.drain_audio(out)
     }
 
     /// Reports that a key on the keyboard went down or came up.
@@ -1293,6 +1335,122 @@ mod tests {
         let mut emu = Emulator::new(bare());
         run_from_ram(&mut emu, &SHOWS_A_BLOCK);
         emu
+    }
+
+    /// Sets the timer's third counter making a square wave of 1,193
+    /// pulses, which is 1,000 hertz near enough, and lets it through
+    /// to the speaker.
+    const PLAYS_A_TONE: [u8; 19] = [
+        0xB0, 0xB6, // MOV AL, B6h
+        0xE6, 0x43, // OUT 43h, AL      ; counter 2, both bytes, square wave
+        0xB0, 0xA9, // MOV AL, A9h
+        0xE6, 0x42, // OUT 42h, AL
+        0xB0, 0x04, // MOV AL, 04h
+        0xE6, 0x42, // OUT 42h, AL      ; a count of 04A9h
+        0xE4, 0x61, // IN AL, 61h
+        0x0C, 0x03, // OR AL, 03h
+        0xE6, 0x61, // OUT 61h, AL      ; open the gate and the speaker
+        0xF4, // HLT
+    ];
+
+    /// Runs the machine for `frames` frames and takes the sound it
+    /// made: the left channel, after checking the right is the same.
+    fn sound_of(emu: &mut Emulator, frames: usize) -> Vec<i16> {
+        for _ in 0..frames {
+            emu.step_frame().unwrap();
+        }
+        let mut samples = vec![0; emu.audio_available() * 2];
+        assert_eq!(emu.drain_audio(&mut samples) * 2, samples.len());
+        assert_eq!(emu.audio_available(), 0);
+        samples
+            .chunks(2)
+            .map(|moment| {
+                assert_eq!(moment[0], moment[1]);
+                moment[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_frame_of_a_quiet_machine_is_a_frame_of_silence() {
+        let mut emu = Emulator::new(bare());
+        run_from_ram(&mut emu, &[0xF4]);
+
+        // The first frame is a short one, since it ends where the
+        // first retrace starts. From then on a frame is a seventieth
+        // of a second, or close to it.
+        sound_of(&mut emu, 1);
+        let samples = sound_of(&mut emu, 1);
+        assert!((680..=690).contains(&samples.len()), "{}", samples.len());
+        assert!(samples.iter().all(|&sample| sample == 0));
+    }
+
+    #[test]
+    fn a_program_plays_a_tone_through_the_speaker() {
+        let mut emu = Emulator::new(bare());
+        run_from_ram(&mut emu, &PLAYS_A_TONE);
+
+        // Half a second, give or take.
+        let samples = sound_of(&mut emu, 35);
+        let waves = samples
+            .windows(2)
+            .filter(|pair| pair[0] < 0 && pair[1] >= 0)
+            .count();
+        let hertz = waves * 48_000 / samples.len();
+        assert!((997..=1003).contains(&hertz), "{hertz} hertz");
+    }
+
+    #[test]
+    fn the_tone_is_not_heard_until_the_speaker_is_let_through() {
+        // The same program, except that only the gate is opened: the
+        // counter runs and nothing listens.
+        let mut program = PLAYS_A_TONE;
+        program[15] = 0x01;
+        let mut emu = Emulator::new(bare());
+        run_from_ram(&mut emu, &program);
+
+        let samples = sound_of(&mut emu, 5);
+        assert!(samples.iter().all(|&sample| sample == 0));
+    }
+
+    #[test]
+    fn the_sample_rate_is_the_one_asked_for() {
+        let mut emu = Emulator::new(Config {
+            sample_rate: 22_050,
+            ..bare()
+        });
+        run_from_ram(&mut emu, &PLAYS_A_TONE);
+
+        let samples = sound_of(&mut emu, 35);
+        assert!((10_950..=11_050).contains(&samples.len()));
+        let waves = samples
+            .windows(2)
+            .filter(|pair| pair[0] < 0 && pair[1] >= 0)
+            .count();
+        let hertz = waves * 22_050 / samples.len();
+        assert!((997..=1003).contains(&hertz), "{hertz} hertz");
+    }
+
+    #[test]
+    fn a_machine_with_no_sample_rate_makes_no_sound() {
+        let mut emu = Emulator::new(Config {
+            sample_rate: 0,
+            ..bare()
+        });
+        run_from_ram(&mut emu, &PLAYS_A_TONE);
+
+        assert!(sound_of(&mut emu, 5).is_empty());
+    }
+
+    #[test]
+    fn sound_that_nobody_takes_stops_piling_up_after_a_second() {
+        let mut emu = Emulator::new(bare());
+        run_from_ram(&mut emu, &PLAYS_A_TONE);
+
+        for _ in 0..140 {
+            emu.step_frame().unwrap();
+        }
+        assert_eq!(emu.audio_available(), 48_000);
     }
 
     #[test]

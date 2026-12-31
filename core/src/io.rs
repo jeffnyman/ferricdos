@@ -14,6 +14,7 @@ use crate::memory::Memory;
 use crate::pic::Pic;
 use crate::pit::Pit;
 use crate::ppi::Ppi;
+use crate::speaker::Speaker;
 use crate::vga::Vga;
 use crate::vga::planes::Access;
 
@@ -105,8 +106,8 @@ const SPEAKER_COUNTER: usize = 2;
 /// The ports of one machine, and the devices behind them.
 ///
 /// So far the devices are the interrupt controller, the timer, the
-/// peripheral interface with the keyboard behind it, and the video
-/// adapter. Every other port is unconnected: reads give [`UNCONNECTED`] and writes go nowhere. Devices
+/// peripheral interface with the keyboard and the speaker behind it,
+/// and the video adapter. Every other port is unconnected: reads give [`UNCONNECTED`] and writes go nowhere. Devices
 /// will be added here as they are built.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ports {
@@ -117,6 +118,9 @@ pub struct Ports {
     /// Not behind any port: the keyboard is on the end of a cable, and
     /// the machine only sees what it sends to the peripheral interface.
     keyboard: Keyboard,
+    /// Not behind a port of its own either: it listens to the timer's
+    /// third counter and to one bit of the peripheral interface.
+    speaker: Speaker,
     /// Cycles that have gone by without yet adding up to a timer pulse.
     spare_cycles: u64,
 }
@@ -127,13 +131,25 @@ impl Ports {
         Self::default()
     }
 
+    /// Creates the ports of a machine as [`new`](Self::new) does, with
+    /// a speaker that makes `sample_rate` samples of sound a second.
+    /// The speaker of a machine made with `new` makes none.
+    pub fn with_sample_rate(sample_rate: u32) -> Self {
+        Self {
+            speaker: Speaker::new(sample_rate),
+            ..Self::default()
+        }
+    }
+
     /// Lets time pass for the devices: `cycles` cycles of the
     /// processor's clock.
     ///
     /// The timer counts one pulse for every four cycles, and whatever is
     /// left over is kept for the next call. After each pulse the output
     /// of the timer's first counter is passed on to the interrupt
-    /// controller, which is how the system clock tick gets raised.
+    /// controller, which is how the system clock tick gets raised. The
+    /// speaker hears every pulse too, with the output of the third
+    /// counter and the bit of port B that lets it through.
     ///
     /// The keyboard gets its chance to send here as well, and the video
     /// adapter moves on through the frame it is drawing.
@@ -147,6 +163,8 @@ impl Ports {
         for _ in 0..total / CYCLES_PER_TIMER_PULSE {
             self.pit.tick(1);
             self.pic.set_line(TIMER_REQUEST_LINE, self.pit.output(0));
+            self.speaker
+                .tick(self.pit.output(SPEAKER_COUNTER), self.ppi.speaker_enabled());
         }
 
         self.poll_keyboard();
@@ -196,6 +214,17 @@ impl Ports {
     /// The picture the video adapter last drew.
     pub(crate) fn framebuffer(&self) -> &[u32] {
         self.vga.framebuffer()
+    }
+
+    /// How many moments of sound are waiting. See
+    /// [`Speaker::available`].
+    pub(crate) fn audio_available(&self) -> usize {
+        self.speaker.available()
+    }
+
+    /// Moves waiting sound into `out`. See [`Speaker::drain`].
+    pub(crate) fn drain_audio(&mut self, out: &mut [i16]) -> usize {
+        self.speaker.drain(out)
     }
 
     /// Reports that a key went down or came up. See
