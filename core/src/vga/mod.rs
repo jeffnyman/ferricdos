@@ -45,6 +45,7 @@
 //! which document the hardware of IBM's Video Graphics Array.
 
 pub mod dac;
+pub mod planes;
 
 mod font;
 mod render;
@@ -53,6 +54,7 @@ pub use render::{HEIGHT, WIDTH};
 
 use crate::io::UNCONNECTED;
 use dac::Dac;
+use planes::{Access, Function};
 use render::Picture;
 
 /// The attribute controller's one port for both the register number and
@@ -160,6 +162,35 @@ const RETRACE_END_LINE: u64 = 414;
 const DOTS_PER_FRAME: u64 = DOTS_PER_LINE * LINES_PER_FRAME;
 const RETRACE_START: u64 = RETRACE_START_LINE * DOTS_PER_LINE;
 
+/// The registers that say how the processor reaches video memory:
+/// two of the sequencer's and all nine of the graphics controller's.
+const SEQUENCER_MAP_MASK: usize = 2;
+const SEQUENCER_MEMORY_MODE: usize = 4;
+const GRAPHICS_SET_RESET: usize = 0;
+const GRAPHICS_ENABLE_SET_RESET: usize = 1;
+const GRAPHICS_COLOR_COMPARE: usize = 2;
+const GRAPHICS_DATA_ROTATE: usize = 3;
+const GRAPHICS_READ_MAP_SELECT: usize = 4;
+const GRAPHICS_MODE_REGISTER: usize = 5;
+const GRAPHICS_MISCELLANEOUS: usize = 6;
+const GRAPHICS_COLOR_DONT_CARE: usize = 7;
+const GRAPHICS_BIT_MASK: usize = 8;
+
+/// In the sequencer's memory mode register: the low two bits of an
+/// address choose the plane.
+const CHAIN_4: u8 = 0x08;
+
+/// In the graphics controller's mode register: reads compare colors.
+const READ_MODE_1: u8 = 0x08;
+
+/// In the graphics controller's miscellaneous register: the adapter
+/// is in a graphics mode. The two bits above it say where video
+/// memory appears, and these are the two values that put it at
+/// `A0000h`.
+const GRAPHICS_MODE: u8 = 0x01;
+const MAP_A0000_128K: u8 = 0;
+const MAP_A0000_64K: u8 = 1;
+
 /// A group of registers behind a pair of ports: one port chooses a
 /// register by number and the other reads or writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,11 +218,15 @@ impl<const N: usize> Indexed<N> {
             .unwrap_or_default()
     }
 
-    /// Sets the chosen register. A number with no register behind it
-    /// takes the value nowhere.
-    fn write(&mut self, value: u8) {
-        if let Some(register) = self.values.get_mut(self.index as usize) {
-            *register = value;
+    /// Sets the chosen register, and says whether there was one. A
+    /// number with no register behind it takes the value nowhere.
+    fn write(&mut self, value: u8) -> bool {
+        match self.values.get_mut(self.index as usize) {
+            Some(register) => {
+                *register = value;
+                true
+            }
+            None => false,
         }
     }
 }
@@ -210,6 +245,9 @@ pub struct Vga {
     /// as a register's value. Otherwise it takes it as a register number.
     attribute_expects_value: bool,
     dac: Dac,
+    /// Whether a register that [`access`](Self::access) is made from
+    /// has been written since it was last taken.
+    access_changed: bool,
     /// How far into the frame the beam is, in dots. The frame starts at
     /// the first dot of the first line shown.
     dot: u64,
@@ -265,10 +303,10 @@ impl Vga {
             ATTRIBUTE_WRITE => self.write_attribute(value),
             MISC_WRITE => self.misc_output = value,
             SEQUENCER_INDEX => self.sequencer.index = value,
-            SEQUENCER_DATA => self.sequencer.write(value),
+            SEQUENCER_DATA => self.access_changed |= self.sequencer.write(value),
             DAC_BASE..=DAC_LAST => self.dac.write((port - DAC_BASE) as u8, value),
             GRAPHICS_INDEX => self.graphics.index = value,
-            GRAPHICS_DATA => self.graphics.write(value),
+            GRAPHICS_DATA => self.access_changed |= self.graphics.write(value),
             _ => match port.checked_sub(self.crtc_base()) {
                 Some(0) => self.crtc.index = value,
                 Some(CRTC_DATA) => self.write_crtc(value),
@@ -304,6 +342,45 @@ impl Vga {
     /// the top.
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// How the processor's reads and writes reach video memory, as
+    /// the sequencer's and the graphics controller's registers have
+    /// it. The memory itself is not in the adapter; see [`planes`].
+    pub fn access(&self) -> Access {
+        let sequencer = &self.sequencer.values;
+        let graphics = &self.graphics.values;
+        let memory_map = graphics[GRAPHICS_MISCELLANEOUS] >> 2 & 0b11;
+        Access {
+            planar: graphics[GRAPHICS_MISCELLANEOUS] & GRAPHICS_MODE != 0
+                && matches!(memory_map, MAP_A0000_128K | MAP_A0000_64K),
+            wide: memory_map == MAP_A0000_128K,
+            chain_4: sequencer[SEQUENCER_MEMORY_MODE] & CHAIN_4 != 0,
+            plane_mask: sequencer[SEQUENCER_MAP_MASK] & 0b1111,
+            write_mode: graphics[GRAPHICS_MODE_REGISTER] & 0b11,
+            read_compares: graphics[GRAPHICS_MODE_REGISTER] & READ_MODE_1 != 0,
+            read_plane: graphics[GRAPHICS_READ_MAP_SELECT] & 0b11,
+            set_reset: graphics[GRAPHICS_SET_RESET] & 0b1111,
+            enable_set_reset: graphics[GRAPHICS_ENABLE_SET_RESET] & 0b1111,
+            color_compare: graphics[GRAPHICS_COLOR_COMPARE] & 0b1111,
+            color_dont_care: graphics[GRAPHICS_COLOR_DONT_CARE] & 0b1111,
+            rotate: graphics[GRAPHICS_DATA_ROTATE] & 0b111,
+            function: match graphics[GRAPHICS_DATA_ROTATE] >> 3 & 0b11 {
+                0 => Function::Replace,
+                1 => Function::And,
+                2 => Function::Or,
+                _ => Function::Xor,
+            },
+            bit_mask: graphics[GRAPHICS_BIT_MASK],
+        }
+    }
+
+    /// The same, if a program has written to the sequencer or the
+    /// graphics controller since this was last asked, and nothing if
+    /// not. The machine asks after every step, and nearly always the
+    /// answer is that nothing has changed.
+    pub fn take_access(&mut self) -> Option<Access> {
+        std::mem::take(&mut self.access_changed).then(|| self.access())
     }
 
     /// The color table.
@@ -775,5 +852,113 @@ mod tests {
             assert_eq!(vga.read(port), 0xFF, "port {port:03X}h");
         }
         assert_eq!(vga, before);
+    }
+
+    // --- How memory is reached ---------------------------------------------
+
+    fn set(vga: &mut Vga, index_port: u16, register: u8, value: u8) {
+        vga.write(index_port, register);
+        vga.write(index_port + 1, value);
+    }
+
+    #[test]
+    fn at_power_on_the_planes_are_not_in_use() {
+        let vga = Vga::new();
+        // With every register zero, the window would be the wide one.
+        assert_eq!(
+            vga.access(),
+            Access {
+                wide: true,
+                ..Access::default()
+            }
+        );
+        assert!(!vga.access().planar);
+    }
+
+    #[test]
+    fn the_planes_are_in_use_in_a_graphics_mode_mapped_at_a0000() {
+        let mut vga = Vga::new();
+        // Graphics, 64 KB at A0000h: what the sixteen-color modes set.
+        set(&mut vga, GRAPHICS_INDEX, 6, 0x05);
+        assert!(vga.access().planar);
+        assert!(!vga.access().wide);
+        // Graphics, 128 KB at A0000h.
+        set(&mut vga, GRAPHICS_INDEX, 6, 0x01);
+        assert!(vga.access().planar);
+        assert!(vga.access().wide);
+        // Text at B8000h, and the CGA's graphics modes there.
+        set(&mut vga, GRAPHICS_INDEX, 6, 0x0E);
+        assert!(!vga.access().planar);
+        set(&mut vga, GRAPHICS_INDEX, 6, 0x0F);
+        assert!(!vga.access().planar);
+        // Text mapped at A0000h is still text.
+        set(&mut vga, GRAPHICS_INDEX, 6, 0x04);
+        assert!(!vga.access().planar);
+    }
+
+    #[test]
+    fn the_registers_are_read_into_their_fields() {
+        let mut vga = Vga::new();
+        set(&mut vga, SEQUENCER_INDEX, 2, 0xF5);
+        set(&mut vga, SEQUENCER_INDEX, 4, 0x0E);
+        set(&mut vga, GRAPHICS_INDEX, 0, 0xFA);
+        set(&mut vga, GRAPHICS_INDEX, 1, 0xF3);
+        set(&mut vga, GRAPHICS_INDEX, 2, 0xF9);
+        set(&mut vga, GRAPHICS_INDEX, 3, 0b0001_0101);
+        set(&mut vga, GRAPHICS_INDEX, 4, 0xFE);
+        set(&mut vga, GRAPHICS_INDEX, 5, 0b0100_1010);
+        set(&mut vga, GRAPHICS_INDEX, 7, 0xF7);
+        set(&mut vga, GRAPHICS_INDEX, 8, 0x3C);
+        assert_eq!(
+            vga.access(),
+            Access {
+                planar: false,
+                wide: true,
+                chain_4: true,
+                plane_mask: 0x5,
+                write_mode: 2,
+                read_compares: true,
+                read_plane: 2,
+                set_reset: 0xA,
+                enable_set_reset: 0x3,
+                color_compare: 0x9,
+                color_dont_care: 0x7,
+                rotate: 5,
+                function: Function::Or,
+                bit_mask: 0x3C,
+            }
+        );
+    }
+
+    #[test]
+    fn the_four_functions_have_their_numbers() {
+        let mut vga = Vga::new();
+        let expected = [
+            Function::Replace,
+            Function::And,
+            Function::Or,
+            Function::Xor,
+        ];
+        for (number, function) in expected.into_iter().enumerate() {
+            set(&mut vga, GRAPHICS_INDEX, 3, (number as u8) << 3);
+            assert_eq!(vga.access().function, function);
+        }
+    }
+
+    #[test]
+    fn the_settings_are_handed_over_once_after_a_change() {
+        let mut vga = Vga::new();
+        assert_eq!(vga.take_access(), None);
+        set(&mut vga, GRAPHICS_INDEX, 8, 0xFF);
+        assert_eq!(vga.take_access().map(|access| access.bit_mask), Some(0xFF));
+        assert_eq!(vga.take_access(), None);
+        set(&mut vga, SEQUENCER_INDEX, 2, 0x0F);
+        assert!(vga.take_access().is_some());
+        // Choosing a register is not changing one, and neither is
+        // writing to another part of the card.
+        vga.write(GRAPHICS_INDEX, 3);
+        vga.write(SEQUENCER_INDEX, 1);
+        vga.write(MISC_WRITE, 0x67);
+        assert_eq!(vga.take_access(), None);
     }
 }
