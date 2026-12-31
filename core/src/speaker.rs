@@ -17,13 +17,22 @@
 //! A frontend wants samples, not a wire, so this turns one into the
 //! other. The timer's clock pulses about 1.19 million times a second
 //! and a sound device takes perhaps 48,000 samples in that time, so
-//! each sample covers some 25 pulses. A sample is the share of its
-//! pulses during which the wire was high. All of it is whole-number
+//! each sample covers some 25 pulses. A sample is the average of
+//! where the cone was over its pulses. All of it is whole-number
 //! arithmetic, so the same program makes the same samples every time.
 //!
-//! Two things here come from no specification, because none describes
-//! what a paper cone does with a square wave:
+//! Three things here come from no specification, because none
+//! describes what a paper cone does with a square wave:
 //!
+//! - The cone is slow. A program can flip the wire far faster than
+//!   anyone can hear, and programs do: a common way to make a game
+//!   quiet without touching the speaker bit is to give the counter a
+//!   tone of 30,000 hertz or so. A real cone hardly moves at that.
+//!   Samples taken straight from the wire would turn such a tone
+//!   into a whine that is not there, because a tone above half the
+//!   sample rate comes out as a lower one. So the wire goes through
+//!   two stages of smoothing first, each letting through what is
+//!   below about 6,000 hertz, and that number is my choice.
 //! - The samples have their resting level taken out. The wire can
 //!   rest high for as long as a program likes, and a speaker cannot
 //!   hold a steady push as sound. The level is followed with a time
@@ -53,6 +62,12 @@ const LEVEL_RATE: i64 = 20;
 /// step, so that it can move by less than one step at a time.
 const LEVEL_SHIFT: u32 = 16;
 
+/// How slow the cone is: each stage of smoothing closes this share,
+/// one over two to this power, of its gap with every pulse. A
+/// thirty-second per pulse lets through what is below about 5,900
+/// hertz.
+const CONE_SHIFT: u32 = 5;
+
 /// How many samples one moment of sound takes: left and right.
 const CHANNELS: usize = 2;
 
@@ -66,9 +81,13 @@ pub struct Speaker {
     /// that a sample is finished when this reaches
     /// [`PULSES_PER_SECOND`].
     phase: u32,
-    /// The pulses of the current sample during which the wire was
-    /// high.
-    high: u32,
+    /// The two stages of smoothing between the wire and the cone, in
+    /// units of 1/65536 of a sample step. The second is where the
+    /// cone is.
+    cone: [i64; 2],
+    /// Where the cone was at each pulse of the current sample, added
+    /// up.
+    sum: i64,
     /// The pulses of the current sample so far.
     pulses: u32,
     /// The resting level, in units of 1/65536 of a sample step.
@@ -107,8 +126,15 @@ impl Speaker {
             return;
         }
 
+        let wire = if timer_output && data {
+            SWING << LEVEL_SHIFT
+        } else {
+            0
+        };
+        self.cone[0] += (wire - self.cone[0]) >> CONE_SHIFT;
+        self.cone[1] += (self.cone[0] - self.cone[1]) >> CONE_SHIFT;
+        self.sum += self.cone[1];
         self.pulses += 1;
-        self.high += u32::from(timer_output && data);
         self.phase += self.sample_rate;
         if self.phase >= PULSES_PER_SECOND {
             self.phase -= PULSES_PER_SECOND;
@@ -138,16 +164,17 @@ impl Speaker {
 
     /// Turns the pulses counted so far into one moment of sound.
     fn finish_sample(&mut self) {
-        let raw = SWING * i64::from(self.high) / i64::from(self.pulses);
-        self.high = 0;
+        // Where the cone was on average, still in the small units.
+        let raw = self.sum / i64::from(self.pulses);
+        self.sum = 0;
         self.pulses = 0;
 
         // The resting level moves a small part of the way toward the
         // wire with every sample, and what is heard is how far the
         // wire is from it.
         let rate = i64::from(self.sample_rate).max(LEVEL_RATE);
-        self.level += ((raw << LEVEL_SHIFT) - self.level) * LEVEL_RATE / rate;
-        let sample = (raw - (self.level >> LEVEL_SHIFT)) as i16;
+        self.level += (raw - self.level) * LEVEL_RATE / rate;
+        let sample = ((raw - self.level) >> LEVEL_SHIFT) as i16;
 
         // About a second is kept. Past that the oldest sound goes, so
         // that a frontend which fell behind hears a skip and then the
@@ -266,7 +293,7 @@ mod tests {
         let samples = taken(&mut speaker);
         // The push is heard as it happens, and half a second later
         // nothing of it is left.
-        assert!(samples[0] > 8000);
+        assert!(samples[..48].iter().any(|&sample| sample > 8000));
         assert!(samples[24_000..].iter().all(|sample| sample.abs() <= 1));
     }
 
@@ -285,14 +312,39 @@ mod tests {
     #[test]
     fn a_pulse_shorter_than_a_sample_is_still_heard() {
         // One sample covers about 25 pulses. The wire is high for 5
-        // of them, and the sample is a fifth of the way up.
+        // of them and then low for good. The cone is slow, so the
+        // push is spread over a few samples, and all of it arrives:
+        // a fifth of a sample at full swing.
         let mut speaker = Speaker::new(48_000);
-        for pulse in 0..25 {
+        for pulse in 0..1000 {
             speaker.tick(true, pulse < 5);
         }
         let samples = taken(&mut speaker);
-        assert_eq!(samples.len(), 1);
-        assert!((1500..=1700).contains(&samples[0]), "{}", samples[0]);
+        assert!(samples[0] > 0);
+        let whole: i64 = samples.iter().map(|&sample| i64::from(sample)).sum();
+        assert!((1450..=1650).contains(&whole), "{whole}");
+    }
+
+    #[test]
+    fn a_tone_too_high_to_hear_is_close_to_silence() {
+        // A count of 36 is 33,000 hertz, which is how some games keep
+        // the speaker quiet between notes. Straight from the wire it
+        // would come out as a loud tone near 15,000 hertz.
+        let mut speaker = Speaker::new(48_000);
+        play(&mut speaker, 18, PULSES_PER_SECOND);
+        let samples = taken(&mut speaker);
+        let loudest = samples[24_000..].iter().map(|s| s.abs()).max().unwrap();
+        assert!(loudest < 100, "{loudest}");
+    }
+
+    #[test]
+    fn a_tone_in_the_middle_of_hearing_keeps_most_of_its_swing() {
+        // 3,000 hertz or so: 199 pulses up and 199 down.
+        let mut speaker = Speaker::new(48_000);
+        play(&mut speaker, 199, PULSES_PER_SECOND);
+        let samples = taken(&mut speaker);
+        let loudest = samples[24_000..].iter().map(|s| s.abs()).max().unwrap();
+        assert!(i64::from(loudest) > SWING * 2 / 5, "{loudest}");
     }
 
     #[test]
