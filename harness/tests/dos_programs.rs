@@ -1345,3 +1345,59 @@ fn a_program_draws_in_256_colors() {
     guest.step_frame();
     assert_eq!(guest.emulator().exit_code(), Some(0));
 }
+
+#[test]
+fn a_program_draws_in_sixteen_colors() {
+    // As for 256 colors, the program changes text mode into a
+    // graphics mode by hand: here 640 by 400 in sixteen colors, a
+    // bit to a dot in each of four planes. It draws one dot through
+    // one plane and one through all four.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xBE, 0x31, 0x01, //       MOV SI, 0131h    ; the table
+            0xB9, 0x06, 0x00, //       MOV CX, 6
+            0xAD, //                next: LODSW
+            0x92, //                   XCHG DX, AX      ; the port
+            0xAD, //                   LODSW
+            0xEF, //                   OUT DX, AX       ; register, value
+            0xE2, 0xFA, //             LOOP next
+            0xB8, 0x00, 0xA0, //       MOV AX, A000h
+            0x8E, 0xC0, //             MOV ES, AX
+            0xBA, 0xC4, 0x03, //       MOV DX, 3C4h
+            0xB8, 0x02, 0x04, //       MOV AX, 0402h    ; the third plane only
+            0xEF, //                   OUT DX, AX
+            0x26, 0xC6, 0x06, 0x00, 0x00, 0x80, // MOV BYTE ES:[0000h], 80h
+            0xB8, 0x02, 0x0F, //       MOV AX, 0F02h    ; all four planes
+            0xEF, //                   OUT DX, AX
+            0x26, 0xC6, 0x06, 0xFF, 0x7C, 0x01, // MOV BYTE ES:[7CFFh], 01h
+            0xB4, 0x08, //             MOV AH, 08h
+            0xCD, 0x21, //             INT 21h          ; wait for a key
+            0xB8, 0x00, 0x4C, //       MOV AX, 4C00h
+            0xCD, 0x21, //             INT 21h
+            // Port, then register number and value.
+            0xC4, 0x03, 0x01, 0x01, // sequencer 1: eight dots to a character
+            0xC4, 0x03, 0x04, 0x06, // sequencer 4: the planes as they are
+            0xCE, 0x03, 0x05, 0x00, // graphics 5: write mode 0
+            0xCE, 0x03, 0x06, 0x05, // graphics 6: graphics, at A000h
+            0xD4, 0x03, 0x09, 0x40, // CRT 9: every line its own row
+            0xD4, 0x03, 0x17, 0xE3, // CRT 17h: count in bytes
+        ],
+    )]);
+    let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+    assert_eq!(code, None, "the program should be waiting for a key");
+
+    let emu = guest.emulator();
+    assert_eq!(emu.frame_size(), (640, 400));
+    let picture = emu.framebuffer();
+    // Color 4 is red and color 15 is white, by way of the palette
+    // the BIOS set for text.
+    assert_eq!(picture[0], 0xFFAA_0000);
+    assert_eq!(picture[640 * 400 - 1], 0xFFFF_FFFF);
+    let lit = picture.iter().filter(|&&dot| dot != 0xFF00_0000).count();
+    assert_eq!(lit, 2);
+
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(0));
+}
