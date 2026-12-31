@@ -73,6 +73,11 @@ impl Memory {
         &self.video
     }
 
+    /// The video adapter's memory, for the BIOS to draw in.
+    pub fn video_mut(&mut self) -> &mut VideoMemory {
+        &mut self.video
+    }
+
     /// Makes everything from a physical address to the top of memory
     /// read-only, as ROM is.
     ///

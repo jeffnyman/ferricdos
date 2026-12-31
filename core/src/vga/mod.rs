@@ -48,7 +48,7 @@
 pub mod dac;
 pub mod planes;
 
-mod font;
+pub(crate) mod font;
 mod render;
 mod timing;
 

@@ -18,9 +18,16 @@
 //! eight pages of text, each a screenful, and a program can write to
 //! any of them while showing another.
 //!
-//! In the graphics modes only setting the mode and choosing a page
-//! are done so far. The functions that put text on the screen keep
-//! track of the cursor there and draw nothing.
+//! In the graphics modes the same functions work, and the BIOS draws
+//! the characters itself, dot by dot. That and the functions that set
+//! and read single dots are in [`graphics`](super::graphics). The
+//! functions that change the colors are in
+//! [`palette`](super::palette), and the ones that choose a font in
+//! [`fonts`](super::fonts).
+//!
+//! A few functions are not here: the light pen (04h), the fonts of
+//! the text modes (most of 11h), the alternate functions (12h), and
+//! saving and restoring the adapter's state (1Bh and 1Ch).
 //!
 //! What each function takes and returns, and the video fields of the
 //! BIOS data area, follow the interrupt 10h entries and the memory map
@@ -39,7 +46,8 @@
 //! Video Seven's is used. The columns, rows, character height and
 //! page size of each mode are from Video Seven's table alone.
 
-use super::data_area;
+use super::graphics::Screen;
+use super::{data_area, fonts, palette, rom};
 use crate::cpu::{Cpu, Reg8, Reg16, SegReg};
 use crate::io::{IoBus, Ports};
 use crate::memory::{Memory, physical_address};
@@ -48,10 +56,11 @@ use crate::memory::{Memory, physical_address};
 /// screen.
 const KEEP_SCREEN: u8 = 0x80;
 
-/// How many rows of text the screen has in every mode, and how many
-/// pages of text there are behind it in a text mode. How many columns
-/// there are depends on the mode, and is kept in the data area.
-pub(super) const ROWS: u8 = 25;
+/// How many rows of text the screen has in most modes, and how many
+/// pages of text there are behind it in a text mode. How many rows
+/// and columns there really are depends on the mode, and is kept in
+/// the data area.
+const ROWS: u8 = 25;
 const PAGES: u8 = 8;
 
 /// Where the text modes' video memory starts, and how much of it there
@@ -103,7 +112,7 @@ const CRTC_VERTICAL_RETRACE_END: u8 = 0x11;
 /// Where a mode keeps what it shows, which decides how the screen is
 /// cleared and how a page is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// Characters and attributes at `B8000h`.
     Text,
     /// Dots at `B8000h`, laid out as on the CGA.
@@ -114,7 +123,7 @@ enum Kind {
 
 /// Which colors a mode loads into the color table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Colors {
+pub(super) enum Colors {
     /// The 64 colors of the EGA's better monitor. See [`ega_color`].
     Ega,
     /// The sixteen colors of the CGA's monitor, arranged as the modes
@@ -125,17 +134,17 @@ enum Colors {
 }
 
 /// Everything that setting a mode needs to know about it.
-struct Mode {
-    kind: Kind,
-    columns: u8,
+pub(super) struct Mode {
+    pub(super) kind: Kind,
+    pub(super) columns: u8,
     /// The number of the last row of text.
-    last_row: u8,
+    pub(super) last_row: u8,
     /// How many lines tall a character is.
-    character_height: u8,
+    pub(super) character_height: u8,
     /// How many bytes of video memory a page takes.
-    page_bytes: u16,
-    pages: u8,
-    colors: Colors,
+    pub(super) page_bytes: u16,
+    pub(super) pages: u8,
+    pub(super) colors: Colors,
     /// What the CGA's mode and color registers would hold, for the
     /// modes that adapter had.
     cga_registers: Option<(u8, u8)>,
@@ -154,14 +163,14 @@ struct Mode {
 /// sixteen colors is found, among the EGA's 64. The odd one out is
 /// color 6, which goes to entry 14h to come out brown and not dark
 /// yellow.
-const EGA_PALETTE: [u8; 16] = [
+pub(super) const EGA_PALETTE: [u8; 16] = [
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
 ];
 
 /// The palette of the sixteen-color modes with 200 lines, which were
 /// made for the CGA's monitor: the bright colors are sixteen entries
 /// up from the plain ones.
-const CGA_MONITOR_PALETTE: [u8; 16] = [
+pub(super) const CGA_MONITOR_PALETTE: [u8; 16] = [
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
 ];
 
@@ -455,7 +464,7 @@ fn mode_named(number: u8) -> Option<&'static Mode> {
 /// What the BIOS knows about the mode the screen is in. A program can
 /// write anything to the data area, so a mode number that is not one
 /// is taken as 80 columns of text.
-fn current_mode(mem: &Memory) -> &'static Mode {
+pub(super) fn current_mode(mem: &Memory) -> &'static Mode {
     const FALLBACK: Mode = text_80(0x29);
     mode_named(mem.read_u8(data_area::address(data_area::VIDEO_MODE))).unwrap_or(&FALLBACK)
 }
@@ -501,12 +510,34 @@ pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
         }
         0x08 => {
             let [column, row] = cursor_word(mem, bh).to_le_bytes();
-            let place = cell(mem, bh.min(PAGES - 1), row, column);
-            cpu.regs.set16(Reg16::AX, mem.read_u16(place));
+            let found = match Screen::of(mem, bh) {
+                // In graphics there is no attribute to give back.
+                Some(screen) => u16::from(screen.read(mem, row, column)),
+                None => mem.read_u16(cell(mem, bh.min(PAGES - 1), row, column)),
+            };
+            cpu.regs.set16(Reg16::AX, found);
         }
         0x09 => write_character(mem, bh, al, Some(bl), cx),
-        0x0A => write_character(mem, bh, al, None, cx),
-        0x0E => teletype(mem, ports, active_page(mem), al, None),
+        // In graphics every character is drawn in some color, so the
+        // two functions that leave the colors alone in text take one
+        // there, in BL.
+        0x0A => write_character(mem, bh, al, in_graphics(mem).then_some(bl), cx),
+        0x0B => palette::set_cga_colors(mem, ports, bh, bl),
+        0x0C => {
+            if let Some(screen) = Screen::of(mem, bh) {
+                screen.write_dot(mem, cx, cpu.regs.get16(Reg16::DX), al);
+            }
+        }
+        0x0D => {
+            if let Some(screen) = Screen::of(mem, bh) {
+                let color = screen.read_dot(mem, cx, cpu.regs.get16(Reg16::DX));
+                cpu.regs.set8(Reg8::AL, color);
+            }
+        }
+        0x0E => {
+            let color = in_graphics(mem).then_some(bl);
+            teletype(mem, ports, active_page(mem), al, color);
+        }
         0x0F => {
             let mode = mem.read_u8(data_area::address(data_area::VIDEO_MODE));
             let kept = mem.read_u8(data_area::address(data_area::ADAPTER_INFO)) & KEEP_SCREEN;
@@ -514,6 +545,8 @@ pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
             cpu.regs.set8(Reg8::AH, columns(mem));
             cpu.regs.set8(Reg8::BH, active_page(mem));
         }
+        0x10 => palette::palette_service(cpu, mem, ports),
+        0x11 => fonts::font_service(cpu, mem),
         0x13 => {
             let string = (cpu.regs.seg(SegReg::ES), cpu.regs.get16(Reg16::BP));
             write_string(mem, ports, al, bh, bl, cx, (dh, dl), string);
@@ -574,6 +607,16 @@ pub(super) fn set_mode(mem: &mut Memory, ports: &mut Ports, number: u8) {
     for page in 0..PAGES {
         set16(data_area::CURSOR_POSITIONS + u16::from(page) * 2, 0);
     }
+
+    // The font for drawing text in graphics, at the height the mode's
+    // characters have. Vector 43h is set in the text modes as well,
+    // where nothing draws from it.
+    let font = match mode.character_height {
+        8 => rom::SMALL_FONT,
+        14 => rom::MEDIUM_FONT,
+        _ => rom::LARGE_FONT,
+    };
+    fonts::set_vector(mem, fonts::FONT_VECTOR, rom::SEGMENT, font);
 
     if !keep_screen {
         match mode.kind {
@@ -876,9 +919,15 @@ pub(super) fn move_cursor(mem: &mut Memory, ports: &mut Ports, row: u8, column: 
     set_cursor_position(mem, ports, page, row, column);
 }
 
-/// Puts a character and its attribute on the page being shown.
+/// Puts a character and its attribute on the page being shown. In
+/// graphics the attribute's foreground is the color it is drawn in.
 pub(super) fn put_on_screen(mem: &mut Memory, row: u8, column: u8, character: u8, attribute: u8) {
     let page = active_page(mem);
+    let attribute = if in_graphics(mem) {
+        attribute & 0x0F
+    } else {
+        attribute
+    };
     put(mem, page, row, column, character, Some(attribute));
 }
 
@@ -892,7 +941,26 @@ pub(super) fn scroll_screen(
     bottom_right: (u8, u8),
 ) {
     let page = active_page(mem);
+    // The attribute is one for text. In graphics the lines left empty
+    // are black.
+    let attribute = if in_graphics(mem) { 0 } else { attribute };
     scroll(mem, page, false, lines, attribute, top_left, bottom_right);
+}
+
+/// Whether the screen is in a graphics mode.
+fn in_graphics(mem: &Memory) -> bool {
+    current_mode(mem).kind != Kind::Text
+}
+
+/// How many rows of text the screen has in the mode it is in.
+///
+/// A program can write anything to the data area, so a count that
+/// could not be one is taken as 25.
+pub(super) fn rows(mem: &Memory) -> u8 {
+    match mem.read_u8(data_area::address(data_area::LAST_ROW)) {
+        last @ 1..=98 => last + 1,
+        _ => ROWS,
+    }
 }
 
 /// How many columns of text the screen has in the mode it is in.
@@ -955,13 +1023,13 @@ fn scroll(
     (top, left): (u8, u8),
     (bottom, right): (u8, u8),
 ) {
-    // Text in the graphics modes is not drawn yet.
-    if current_mode(mem).kind != Kind::Text {
-        return;
-    }
-    let bottom = bottom.min(ROWS - 1);
+    let bottom = bottom.min(rows(mem) - 1);
     let right = right.min(columns(mem) - 1);
     if top > bottom || left > right {
+        return;
+    }
+    if let Some(screen) = Screen::of(mem, page) {
+        screen.scroll(mem, down, lines, attribute, (top, left), (bottom, right));
         return;
     }
     let height = bottom - top + 1;
@@ -1006,7 +1074,7 @@ fn write_character(mem: &mut Memory, page: u8, character: u8, attribute: Option<
     let [column, row] = cursor_word(mem, page).to_le_bytes();
     let columns = u32::from(columns(mem));
     let first = u32::from(row) * columns + u32::from(column);
-    let end = u32::from(ROWS) * columns;
+    let end = u32::from(rows(mem)) * columns;
 
     for place in (first..end).take(usize::from(count)) {
         let row = (place / columns) as u8;
@@ -1016,10 +1084,12 @@ fn write_character(mem: &mut Memory, page: u8, character: u8, attribute: Option<
 }
 
 /// Puts one character at a row and column of a page, with an attribute
-/// if one is given.
+/// if one is given. In graphics the attribute is the color to draw
+/// in, and without one the character is drawn in gray.
 fn put(mem: &mut Memory, page: u8, row: u8, column: u8, character: u8, attribute: Option<u8>) {
-    // Text in the graphics modes is not drawn yet.
-    if current_mode(mem).kind != Kind::Text {
+    if let Some(screen) = Screen::of(mem, page) {
+        let color = attribute.unwrap_or(GRAY_ON_BLACK);
+        screen.draw(mem, row, column, character, color);
         return;
     }
     let place = cell(mem, page, row, column);
@@ -1041,8 +1111,9 @@ fn put(mem: &mut Memory, page: u8, row: u8, column: u8, character: u8, attribute
 fn teletype(mem: &mut Memory, ports: &mut Ports, page: u8, character: u8, attribute: Option<u8>) {
     let [column, row] = cursor_word(mem, page).to_le_bytes();
     let columns = columns(mem);
+    let rows = rows(mem);
     let mut column = column.min(columns - 1);
-    let mut row = row.min(ROWS - 1);
+    let mut row = row.min(rows - 1);
 
     match character {
         BELL => return,
@@ -1059,12 +1130,16 @@ fn teletype(mem: &mut Memory, ports: &mut Ports, page: u8, character: u8, attrib
         }
     }
 
-    if row == ROWS {
-        row = ROWS - 1;
+    if row == rows {
+        row = rows - 1;
         // The new row at the bottom takes the attribute of what the
-        // cursor was over before the scroll.
-        let fill = mem.read_u8(cell(mem, page, row, column) + 1);
-        scroll(mem, page, false, 1, fill, (0, 0), (ROWS - 1, columns - 1));
+        // cursor was over before the scroll. In graphics it is black.
+        let fill = if in_graphics(mem) {
+            0
+        } else {
+            mem.read_u8(cell(mem, page, row, column) + 1)
+        };
+        scroll(mem, page, false, 1, fill, (0, 0), (rows - 1, columns - 1));
     }
     set_cursor_position(mem, ports, page, row, column);
 }
@@ -1474,7 +1549,9 @@ mod tests {
         let mut machine = set_up();
         let before = machine.clone();
 
-        for ax in [0x0400, 0x0B00, 0x1003, 0x1130, 0x1A01, 0x4F00, 0xFF00] {
+        for ax in [
+            0x0400, 0x0B02, 0x1004, 0x1100, 0x1131, 0x1200, 0x1A01, 0x4F00, 0xFF00,
+        ] {
             let registers = call(&mut machine, ax, 0x1111, 0x2222, 0x3333);
             assert_eq!(registers, [ax, 0x1111, 0x2222, 0x3333], "{ax:04X}");
         }
@@ -2253,21 +2330,5 @@ mod tests {
             call(&mut machine, 0x0500 | pages, 0, 0, 0);
             assert_eq!(machine.1.read_u8(0x00462), (pages - 1) as u8, "{mode:02X}");
         }
-    }
-
-    #[test]
-    fn text_written_in_a_graphics_mode_moves_the_cursor_and_draws_nothing() {
-        let mut machine = set_up();
-        call(&mut machine, 0x0004, 0, 0, 0);
-
-        for character in *b"hello" {
-            call(&mut machine, 0x0E00 | u16::from(character), 0, 0, 0);
-        }
-        call(&mut machine, 0x0941, 0x0007, 5, 0);
-        call(&mut machine, 0x0600, 0x0700, 0x0000, 0x184F);
-
-        let [.., dx] = call(&mut machine, 0x0300, 0, 0, 0);
-        assert_eq!(dx, 0x0005);
-        assert!((0xB8000..0xBC000).all(|address| machine.1.read_u8(address) == 0));
     }
 }
