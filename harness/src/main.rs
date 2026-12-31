@@ -46,6 +46,8 @@ Options, which come before the directory:
   --frames <count>   give up after this many frames (default 700,
                      which is about ten seconds)
   --pace <frames>    frames from one keystroke to the next (default 4)
+  --calls <count>    list this many of the program's last interrupt
+                     calls (default 16)
   --cpu <model>      8088 (the default) or 80186
   --no-ansi          run without the ANSI console driver, as on a PC
                      that has not loaded ANSI.SYS
@@ -104,6 +106,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
             "--keys" => options.script = keys::script(&value("a script")?)?,
             "--frames" => options.frames = number(&argument, &value("a count")?)?,
             "--pace" => options.pace = number(&argument, &value("a count")?)?,
+            "--calls" => options.calls = number(&argument, &value("a count")?)? as usize,
             "--cpu" => {
                 cpu_model = match value("a model")?.as_str() {
                     "8088" => CpuModel::Intel8088,
@@ -261,6 +264,8 @@ mod tests {
             "70",
             "--pace",
             "2",
+            "--calls",
+            "200",
             "--keys",
             "y{enter}",
             "--cpu",
@@ -278,6 +283,7 @@ mod tests {
         .unwrap();
         assert_eq!(request.options.frames, 70);
         assert_eq!(request.options.pace, 2);
+        assert_eq!(request.options.calls, 200);
         assert_eq!(request.options.script.len(), 2);
         assert_eq!(request.cpu_model, CpuModel::Intel80186);
         assert!(request.read_only);

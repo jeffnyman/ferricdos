@@ -41,8 +41,8 @@ const DOS: u8 = 0x21;
 /// The error code DOS gives for a function it does not have.
 const INVALID_FUNCTION: u16 = 1;
 
-/// How many of the latest calls are kept.
-const RECENT: usize = 16;
+/// How many of the latest calls are kept unless more are asked for.
+pub const RECENT: usize = 16;
 
 /// How many of the latest instructions are kept.
 const TRAIL: usize = 24;
@@ -128,13 +128,15 @@ struct Waiting {
 }
 
 /// Keeps count of the software interrupts a program calls.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Tracer {
     /// Calls by interrupt and function (`AH`).
     tally: BTreeMap<(u8, u8), Tally>,
     /// The latest calls, oldest first, each with its place in the
     /// count of all calls.
     recent: VecDeque<(u64, Call)>,
+    /// How many of the latest calls to keep.
+    keep: usize,
     waiting: Vec<Waiting>,
     /// How many calls have been seen.
     count: u64,
@@ -162,10 +164,30 @@ impl fmt::Display for Instruction {
     }
 }
 
+impl Default for Tracer {
+    fn default() -> Tracer {
+        Tracer::keeping(RECENT)
+    }
+}
+
 impl Tracer {
     /// A tracer that has seen nothing.
     pub fn new() -> Tracer {
         Tracer::default()
+    }
+
+    /// A tracer that has seen nothing and will keep the latest
+    /// `calls` calls to show, where [`new`](Self::new) keeps
+    /// [`RECENT`].
+    pub fn keeping(calls: usize) -> Tracer {
+        Tracer {
+            tally: BTreeMap::new(),
+            recent: VecDeque::new(),
+            keep: calls,
+            waiting: Vec::new(),
+            count: 0,
+            trail: VecDeque::new(),
+        }
     }
 
     /// Executes one instruction, as
@@ -282,10 +304,12 @@ impl Tracer {
                 stack_pointer: stack_pointer.wrapping_add(6),
             });
         }
-        if self.recent.len() == RECENT {
+        if self.recent.len() >= self.keep {
             self.recent.pop_front();
         }
-        self.recent.push_back((self.count, call));
+        if self.keep > 0 {
+            self.recent.push_back((self.count, call));
+        }
         self.count += 1;
     }
 

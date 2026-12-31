@@ -22,7 +22,7 @@ use ferricdos::memory::physical_address;
 
 use crate::keys::Step;
 use crate::screen;
-use crate::trace::Tracer;
+use crate::trace::{self, Tracer};
 
 /// Where the table of interrupt vectors ends: 256 of them, four bytes
 /// each, from the bottom of memory.
@@ -38,6 +38,9 @@ pub struct Options {
     pub pace: u32,
     /// What to type, and when to wait or look at the screen.
     pub script: Vec<Step>,
+    /// How many of the program's latest interrupt calls to keep for
+    /// the report.
+    pub calls: usize,
 }
 
 impl Default for Options {
@@ -48,6 +51,7 @@ impl Default for Options {
             frames: 700,
             pace: 4,
             script: Vec::new(),
+            calls: trace::RECENT,
         }
     }
 }
@@ -178,7 +182,7 @@ pub fn run(
     arguments: &str,
     options: &Options,
 ) -> Result<Report, DosError> {
-    let mut tracer = Tracer::new();
+    let mut tracer = Tracer::keeping(options.calls);
     let mut snapshots = Vec::new();
     let mut script: VecDeque<Step> = options.script.iter().cloned().collect();
     // How many frames are still to go by before the script carries on.
