@@ -192,11 +192,21 @@ impl Directories {
 /// The DOS name a program's spelling of one comes to: the part before
 /// the first period cut to eight characters and the part after it cut
 /// to three.
+///
+/// Spaces at the end of either part are not part of the name. DOS
+/// keeps a name as eight characters and three with spaces filling
+/// what is left over, so `PT` followed by a space is the same
+/// extension as `PT`. Captain Comic counts on that: it builds its
+/// file names in a field of fixed width and leaves the spaces in.
 fn shortened(part: &[u8]) -> Option<DosName> {
     let text = std::str::from_utf8(part).ok()?;
     let mut pieces = text.split('.');
-    let base: String = pieces.next()?.chars().take(8).collect();
-    let extension: String = pieces.next().unwrap_or("").chars().take(3).collect();
+    let cut = |piece: &str, length| -> String {
+        let piece: String = piece.chars().take(length).collect();
+        piece.trim_end_matches(' ').to_string()
+    };
+    let base = cut(pieces.next()?, 8);
+    let extension = cut(pieces.next().unwrap_or(""), 3);
     let name = if extension.is_empty() {
         base
     } else {
@@ -359,6 +369,15 @@ mod tests {
         assert_eq!(resolve("\\A.B.C"), found('C', "\\A.B"));
         assert_eq!(resolve("\\FILE."), found('C', "\\FILE"));
         assert_eq!(resolve("\\DIRECTORIES\\X"), found('C', "\\DIRECTOR\\X"));
+    }
+
+    #[test]
+    fn spaces_at_the_end_of_a_name_are_not_part_of_it() {
+        assert_eq!(resolve("\\FOREST0.PT   "), found('C', "\\FOREST0.PT"));
+        assert_eq!(resolve("\\FOREST.TT2   "), found('C', "\\FOREST.TT2"));
+        assert_eq!(resolve("\\FOREST  .PT"), found('C', "\\FOREST.PT"));
+        assert_eq!(resolve("\\FOREST   "), found('C', "\\FOREST"));
+        assert_eq!(resolve("\\DIR  \\A.B "), found('C', "\\DIR\\A.B"));
     }
 
     #[test]
