@@ -1242,3 +1242,36 @@ fn a_program_that_asks_for_a_mouse_is_told_there_is_none() {
     ]);
     assert_eq!(code, Some(7));
 }
+
+// --- Graphics --------------------------------------------------------------
+
+#[test]
+fn a_program_writes_to_one_plane_of_video_memory() {
+    // Put the adapter's memory in its planar arrangement by hand, the
+    // way a program that sets its own video mode does: graphics with
+    // 64 KB at A000h, every bit of a byte let through, and writes
+    // going to plane 2 alone. Then write one byte.
+    let (guest, code) = run(&[
+        0xBA, 0xCE, 0x03, //                   MOV DX, 3CEh  ; graphics controller
+        0xB8, 0x06, 0x05, //                   MOV AX, 0506h ; register 6 = 05h
+        0xEF, //                               OUT DX, AX
+        0xB8, 0x08, 0xFF, //                   MOV AX, FF08h ; register 8 = FFh
+        0xEF, //                               OUT DX, AX
+        0xBA, 0xC4, 0x03, //                   MOV DX, 3C4h  ; sequencer
+        0xB8, 0x02, 0x04, //                   MOV AX, 0402h ; register 2 = 04h
+        0xEF, //                               OUT DX, AX
+        0xB8, 0x00, 0xA0, //                   MOV AX, A000h
+        0x8E, 0xC0, //                         MOV ES, AX
+        0x26, 0xC6, 0x06, 0x10, 0x00, 0x5A, // MOV BYTE ES:[0010h], 5Ah
+        0x26, 0xA0, 0x10, 0x00, //             MOV AL, ES:[0010h]
+        0xB4, 0x4C, //                         MOV AH, 4Ch
+        0xCD, 0x21, //                         INT 21h
+    ]);
+    // Read mode 0 returns plane 0, which the write did not touch.
+    assert_eq!(code, Some(0x00));
+    let video = guest.emulator().mem().video();
+    assert_eq!(video.plane(2)[0x10], 0x5A);
+    assert_eq!(video.plane(0)[0x10], 0x00);
+    assert_eq!(video.plane(1)[0x10], 0x00);
+    assert_eq!(video.plane(3)[0x10], 0x00);
+}

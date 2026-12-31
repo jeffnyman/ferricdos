@@ -225,6 +225,12 @@ impl Emulator {
         if !self.run_firmware_service() {
             self.cpu.step_instruction(&mut self.mem, &mut self.ports)?;
         }
+        // The registers that say how video memory is reached are
+        // behind the ports. If the step changed them, memory has to
+        // hear of it before the next one.
+        if let Some(access) = self.ports.take_video_access() {
+            self.mem.set_video_access(access);
+        }
         self.cycles += self.cycles_per_step;
 
         let frames = self.ports.frames();
