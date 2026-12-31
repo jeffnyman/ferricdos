@@ -91,6 +91,12 @@ impl Speaker {
         }
     }
 
+    /// How many samples the speaker makes for each channel in a
+    /// second of the machine's time.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     /// Lets one pulse of the timer's clock go by.
     ///
     /// `timer_output` is the output of the timer's third counter and
@@ -346,7 +352,9 @@ mod tests {
 
     #[test]
     fn a_rate_above_the_timers_is_taken_as_the_timers() {
+        assert_eq!(Speaker::new(44_100).sample_rate(), 44_100);
         let mut speaker = Speaker::new(u32::MAX);
+        assert_eq!(speaker.sample_rate(), PULSES_PER_SECOND);
         play(&mut speaker, 600, 1000);
         assert_eq!(speaker.available(), 1000);
     }

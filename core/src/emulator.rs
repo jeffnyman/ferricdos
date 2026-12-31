@@ -390,6 +390,13 @@ impl Emulator {
         self.ports.frames()
     }
 
+    /// How many samples of sound the machine makes for each channel
+    /// in a second of its own time: what [`Config::sample_rate`]
+    /// asked for, or 1,193,182 if it asked for more than that.
+    pub fn sample_rate(&self) -> u32 {
+        self.ports.sample_rate()
+    }
+
     /// How many moments of sound are waiting to be taken with
     /// [`drain_audio`](Self::drain_audio). Each is two samples, left
     /// and right.
@@ -1421,6 +1428,7 @@ mod tests {
         });
         run_from_ram(&mut emu, &PLAYS_A_TONE);
 
+        assert_eq!(emu.sample_rate(), 22_050);
         let samples = sound_of(&mut emu, 35);
         assert!((10_950..=11_050).contains(&samples.len()));
         let waves = samples
