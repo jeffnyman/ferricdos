@@ -253,6 +253,19 @@ impl VideoMemory {
         self.planes.get(start..start + PLANE_SIZE).unwrap_or(&[])
     }
 
+    /// One byte of one plane, as it is, whatever the registers say
+    /// about how the processor reads. This is for the BIOS, which
+    /// draws in the graphics modes without disturbing a program's
+    /// settings.
+    pub fn peek(&self, plane: usize, offset: usize) -> u8 {
+        self.byte(plane % PLANES, offset % PLANE_SIZE)
+    }
+
+    /// Sets one byte of one plane, likewise.
+    pub fn poke(&mut self, plane: usize, offset: usize, value: u8) {
+        self.store(plane % PLANES, offset % PLANE_SIZE, value);
+    }
+
     fn byte(&self, plane: usize, offset: usize) -> u8 {
         self.planes
             .get(plane * PLANE_SIZE + offset)
@@ -278,6 +291,21 @@ mod tests {
     use super::*;
 
     const A: u32 = WINDOW_START;
+
+    #[test]
+    fn a_byte_of_a_plane_can_be_reached_whatever_the_registers_say() {
+        // Nothing set up: not a graphics mode, no plane writable.
+        let mut video = VideoMemory::new();
+        assert_eq!(video.peek(2, 100), 0x00);
+
+        video.poke(2, 100, 0x5A);
+
+        assert_eq!(video.peek(2, 100), 0x5A);
+        assert_eq!(video.plane(2)[100], 0x5A);
+        assert_eq!(video.peek(1, 100), 0x00);
+        // Neither changed the latches a program's own reads fill.
+        assert_eq!(video.latches.get(), [0; PLANES]);
+    }
 
     /// Video memory in a sixteen-color mode, as the BIOS leaves it:
     /// every plane written, write mode 0, the whole byte let through.
