@@ -13,6 +13,14 @@
 //! Personal Computer XT puts the system's ROM in the last 64 KB, from
 //! `F0000` up.
 
+//!
+//! One more part is not ordinary memory. The video adapter's memory
+//! appears from `A0000` to `BFFFF`, and in some of its modes a read or
+//! a write there goes through the adapter's own logic; see
+//! [`planes`](crate::vga::planes).
+
+use crate::vga::planes::{Access, VideoMemory};
+
 /// The size of the real-mode address space: one megabyte.
 pub const ADDRESS_SPACE: usize = 1 << 20;
 
@@ -30,6 +38,10 @@ pub struct Memory {
     /// Where ROM starts. From here to the top, writes are ignored. With
     /// no ROM this is the size of the address space, past every address.
     rom_start: usize,
+    /// The video adapter's own memory, which takes the place of part
+    /// of the address space while the adapter is in one of the EGA's
+    /// or VGA's graphics modes.
+    video: VideoMemory,
 }
 
 impl Memory {
@@ -38,7 +50,21 @@ impl Memory {
         Self {
             ram: vec![0; ADDRESS_SPACE],
             rom_start: ADDRESS_SPACE,
+            video: VideoMemory::new(),
         }
+    }
+
+    /// Tells video memory how the adapter's registers are set. The
+    /// registers are behind the ports, where memory cannot see them,
+    /// so the machine passes the settings on whenever they may have
+    /// changed.
+    pub fn set_video_access(&mut self, access: Access) {
+        self.video.set_access(access);
+    }
+
+    /// The video adapter's memory, for drawing the picture from.
+    pub fn video(&self) -> &VideoMemory {
+        &self.video
     }
 
     /// Makes everything from a physical address to the top of memory
@@ -52,8 +78,16 @@ impl Memory {
     }
 
     /// Reads the byte at a physical address. Addresses wrap at one megabyte.
+    ///
+    /// While the video adapter is in a graphics mode that uses its
+    /// planes, an address in its window reads from those, by the
+    /// adapter's rules.
     pub fn read_u8(&self, address: u32) -> u8 {
-        self.ram[Self::index(address)]
+        let address = address & ADDRESS_MASK;
+        if self.video.claims(address) {
+            return self.video.read(address);
+        }
+        self.ram[address as usize]
     }
 
     /// Writes the byte at a physical address. Addresses wrap at one megabyte.
@@ -61,7 +95,11 @@ impl Memory {
     /// A write to ROM is ignored, which is what the hardware does with
     /// one.
     pub fn write_u8(&mut self, address: u32, value: u8) {
-        let index = Self::index(address);
+        let address = address & ADDRESS_MASK;
+        if self.video.claims(address) {
+            return self.video.write(address, value);
+        }
+        let index = address as usize;
         if index < self.rom_start {
             self.ram[index] = value;
         }
@@ -221,5 +259,80 @@ mod tests {
         assert_eq!(mem.read_u8(0xFFFFF), 2);
         assert_eq!(mem.read_u8(0x00000), 3);
         assert_eq!(mem.read_u8(0x00001), 4);
+    }
+
+    // --- Video memory ------------------------------------------------------
+
+    /// The settings of a sixteen-color graphics mode.
+    fn planar() -> Access {
+        Access {
+            planar: true,
+            plane_mask: 0b1111,
+            bit_mask: 0xFF,
+            ..Access::default()
+        }
+    }
+
+    #[test]
+    fn the_video_window_is_ordinary_memory_until_the_planes_are_in_use() {
+        let mut mem = Memory::new();
+        mem.write_u8(0xA0000, 0x12);
+        mem.write_u8(0xB8000, 0x34);
+        assert_eq!(mem.read_u8(0xA0000), 0x12);
+        assert_eq!(mem.read_u8(0xB8000), 0x34);
+        assert!(mem.video().plane(0).is_empty());
+    }
+
+    #[test]
+    fn in_a_planar_mode_the_window_goes_through_the_adapter() {
+        let mut mem = Memory::new();
+        mem.set_video_access(Access {
+            plane_mask: 0b0100,
+            read_plane: 2,
+            ..planar()
+        });
+        mem.write_u8(0xA0010, 0x5A);
+        assert_eq!(mem.video().plane(2)[0x10], 0x5A);
+        assert_eq!(mem.video().plane(0)[0x10], 0x00);
+        assert_eq!(mem.read_u8(0xA0010), 0x5A);
+
+        // Memory on either side of the window is as it ever was.
+        mem.write_u8(0x9FFFF, 0x11);
+        mem.write_u8(0xB0000, 0x22);
+        assert_eq!(mem.read_u8(0x9FFFF), 0x11);
+        assert_eq!(mem.read_u8(0xB0000), 0x22);
+    }
+
+    #[test]
+    fn what_was_in_the_window_before_is_there_again_afterward() {
+        let mut mem = Memory::new();
+        mem.write_u8(0xA0000, 0x77);
+        mem.set_video_access(planar());
+        mem.write_u8(0xA0000, 0x01);
+        mem.set_video_access(Access::default());
+        // Not what a real card does, where it is all one memory, and
+        // nothing a program can rely on either way.
+        assert_eq!(mem.read_u8(0xA0000), 0x77);
+    }
+
+    #[test]
+    fn a_word_in_the_window_is_two_bytes_through_the_adapter() {
+        let mut mem = Memory::new();
+        mem.set_video_access(Access {
+            chain_4: true,
+            ..planar()
+        });
+        mem.write_u16(0xA0002, 0xBEEF);
+        assert_eq!(mem.read_u16(0xA0002), 0xBEEF);
+        assert_eq!(mem.video().plane(2)[0], 0xEF);
+        assert_eq!(mem.video().plane(3)[0], 0xBE);
+    }
+
+    #[test]
+    fn an_address_past_a_megabyte_wraps_into_the_window() {
+        let mut mem = Memory::new();
+        mem.set_video_access(planar());
+        mem.write_u8(0x1A_0000, 0x42);
+        assert_eq!(mem.video().plane(0)[0], 0x42);
     }
 }

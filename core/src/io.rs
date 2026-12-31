@@ -15,6 +15,7 @@ use crate::pic::Pic;
 use crate::pit::Pit;
 use crate::ppi::Ppi;
 use crate::vga::Vga;
+use crate::vga::planes::Access;
 
 /// What the processor reads and writes ports through.
 ///
@@ -172,6 +173,13 @@ impl Ports {
     /// How many frames the video adapter has finished since power-on.
     pub(crate) fn frames(&self) -> u64 {
         self.vga.frames()
+    }
+
+    /// How the video adapter's registers say its memory is reached,
+    /// if a program has written to those registers since this was
+    /// last asked.
+    pub(crate) fn take_video_access(&mut self) -> Option<Access> {
+        self.vga.take_access()
     }
 
     /// Has the video adapter draw its picture from what is in memory.
