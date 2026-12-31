@@ -78,7 +78,7 @@
 //! plainly that one failed has a chance of coping.
 
 use super::exec::{self, Ending};
-use super::{Dos, arena, clock, console, directories, files, program, rom, search};
+use super::{Dos, arena, clock, console, directories, fcb, files, program, rom, search};
 use crate::bios::set_returned_flags;
 use crate::cpu::{Cpu, Flags, Reg8, Reg16, SegReg};
 use crate::host::{DosError, Host};
@@ -128,6 +128,7 @@ pub(super) fn call(
         0x0E => return directories::select_drive(dos, cpu, host),
         0x19 => return directories::current_drive(dos, cpu),
         0x1A => return search::set_dta(dos, cpu),
+        0x29 => return fcb::parse(cpu, mem, host),
         0x2A => return clock::get_date(dos, cpu, mem),
         0x2B => return clock::set_date(dos, cpu, mem),
         0x2C => return clock::get_time(dos, cpu, mem),

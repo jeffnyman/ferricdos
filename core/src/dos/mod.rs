@@ -33,6 +33,7 @@ mod clock;
 mod console;
 mod directories;
 mod exec;
+mod fcb;
 mod files;
 mod functions;
 mod paths;
