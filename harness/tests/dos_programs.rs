@@ -1275,3 +1275,73 @@ fn a_program_writes_to_one_plane_of_video_memory() {
     assert_eq!(video.plane(1)[0x10], 0x00);
     assert_eq!(video.plane(3)[0x10], 0x00);
 }
+
+#[test]
+fn a_program_draws_in_256_colors() {
+    // There is no BIOS call for the graphics modes yet, so the
+    // program turns text mode into 320 by 200 in 256 colors by
+    // changing the registers that differ, from a table of ports and
+    // values. Then it draws three dots and waits for a key, so that
+    // there is a frame to look at.
+    let (mut guest, code) = {
+        let mut guest = Guest::new(&[(
+            "TEST.COM",
+            &[
+                0xBE, 0x30, 0x01, //       MOV SI, 0130h    ; the table
+                0xB9, 0x08, 0x00, //       MOV CX, 8
+                0xAD, //                next: LODSW
+                0x92, //                   XCHG DX, AX      ; the port
+                0xAD, //                   LODSW
+                0xEF, //                   OUT DX, AX       ; register, value
+                0xE2, 0xFA, //             LOOP next
+                0xB8, 0x00, 0xA0, //       MOV AX, A000h
+                0x8E, 0xC0, //             MOV ES, AX
+                0x26, 0xC6, 0x06, 0x00, 0x00, 0x01, // MOV BYTE ES:[0000h], 1
+                0x26, 0xC6, 0x06, 0x41, 0x01, 0x04, // MOV BYTE ES:[0141h], 4
+                0x26, 0xC6, 0x06, 0xFF, 0xF9, 0x3F, // MOV BYTE ES:[F9FFh], 63
+                0xB4, 0x08, //             MOV AH, 08h
+                0xCD, 0x21, //             INT 21h          ; wait for a key
+                0xB8, 0x00, 0x4C, //       MOV AX, 4C00h
+                0xCD, 0x21, //             INT 21h
+                0x90, 0x90, 0x90, 0x90, // (padding to 0130h)
+                // Port, then register number and value.
+                0xC4, 0x03, 0x01, 0x01, // sequencer 1: eight dots to a character
+                0xC4, 0x03, 0x04, 0x0E, // sequencer 4: chain 4
+                0xCE, 0x03, 0x05, 0x40, // graphics 5: 256 colors
+                0xCE, 0x03, 0x06, 0x05, // graphics 6: graphics, at A000h
+                0xD4, 0x03, 0x09, 0x41, // CRT 9: every row sent twice
+                0xD4, 0x03, 0x14, 0x40, // CRT 14h: count in fours
+                0xD4, 0x03, 0x17, 0xA3, // CRT 17h
+                0xC4, 0x03, 0x02, 0x0F, // sequencer 2: all four planes
+            ],
+        )]);
+        let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+        (guest, code)
+    };
+    assert_eq!(code, None, "the program should be waiting for a key");
+
+    let emu = guest.emulator();
+    assert_eq!(emu.frame_size(), (640, 400));
+    let picture = emu.framebuffer();
+    assert_eq!(picture.len(), 640 * 400);
+    let dot = |x: usize, y: usize| picture[y * 640 + x];
+    // Each of the program's dots is two across and two down. The
+    // colors are the ones the BIOS put in the color table for text,
+    // where white is the last of 64.
+    for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        assert_eq!(dot(x, y), 0xFF00_00AA, "blue at {x}, {y}");
+    }
+    for (x, y) in [(2, 2), (3, 2), (2, 3), (3, 3)] {
+        assert_eq!(dot(x, y), 0xFFAA_0000, "red at {x}, {y}");
+    }
+    for (x, y) in [(638, 398), (639, 398), (638, 399), (639, 399)] {
+        assert_eq!(dot(x, y), 0xFFFF_FFFF, "white at {x}, {y}");
+    }
+    let lit = picture.iter().filter(|&&dot| dot != 0xFF00_0000).count();
+    assert_eq!(lit, 12);
+
+    // A key lets the program end.
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(0));
+}
