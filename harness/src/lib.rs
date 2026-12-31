@@ -13,3 +13,4 @@ pub mod screen;
 pub mod session;
 pub mod single_step;
 pub mod trace;
+pub mod wav;

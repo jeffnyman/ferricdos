@@ -155,6 +155,11 @@ pub struct Report {
     pub snapshots: Vec<Snapshot>,
     /// The screen when the run ended.
     pub screen: Snapshot,
+    /// How many moments of sound the machine makes a second.
+    pub sample_rate: u32,
+    /// The sound the machine made from when the program started:
+    /// samples for the left and the right, turn about.
+    pub sound: Vec<i16>,
     /// The interrupts the program called.
     pub tracer: Tracer,
 }
@@ -188,6 +193,13 @@ pub fn run(
     };
     emu.run_program(program, arguments)?;
 
+    // Whatever the machine made while it came up is not the
+    // program's, and it goes. After that the sound is taken every
+    // frame, since the machine keeps only about a second of it.
+    let mut sound = Vec::new();
+    take_sound(emu, &mut sound);
+    sound.clear();
+
     while outcome.is_none() && frames < options.frames {
         if waiting > 0 {
             waiting -= 1;
@@ -210,6 +222,7 @@ pub fn run(
             }
         }
         outcome = frame(emu, &mut tracer);
+        take_sound(emu, &mut sound);
         frames += 1;
     }
 
@@ -220,8 +233,49 @@ pub fn run(
         registers: Registers::of(emu),
         snapshots,
         screen: Snapshot::of(emu, frames),
+        sample_rate: emu.sample_rate(),
+        sound,
         tracer,
     })
+}
+
+/// Moves all the sound the machine has waiting to the end of `sound`.
+fn take_sound(emu: &mut Emulator, sound: &mut Vec<i16>) {
+    let start = sound.len();
+    sound.resize(start + emu.audio_available() * 2, 0);
+    emu.drain_audio(&mut sound[start..]);
+}
+
+/// A sample this far from zero or farther counts as sound. What is
+/// left of a note as the speaker settles is nearer than this.
+const AUDIBLE: u16 = 256;
+
+impl Report {
+    /// How long the machine ran for, going by the sound it made, in
+    /// hundredths of a second.
+    pub fn sound_length(&self) -> u64 {
+        hundredths(self.sound.len() / 2, self.sample_rate)
+    }
+
+    /// How much of the sound was sound and not silence, in hundredths
+    /// of a second.
+    pub fn heard(&self) -> u64 {
+        let loud = self
+            .sound
+            .chunks(2)
+            .filter(|moment| moment[0].unsigned_abs() >= AUDIBLE)
+            .count();
+        hundredths(loud, self.sample_rate)
+    }
+}
+
+/// How long `moments` moments of sound last, in hundredths of a
+/// second.
+fn hundredths(moments: usize, sample_rate: u32) -> u64 {
+    match sample_rate {
+        0 => 0,
+        rate => moments as u64 * 100 / u64::from(rate),
+    }
 }
 
 /// Runs the machine for one frame, and says how the run ended if it
@@ -337,6 +391,18 @@ impl fmt::Display for Report {
         }
         writeln!(f, "\nThe screen at the end:")?;
         write!(f, "{}", self.screen)?;
+
+        let (heard, length) = (self.heard(), self.sound_length());
+        if heard > 0 {
+            writeln!(
+                f,
+                "\nThe speaker made sound for {}.{:02} of {}.{:02} seconds.",
+                heard / 100,
+                heard % 100,
+                length / 100,
+                length % 100
+            )?;
+        }
 
         if self.tracer.count() == 0 {
             return writeln!(f, "\nThe program called no interrupts.");
@@ -542,5 +608,65 @@ mod tests {
             ..snapshot
         };
         assert!(!text.to_string().contains("mode"));
+    }
+
+    /// Starts a note of about 1,000 hertz on the speaker, waits for a
+    /// key, stops the note and ends.
+    const BEEPS_UNTIL_A_KEY: [u8; 33] = [
+        0xB0, 0xB6, 0xE6, 0x43, // MOV AL, B6h / OUT 43h, AL
+        0xB0, 0xA9, 0xE6, 0x42, // MOV AL, A9h / OUT 42h, AL
+        0xB0, 0x04, 0xE6, 0x42, // MOV AL, 04h / OUT 42h, AL
+        0xE4, 0x61, 0x0C, 0x03, 0xE6, 0x61, // IN AL, 61h / OR AL, 03h / OUT 61h, AL
+        0xB4, 0x07, 0xCD, 0x21, // MOV AH, 07h / INT 21h
+        0xE4, 0x61, 0x24, 0xFC, 0xE6, 0x61, // IN AL, 61h / AND AL, FCh / OUT 61h, AL
+        0xB8, 0x00, 0x4C, 0xCD, 0x21, // MOV AX, 4C00h / INT 21h
+    ];
+
+    #[test]
+    fn the_sound_a_program_makes_is_kept_and_reported() {
+        // The note plays for 70 frames, which is a second, and then
+        // there are some frames of quiet until the frames run out.
+        let report = run_with(&BEEPS_UNTIL_A_KEY, "{wait 70}x{wait 30}", 700);
+        assert_eq!(report.outcome, Outcome::Ended(0));
+        assert_eq!(report.sample_rate, 48_000);
+        assert_eq!(report.sound.len() % 2, 0);
+
+        let heard = report.heard();
+        // Not quite all of the second: the cone passes through zero
+        // twice in every wave, and those moments are not counted.
+        assert!((85..=105).contains(&heard), "{heard} hundredths");
+        assert!(report.sound_length() > heard);
+        assert!(report.sound_length() < heard + 20);
+        assert!(report.to_string().contains("\nThe speaker made sound for "));
+    }
+
+    #[test]
+    fn a_quiet_program_gets_no_line_about_the_speaker() {
+        let report = run_with(&SHOWS_TWO_KEYS, "hi", 700);
+        assert_eq!(report.heard(), 0);
+        assert!(report.sound_length() > 0);
+        assert!(!report.to_string().contains("speaker"));
+    }
+
+    #[test]
+    fn a_machine_with_no_sound_reports_none() {
+        let mut drive = MemoryDrive::new();
+        drive.insert("TEST.COM", &BEEPS_UNTIL_A_KEY).unwrap();
+        let mut host = Host::new(Box::new(FixedClock(DateTime::EARLIEST)));
+        host.mount('C', Box::new(drive)).unwrap();
+        let config = Config {
+            sample_rate: 0,
+            ..Config::default()
+        };
+        let mut emu = Emulator::with_host(config, host);
+        let options = Options {
+            frames: 20,
+            ..Options::default()
+        };
+
+        let report = run(&mut emu, "TEST.COM", "", &options).unwrap();
+        assert!(report.sound.is_empty());
+        assert_eq!(report.sound_length(), 0);
+        assert_eq!(report.heard(), 0);
     }
 }

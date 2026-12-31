@@ -216,6 +216,11 @@ impl Ports {
         self.vga.framebuffer()
     }
 
+    /// How many samples of sound the speaker makes a second.
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.speaker.sample_rate()
+    }
+
     /// How many moments of sound are waiting. See
     /// [`Speaker::available`].
     pub(crate) fn audio_available(&self) -> usize {
