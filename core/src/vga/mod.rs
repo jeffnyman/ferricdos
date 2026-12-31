@@ -36,7 +36,10 @@
 //! The timing is fixed at that of the 80-column text mode: 900 dots to
 //! a line, of which 720 are shown, and 449 lines to a frame, of which
 //! 400 are shown, on a 28.322 MHz dot clock. The CRT controller's
-//! timing registers are kept but not obeyed.
+//! timing registers are kept but not obeyed. The size of the picture
+//! does follow the registers (see [`render`]); it is only the time a
+//! frame takes that does not, so a mode with 480 lines comes at
+//! seventy frames a second here and sixty on a real card.
 //!
 //! This follows the register descriptions in the FreeVGA Project's
 //! "VGA/SVGA Video Programming" pages ("External Registers", "Sequencer
@@ -49,8 +52,6 @@ pub mod planes;
 
 mod font;
 mod render;
-
-pub use render::{HEIGHT, WIDTH};
 
 use crate::io::UNCONNECTED;
 use dac::Dac;

@@ -187,6 +187,12 @@ impl Ports {
         self.vga.render(mem);
     }
 
+    /// The width and height of the picture the video adapter last
+    /// drew.
+    pub(crate) fn frame_size(&self) -> (usize, usize) {
+        self.vga.frame_size()
+    }
+
     /// The picture the video adapter last drew.
     pub(crate) fn framebuffer(&self) -> &[u32] {
         self.vga.framebuffer()
