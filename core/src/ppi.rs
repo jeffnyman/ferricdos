@@ -23,9 +23,8 @@
 //! The chip can be set up many ways. Only the one the board is built for
 //! is here: port A reading, port B driving, port C reading. Several
 //! things on the board are left for later too. The configuration
-//! switches read as zero, the two bits of port C that report a memory
-//! or expansion card fault never do, and the speaker bit is kept but
-//! makes no sound yet.
+//! switches read as zero, and the two bits of port C that report a
+//! memory or expansion card fault never do.
 
 /// Port B, bit 0: the gate of the timer's third counter.
 const TIMER_2_GATE: u8 = 0x01;

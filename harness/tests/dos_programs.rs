@@ -1667,3 +1667,73 @@ fn a_program_writes_in_40_columns() {
         }
     }
 }
+
+/// How many waves a second there are in stereo samples made at 48,000
+/// a second, counted on the left channel.
+fn hertz(samples: &[i16]) -> usize {
+    let left: Vec<i16> = samples.chunks(2).map(|moment| moment[0]).collect();
+    let waves = left
+        .windows(2)
+        .filter(|pair| pair[0] < 0 && pair[1] >= 0)
+        .count();
+    waves * 48_000 / left.len()
+}
+
+#[test]
+fn a_program_plays_a_note_on_the_speaker_and_stops_it() {
+    // What every DOS program with a beep in it does: a count for the
+    // timer's third counter, two bits of port 61h to start the note,
+    // and the same two bits cleared to stop it.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB0, 0xB6, //       MOV AL, B6h
+            0xE6, 0x43, //       OUT 43h, AL     ; counter 2, square wave
+            0xB0, 0x98, //       MOV AL, 98h
+            0xE6, 0x42, //       OUT 42h, AL
+            0xB0, 0x0A, //       MOV AL, 0Ah
+            0xE6, 0x42, //       OUT 42h, AL     ; 0A98h: the A above middle C
+            0xE4, 0x61, //       IN AL, 61h
+            0x0C, 0x03, //       OR AL, 03h
+            0xE6, 0x61, //       OUT 61h, AL     ; the note starts
+            0xB4, 0x08, //       MOV AH, 08h
+            0xCD, 0x21, //       INT 21h         ; wait for a key
+            0xE4, 0x61, //       IN AL, 61h
+            0x24, 0xFC, //       AND AL, FCh
+            0xE6, 0x61, //       OUT 61h, AL     ; the note stops
+            0xB4, 0x08, //       MOV AH, 08h
+            0xCD, 0x21, //       INT 21h         ; wait for a key
+            0xB8, 0x00, 0x4C, // MOV AX, 4C00h
+            0xCD, 0x21, //       INT 21h
+        ],
+    )]);
+    let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+    assert_eq!(code, None, "the program should be waiting for a key");
+
+    // Whatever was made while the machine and the program started is
+    // set aside, and then half a second of the note is listened to.
+    guest.audio();
+    for _ in 0..35 {
+        guest.step_frame();
+    }
+    let note = hertz(&guest.audio());
+    assert!((438..=442).contains(&note), "{note} hertz");
+
+    // After the key the note is off. The speaker takes a moment to
+    // settle, and then there is nothing.
+    guest.type_text("x");
+    for _ in 0..40 {
+        guest.step_frame();
+    }
+    guest.audio();
+    for _ in 0..5 {
+        guest.step_frame();
+    }
+    let after = guest.audio();
+    assert!(!after.is_empty());
+    assert!(after.iter().all(|sample| sample.abs() <= 1), "{after:?}");
+
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(0));
+}

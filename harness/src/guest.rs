@@ -194,6 +194,14 @@ impl Guest {
         Some(drive.entry(&path).ok()?.modified)
     }
 
+    /// All the sound the machine has made since this was last asked
+    /// for, as samples: left, right, left, right.
+    pub fn audio(&mut self) -> Vec<i16> {
+        let mut samples = vec![0; self.emu.audio_available() * 2];
+        self.emu.drain_audio(&mut samples);
+        samples
+    }
+
     /// The machine itself, for a test that wants to look closer.
     pub fn emulator(&self) -> &Emulator {
         &self.emu
