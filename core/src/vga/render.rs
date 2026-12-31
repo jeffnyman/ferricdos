@@ -49,7 +49,35 @@
 //! uses one byte in four. A program that turns both off has "Mode X",
 //! and the same drawing code serves.
 //!
-//! The other graphics modes are not drawn yet, and show black.
+//! **Sixteen colors.** In the EGA's modes a dot is four bits, one in
+//! each plane, and a byte of each plane is eight dots with the
+//! leftmost in the top bit. The four bits make a number from 0 to 15,
+//! the Color Plane Enable register can switch any of the four off,
+//! and then the number goes through the palette and the color table
+//! as a text color does. The modes with two colors are these with
+//! one plane in use.
+//!
+//! **The CGA's modes.** The older adapter had 16 KB of memory at
+//! `B8000h` and two graphics modes: 640 dots across in two colors,
+//! and 320 in four with two bits to a dot. Its memory held the even
+//! lines of the picture in its first half and the odd lines in its
+//! second. The VGA shows the same memory the same way, with three
+//! pieces of its own machinery:
+//!
+//! - The CRT controller's Mode Control register can swap the address
+//!   bit worth 2000h for the lowest bit of the line number, which
+//!   sends every other line to the second half of memory.
+//! - With odd and even addresses chained, a byte at an even address
+//!   is in the first plane and the next byte is in the second.
+//! - In the graphics controller's *shift interleave* mode, dots are
+//!   two bits each, taken four from the first plane's byte and then
+//!   four from the second's.
+//!
+//! Each of those is done here as the registers ask for it, with one
+//! shortcut. While video memory is mapped at `B8000h` it is ordinary
+//! memory in this machine and not the planes (see
+//! [`planes`](super::planes)), so in those modes the bytes are read
+//! from there, as the first plane or as the first two.
 //!
 //! The picture is drawn all at once, when a frame is finished, from
 //! what memory and the registers hold at that moment. A real adapter
@@ -97,13 +125,21 @@ const SEQUENCER_CLOCKING_MODE: usize = 0x01;
 const CLOCKING_8_DOTS: u8 = 0x01;
 const CLOCKING_HALF_DOT_CLOCK: u8 = 0x08;
 
-/// The graphics controller's Mode register and its bit for 256
-/// colors, and its Miscellaneous register with its bit for graphics.
-/// The two bits above that one say where video memory appears.
+/// The graphics controller's Mode register, with its bits for dots
+/// of two bits and for 256 colors.
 const GRAPHICS_MODE: usize = 0x05;
+const MODE_SHIFT_INTERLEAVE: u8 = 0x20;
 const MODE_256_COLORS: u8 = 0x40;
+
+/// The graphics controller's Miscellaneous register, with its bits
+/// for graphics and for chaining odd addresses to even. The two bits
+/// above those say where video memory appears.
 const GRAPHICS_MISCELLANEOUS: usize = 0x06;
 const MISCELLANEOUS_GRAPHICS: u8 = 0x01;
+const MISCELLANEOUS_CHAIN_ODD_EVEN: u8 = 0x02;
+
+/// How much memory there is at `B0000h` or `B8000h`, as a mask.
+const SMALL_WINDOW_MASK: usize = 0x7FFF;
 
 /// The CRT controller's registers that this reads.
 const CRTC_HORIZONTAL_DISPLAY_END: usize = 0x01;
@@ -137,6 +173,12 @@ const SCAN_DOUBLING: u8 = 0x80;
 const DOUBLEWORD_MODE: u8 = 0x40;
 const BYTE_MODE: u8 = 0x40;
 
+/// In the Mode Control register: when these are off, the address bits
+/// worth 2000h and 4000h come from the two lowest bits of the number
+/// of the line within its row.
+const ADDRESS_13_FROM_COUNT: u8 = 0x01;
+const ADDRESS_14_FROM_COUNT: u8 = 0x02;
+
 /// The bit of the cursor start register that turns the cursor off, and
 /// the bits of it and of the cursor end register that hold a line.
 const CURSOR_DISABLED: u8 = 0x20;
@@ -145,6 +187,7 @@ const CURSOR_LINE_MASK: u8 = 0x1F;
 /// The attribute controller's registers that this reads, after its
 /// sixteen palette registers.
 const ATTRIBUTE_MODE_CONTROL: usize = 0x10;
+const ATTRIBUTE_COLOR_PLANE_ENABLE: usize = 0x12;
 const ATTRIBUTE_COLOR_SELECT: usize = 0x14;
 
 /// The bit of the mode control register that makes the ninth dot of a
@@ -246,7 +289,7 @@ impl Vga {
         match (graphics, colors_256) {
             (false, _) => self.draw_text(mem, &raster),
             (true, true) => self.draw_256_colors(mem, &raster),
-            (true, false) => self.picture.dots.fill(BLACK),
+            (true, false) => self.draw_16_colors(mem, &raster),
         }
     }
 
@@ -322,6 +365,104 @@ impl Vga {
             self.crtc.values[CRTC_START_ADDRESS_LOW],
         ]));
         (start, usize::from(self.crtc.values[CRTC_OFFSET]) * 2)
+    }
+
+    /// How many places left the count is shifted to make an address:
+    /// none in byte mode, one in word mode, two in doubleword mode.
+    fn address_shift(&self) -> usize {
+        if self.crtc.values[CRTC_UNDERLINE_LOCATION] & DOUBLEWORD_MODE != 0 {
+            2
+        } else if self.crtc.values[CRTC_MODE_CONTROL] & BYTE_MODE != 0 {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// Draws graphics with up to sixteen colors: the EGA's modes, and
+    /// the CGA's.
+    fn draw_16_colors(&mut self, mem: &Memory, raster: &Raster) {
+        let colors = self.colors();
+        let enabled = self.attribute.values[ATTRIBUTE_COLOR_PLANE_ENABLE] & 0x0F;
+        let interleaved = self.graphics.values[GRAPHICS_MODE] & MODE_SHIFT_INTERLEAVE != 0;
+        let miscellaneous = self.graphics.values[GRAPHICS_MISCELLANEOUS];
+        let chained = miscellaneous & MISCELLANEOUS_CHAIN_ODD_EVEN != 0;
+        // With video memory at A0000h the dots are in the planes.
+        // Anywhere else they are in ordinary memory.
+        let ordinary_memory: Option<u32> = match miscellaneous >> 2 & 0b11 {
+            0 | 1 => None,
+            2 => Some(0xB0000),
+            _ => Some(0xB8000),
+        };
+        let video = mem.video();
+        let planes = [0, 1, 2, 3].map(|plane| video.plane(plane));
+
+        let control = self.crtc.values[CRTC_MODE_CONTROL];
+        let (start, pitch) = self.counting();
+        let shift = self.address_shift();
+        let &Raster {
+            width,
+            cell_width,
+            stretch,
+            row_lines,
+            line_repeat,
+            ..
+        } = raster;
+
+        for (y, dots) in self.picture.dots.chunks_exact_mut(width).enumerate() {
+            let scan = y / line_repeat;
+            let (row, line) = (scan / row_lines, scan % row_lines);
+
+            // One step of the count is eight dots.
+            for (column, cell) in dots.chunks_exact_mut(cell_width * stretch).enumerate() {
+                let mut address = (start + row * pitch + column) << shift;
+                if control & ADDRESS_13_FROM_COUNT == 0 {
+                    address = address & !0x2000 | (line & 1) << 13;
+                }
+                if control & ADDRESS_14_FROM_COUNT == 0 {
+                    address = address & !0x4000 | (line >> 1 & 1) << 14;
+                }
+
+                // The byte of each plane at that address.
+                let bytes: [u8; 4] = match ordinary_memory {
+                    // A plane no program has written to yet has
+                    // nothing in it, and reads as zeros.
+                    None => {
+                        planes.map(|plane| plane.get(address & PLANE_MASK).copied().unwrap_or(0))
+                    }
+                    Some(base) => {
+                        let at = |ahead: usize| {
+                            mem.read_u8(base + ((address + ahead) & SMALL_WINDOW_MASK) as u32)
+                        };
+                        [at(0), if chained { at(1) } else { 0 }, 0, 0]
+                    }
+                };
+
+                for (across, dot) in cell.iter_mut().enumerate() {
+                    let number = match across / stretch {
+                        // Two bits to a dot: four dots from the first
+                        // and third planes, then four from the others.
+                        dot @ 0..8 if interleaved => {
+                            let (low, high) = if dot < 4 {
+                                (bytes[0], bytes[2])
+                            } else {
+                                (bytes[1], bytes[3])
+                            };
+                            let place = 6 - 2 * (dot % 4);
+                            (low >> place & 0b11) | (high >> place & 0b11) << 2
+                        }
+                        // A bit from each plane.
+                        dot @ 0..8 => (0..4).fold(0, |number, plane| {
+                            number | (bytes[plane] >> (7 - dot) & 1) << plane
+                        }),
+                        // A ninth dot, if characters are nine wide,
+                        // has nothing to show.
+                        _ => 0,
+                    };
+                    *dot = colors[(number & enabled) as usize];
+                }
+            }
+        }
     }
 
     /// Draws text.
@@ -406,13 +547,7 @@ impl Vga {
         let colors: [u32; 256] = std::array::from_fn(|number| dot(self.dac.color(number as u8)));
 
         let (start, pitch) = self.counting();
-        let shift = if self.crtc.values[CRTC_UNDERLINE_LOCATION] & DOUBLEWORD_MODE != 0 {
-            2
-        } else if self.crtc.values[CRTC_MODE_CONTROL] & BYTE_MODE != 0 {
-            0
-        } else {
-            1
-        };
+        let shift = self.address_shift();
         // A byte takes two ticks of the dot clock to send.
         let dot_width = 2 * raster.stretch;
         let row_lines = raster.row_lines * raster.line_repeat;
@@ -959,7 +1094,7 @@ mod tests {
         vga.render(&mem);
         assert_eq!(vga.framebuffer()[0], WHITE);
 
-        // Graphics that are not drawn yet, at another size.
+        // Graphics, with nothing drawn in them, at another size.
         write_sequencer(&mut vga, 0x01, 0x01);
         write_graphics(&mut vga, 0x06, 0x05);
         vga.render(&mem);
@@ -1246,14 +1381,272 @@ mod tests {
         assert_eq!(dot_at(&vga, 0, 477), BLACK);
     }
 
-    #[test]
-    fn sixteen_color_graphics_are_not_drawn_yet() {
-        let (mut vga, mut mem) = mode_13h();
-        plot(&mut mem, 0, 0, 15);
+    // --- Sixteen colors ----------------------------------------------------
+
+    /// An adapter and its memory set up as the BIOS's mode 0Dh has
+    /// them: 320 by 200 in sixteen colors.
+    fn mode_0dh() -> (Vga, Memory) {
+        let mut vga = vga();
+        write_sequencer(&mut vga, 0x01, 0x09);
+        write_sequencer(&mut vga, 0x02, 0x0F);
+        write_sequencer(&mut vga, 0x04, 0x06);
         write_graphics(&mut vga, 0x05, 0x00);
+        write_graphics(&mut vga, 0x06, 0x05);
+        write_graphics(&mut vga, 0x08, 0xFF);
+        write_crtc(&mut vga, 0x01, 0x27);
+        write_crtc(&mut vga, 0x09, 0xC0);
+        write_crtc(&mut vga, 0x13, 0x14);
+        write_crtc(&mut vga, 0x14, 0x00);
+        write_crtc(&mut vga, 0x17, 0xE3);
+        write_attribute(&mut vga, 0x12, 0x0F);
+        let mut mem = Memory::new();
+        mem.set_video_access(vga.access());
+        (vga, mem)
+    }
+
+    /// The same, with 640 dots across and every line its own row:
+    /// mode 12h if there are 480 lines of it.
+    fn mode_12h() -> (Vga, Memory) {
+        let (mut vga, mem) = mode_0dh();
+        write_sequencer(&mut vga, 0x01, 0x01);
+        write_crtc(&mut vga, 0x01, 0x4F);
+        write_crtc(&mut vga, 0x07, 0x3E);
+        write_crtc(&mut vga, 0x09, 0x40);
+        write_crtc(&mut vga, 0x12, 0xDF);
+        write_crtc(&mut vga, 0x13, 0x28);
+        (vga, mem)
+    }
+
+    /// Writes a byte to some of the planes.
+    fn write_planes(vga: &mut Vga, mem: &mut Memory, planes: u8, offset: u32, value: u8) {
+        write_sequencer(vga, 0x02, planes);
+        mem.set_video_access(vga.access());
+        mem.write_u8(0xA0000 + offset, value);
+    }
+
+    #[test]
+    fn a_dot_of_sixteen_colors_is_a_bit_from_each_plane() {
+        let (mut vga, mut mem) = mode_12h();
+        // The leftmost dot in color 1, the next in 4, the last of the
+        // eight in 15.
+        write_planes(&mut vga, &mut mem, 0b0001, 0, 0b1000_0001);
+        write_planes(&mut vga, &mut mem, 0b0010, 0, 0b0000_0001);
+        write_planes(&mut vga, &mut mem, 0b0100, 0, 0b0100_0001);
+        write_planes(&mut vga, &mut mem, 0b1000, 0, 0b0000_0001);
 
         vga.render(&mem);
 
-        assert!(vga.framebuffer().iter().all(|&dot| dot == BLACK));
+        assert_eq!(vga.frame_size(), (640, 480));
+        assert_eq!(dot_at(&vga, 0, 0), BLUE);
+        assert_eq!(dot_at(&vga, 1, 0), RED);
+        assert_eq!(dot_at(&vga, 2, 0), BLACK);
+        assert_eq!(dot_at(&vga, 7, 0), WHITE);
+        assert_eq!(dot_at(&vga, 8, 0), BLACK);
+        assert_eq!(dot_at(&vga, 0, 1), BLACK);
+    }
+
+    #[test]
+    fn rows_of_sixteen_colors_are_as_far_apart_as_the_offset_says() {
+        let (mut vga, mut mem) = mode_12h();
+        // The last byte of the last row: 80 bytes to a row.
+        write_planes(&mut vga, &mut mem, 0b1111, 479 * 80 + 79, 0x01);
+
+        vga.render(&mem);
+
+        assert_eq!(dot_at(&vga, 639, 479), WHITE);
+        let lit = vga
+            .framebuffer()
+            .iter()
+            .filter(|&&dot| dot != BLACK)
+            .count();
+        assert_eq!(lit, 1);
+    }
+
+    #[test]
+    fn dots_of_320_by_200_in_sixteen_colors_are_doubled_each_way() {
+        let (mut vga, mut mem) = mode_0dh();
+        // Dot 9 of row 3: 40 bytes to a row.
+        write_planes(&mut vga, &mut mem, 0b0100, 3 * 40 + 1, 0b0100_0000);
+
+        vga.render(&mem);
+
+        assert_eq!(vga.frame_size(), (640, 400));
+        for (x, y) in [(18, 6), (19, 6), (18, 7), (19, 7)] {
+            assert_eq!(dot_at(&vga, x, y), RED);
+        }
+        let lit = vga
+            .framebuffer()
+            .iter()
+            .filter(|&&dot| dot != BLACK)
+            .count();
+        assert_eq!(lit, 4);
+    }
+
+    #[test]
+    fn sixteen_colors_go_through_the_palette() {
+        let (mut vga, mut mem) = mode_12h();
+        write_planes(&mut vga, &mut mem, 0b0001, 0, 0x80);
+        // Color 1 is to be what color 4 was.
+        write_attribute(&mut vga, 1, 4);
+
+        vga.render(&mem);
+
+        assert_eq!(dot_at(&vga, 0, 0), RED);
+    }
+
+    #[test]
+    fn a_plane_that_is_not_enabled_adds_nothing_to_the_color() {
+        let (mut vga, mut mem) = mode_12h();
+        write_planes(&mut vga, &mut mem, 0b1111, 0, 0x80);
+        write_attribute(&mut vga, 0x12, 0b0001);
+
+        vga.render(&mem);
+
+        assert_eq!(dot_at(&vga, 0, 0), BLUE);
+    }
+
+    #[test]
+    fn the_start_address_scrolls_sixteen_colors() {
+        let (mut vga, mut mem) = mode_12h();
+        write_planes(&mut vga, &mut mem, 0b1111, 2 * 80 + 1, 0x80);
+        write_crtc(&mut vga, 0x0C, 0x00);
+        write_crtc(&mut vga, 0x0D, 81);
+
+        vga.render(&mem);
+
+        assert_eq!(dot_at(&vga, 0, 1), WHITE);
+    }
+
+    // --- The CGA's modes ---------------------------------------------------
+
+    /// An adapter set up as the BIOS's mode 06h has it: 640 by 200
+    /// in two colors, in the CGA's memory.
+    fn mode_06h() -> (Vga, Memory) {
+        let mut vga = vga();
+        write_sequencer(&mut vga, 0x01, 0x01);
+        write_sequencer(&mut vga, 0x02, 0x01);
+        write_sequencer(&mut vga, 0x04, 0x06);
+        write_graphics(&mut vga, 0x05, 0x00);
+        write_graphics(&mut vga, 0x06, 0x0D);
+        write_crtc(&mut vga, 0x09, 0xC1);
+        write_crtc(&mut vga, 0x14, 0x00);
+        write_crtc(&mut vga, 0x17, 0xC2);
+        write_attribute(&mut vga, 0x12, 0x01);
+        // The one color that is not black, white.
+        write_attribute(&mut vga, 1, 15);
+        let mut mem = Memory::new();
+        mem.set_video_access(vga.access());
+        (vga, mem)
+    }
+
+    /// An adapter set up as the BIOS's mode 04h has it: 320 by 200
+    /// in four colors, in the CGA's memory.
+    fn mode_04h() -> (Vga, Memory) {
+        let mut vga = vga();
+        write_sequencer(&mut vga, 0x01, 0x09);
+        write_sequencer(&mut vga, 0x02, 0x03);
+        write_sequencer(&mut vga, 0x04, 0x02);
+        write_graphics(&mut vga, 0x05, 0x30);
+        write_graphics(&mut vga, 0x06, 0x0F);
+        write_crtc(&mut vga, 0x01, 0x27);
+        write_crtc(&mut vga, 0x09, 0xC1);
+        write_crtc(&mut vga, 0x13, 0x14);
+        write_crtc(&mut vga, 0x14, 0x00);
+        write_crtc(&mut vga, 0x17, 0xA2);
+        write_attribute(&mut vga, 0x12, 0x03);
+        let mut mem = Memory::new();
+        mem.set_video_access(vga.access());
+        (vga, mem)
+    }
+
+    #[test]
+    fn the_cgas_modes_are_drawn_from_ordinary_memory() {
+        let (mut vga, mut mem) = mode_06h();
+        assert!(!vga.access().planar);
+        mem.write_u8(0xB8000, 0b1010_0001);
+
+        vga.render(&mem);
+
+        assert_eq!(vga.frame_size(), (640, 400));
+        let line: Vec<bool> = (0..9).map(|x| dot_at(&vga, x, 0) == WHITE).collect();
+        assert_eq!(
+            line,
+            [true, false, true, false, false, false, false, true, false]
+        );
+        // Each of the 200 rows is sent twice.
+        assert_eq!(dot_at(&vga, 0, 1), WHITE);
+        assert_eq!(dot_at(&vga, 0, 2), BLACK);
+        assert!(mem.video().plane(0).is_empty());
+    }
+
+    #[test]
+    fn the_odd_rows_of_the_cgas_modes_are_in_the_second_half_of_memory() {
+        let (mut vga, mut mem) = mode_06h();
+        // Row 1 starts at 2000h, row 2 is the second row of the first
+        // half, and row 199 is the last row of the second half.
+        mem.write_u8(0xB8000 + 0x2000, 0x80);
+        mem.write_u8(0xB8000 + 80, 0x40);
+        mem.write_u8(0xB8000 + 0x2000 + 99 * 80 + 79, 0x01);
+
+        vga.render(&mem);
+
+        assert_eq!(dot_at(&vga, 0, 2), WHITE);
+        assert_eq!(dot_at(&vga, 0, 3), WHITE);
+        assert_eq!(dot_at(&vga, 1, 4), WHITE);
+        assert_eq!(dot_at(&vga, 1, 5), WHITE);
+        assert_eq!(dot_at(&vga, 639, 398), WHITE);
+        assert_eq!(dot_at(&vga, 639, 399), WHITE);
+        let lit = vga
+            .framebuffer()
+            .iter()
+            .filter(|&&dot| dot != BLACK)
+            .count();
+        assert_eq!(lit, 6);
+    }
+
+    #[test]
+    fn four_colors_are_two_bits_to_a_dot() {
+        let (mut vga, mut mem) = mode_04h();
+        // Four dots to a byte: colors 1, 2, 3 and 0, and then in the
+        // next byte 3, 0, 0 and 1.
+        mem.write_u8(0xB8000, 0b01_10_11_00);
+        mem.write_u8(0xB8001, 0b11_00_00_01);
+        let colors = vga.colors();
+
+        vga.render(&mem);
+
+        assert_eq!(vga.frame_size(), (640, 400));
+        let expected = [1, 2, 3, 0, 3, 0, 0, 1, 0];
+        for (dot, number) in expected.into_iter().enumerate() {
+            // Each dot is two across and two down.
+            for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                assert_eq!(dot_at(&vga, dot * 2 + x, y), colors[number], "dot {dot}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_four_colors_are_80_bytes_and_alternate_halves() {
+        let (mut vga, mut mem) = mode_04h();
+        // The last dot of row 0, the first of row 1, the first of
+        // row 2 and the last of row 199.
+        mem.write_u8(0xB8000 + 79, 0b00_00_00_01);
+        mem.write_u8(0xB8000 + 0x2000, 0b10_00_00_00);
+        mem.write_u8(0xB8000 + 80, 0b11_00_00_00);
+        mem.write_u8(0xB8000 + 0x2000 + 99 * 80 + 79, 0b00_00_00_10);
+        let colors = vga.colors();
+
+        vga.render(&mem);
+
+        assert_eq!(dot_at(&vga, 638, 0), colors[1]);
+        assert_eq!(dot_at(&vga, 0, 2), colors[2]);
+        assert_eq!(dot_at(&vga, 0, 4), colors[3]);
+        assert_eq!(dot_at(&vga, 639, 399), colors[2]);
+        let lit = vga
+            .framebuffer()
+            .iter()
+            .filter(|&&dot| dot != BLACK)
+            .count();
+        assert_eq!(lit, 16);
     }
 }
