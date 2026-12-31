@@ -252,13 +252,13 @@ impl Ansi {
                 // taken at all, and the cursor stays where it is.
                 let row = self.number_or(0, 1);
                 let column = self.number_or(1, 1).min(bios::columns(mem));
-                if row <= bios::ROWS {
+                if row <= bios::rows(mem) {
                     bios::move_cursor(mem, ports, row - 1, column - 1);
                 }
             }
             b'A' => bios::move_cursor(mem, ports, row.saturating_sub(count), column),
             b'B' => {
-                let row = row.saturating_add(count).min(bios::ROWS - 1);
+                let row = row.saturating_add(count).min(bios::rows(mem) - 1);
                 bios::move_cursor(mem, ports, row, column);
             }
             b'C' => {
@@ -349,8 +349,8 @@ impl Ansi {
                 }
             }
         }
-        if row == bios::ROWS {
-            row = bios::ROWS - 1;
+        if row == bios::rows(mem) {
+            row = bios::rows(mem) - 1;
             bios::scroll_up(mem, self.attribute);
         }
         bios::move_cursor(mem, ports, row, column);
@@ -361,7 +361,10 @@ impl Ansi {
 /// BIOS's cursor anywhere at all.
 fn position(mem: &Memory) -> (u8, u8) {
     let (row, column) = bios::cursor(mem);
-    (row.min(bios::ROWS - 1), column.min(bios::columns(mem) - 1))
+    (
+        row.min(bios::rows(mem) - 1),
+        column.min(bios::columns(mem) - 1),
+    )
 }
 
 #[cfg(test)]

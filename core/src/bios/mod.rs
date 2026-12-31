@@ -29,11 +29,16 @@
 //! where programs expect to find it.
 
 mod data_area;
+mod fonts;
+mod graphics;
 mod keyboard;
 mod keys;
+mod palette;
 mod post;
 mod rom;
 mod system;
+#[cfg(test)]
+mod testing;
 mod timer;
 mod video;
 
@@ -154,8 +159,10 @@ pub(crate) mod console {
         video::cursor_column(mem)
     }
 
-    /// How many rows the screen has.
-    pub(crate) const ROWS: u8 = video::ROWS;
+    /// How many rows the screen has in the mode it is in.
+    pub(crate) fn rows(mem: &Memory) -> u8 {
+        video::rows(mem)
+    }
 
     /// How many columns the screen has in the mode it is in.
     pub(crate) fn columns(mem: &Memory) -> u8 {
@@ -189,13 +196,13 @@ pub(crate) mod console {
     /// Fills the whole page being shown with spaces in the colors
     /// given.
     pub(crate) fn clear(mem: &mut Memory, attribute: u8) {
-        video::scroll_screen(mem, 0, attribute, (0, 0), (ROWS - 1, columns(mem) - 1));
+        video::scroll_screen(mem, 0, attribute, (0, 0), (rows(mem) - 1, columns(mem) - 1));
     }
 
     /// Moves the page being shown up a row, and fills the row left
     /// empty at the bottom with spaces in the colors given.
     pub(crate) fn scroll_up(mem: &mut Memory, attribute: u8) {
-        video::scroll_screen(mem, 1, attribute, (0, 0), (ROWS - 1, columns(mem) - 1));
+        video::scroll_screen(mem, 1, attribute, (0, 0), (rows(mem) - 1, columns(mem) - 1));
     }
 
     /// Sets the video mode, as interrupt 10h function 00h does.

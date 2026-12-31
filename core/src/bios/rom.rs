@@ -20,6 +20,7 @@
 //! IBM's SurePOS 500 Technical Reference gives them.
 
 use crate::memory::{Memory, physical_address};
+use crate::vga::font;
 
 /// The segment the BIOS ROM is addressed through.
 pub(crate) const SEGMENT: u16 = 0xF000;
@@ -32,6 +33,26 @@ const ROM_START: u32 = 0xF0000;
 /// else to do. This one is not a fixed entry point. It sits in space
 /// the entry points leave free.
 const IDLE: u16 = 0xE000;
+
+/// The fonts the BIOS draws text with in the graphics modes, and that
+/// programs may read for themselves: every character sixteen lines
+/// tall, then fourteen, then eight. Real machines keep these in the
+/// video adapter's own ROM. They are not fixed entry points, and a
+/// program finds them by asking (function 1130h of interrupt 10h).
+pub(super) const LARGE_FONT: u16 = 0x8000;
+pub(super) const MEDIUM_FONT: u16 = 0x9000;
+pub(super) const SMALL_FONT: u16 = 0x9E00;
+
+/// The second half of the eight-line font, characters 80h to FFh,
+/// which the graphics modes of the first color adapter find on their
+/// own.
+pub(super) const SMALL_FONT_HIGH: u16 = SMALL_FONT + 128 * 8;
+
+/// A table with nothing in it. The VGA has two lists of characters
+/// that are drawn differently when a character is nine dots wide, and
+/// a program can ask where they are. These fonts have no such
+/// characters, so both lists are this one: its end marker alone.
+pub(super) const NO_ALTERNATES: u16 = 0xA600;
 
 /// Where setting the machine up begins.
 pub(super) const POWER_ON: u16 = 0xE05B;
@@ -73,6 +94,14 @@ pub(super) const EQUIPMENT: u16 = 0xF84D;
 /// The routine for interrupt 15h, which on later machines is a
 /// collection of system services.
 pub(super) const SYSTEM_SERVICES: u16 = 0xF859;
+
+/// A second copy of the first half of the eight-line font, characters
+/// 00h to 7Fh, at a fixed address. The first PC's BIOS had it here
+/// for its graphics modes, programs took to reading it in place, and
+/// Ralf Brown's Interrupt List notes the address as one a compatible
+/// BIOS keeps. It ends exactly where the next routine begins, which
+/// is why there is only half of it.
+const SMALL_FONT_FIXED: u16 = 0xFA6E;
 
 /// The routine for interrupt 1Ah, which reads and sets the time of
 /// day.
@@ -167,6 +196,17 @@ pub(crate) fn install(mem: &mut Memory) {
     put(mem, DUMMY, &[IRET]);
     put(mem, PRINT_SCREEN, &[IRET]);
 
+    put(mem, LARGE_FONT, font::GLYPHS.as_flattened());
+    let medium: Vec<u8> = font::GLYPHS.iter().flat_map(font::squeezed).collect();
+    put(mem, MEDIUM_FONT, &medium);
+    put(mem, SMALL_FONT, font::SMALL_GLYPHS.as_flattened());
+    put(
+        mem,
+        SMALL_FONT_FIXED,
+        font::SMALL_GLYPHS[..128].as_flattened(),
+    );
+    put(mem, NO_ALTERNATES, &[0x00]);
+
     let [low, high] = POWER_ON.to_le_bytes();
     let [segment_low, segment_high] = SEGMENT.to_le_bytes();
     put(mem, RESET, &[JMP_FAR, low, high, segment_low, segment_high]);
@@ -180,8 +220,11 @@ pub(crate) fn install(mem: &mut Memory) {
 /// interrupts the BIOS sets a vector for.
 ///
 /// Interrupts 1Dh to 1Fh are not routines. Their vectors point at
-/// tables, which do not exist yet, so they are left alone along with
-/// everything from 20h up, which belongs to the operating system.
+/// tables. The one at 1Fh is the second half of the eight-line font,
+/// which the graphics modes of the first color adapter look there
+/// for. The other two tables do not exist, so those vectors are left
+/// alone along with everything from 20h up, which belongs to the
+/// operating system.
 pub(super) fn routine(interrupt: u8) -> Option<u16> {
     match interrupt {
         0x02 => Some(NON_MASKABLE),
@@ -195,6 +238,7 @@ pub(super) fn routine(interrupt: u8) -> Option<u16> {
         0x16 => Some(KEYBOARD),
         0x19 => Some(BOOTSTRAP),
         0x1A => Some(TIME_OF_DAY),
+        0x1F => Some(SMALL_FONT_HIGH),
         0x00..=0x1C => Some(DUMMY),
         _ => None,
     }
@@ -352,9 +396,41 @@ mod tests {
     }
 
     #[test]
+    fn the_fonts_are_in_the_rom() {
+        let mem = rom();
+        let bytes = |offset: u16, count: u16| -> Vec<u8> {
+            (0..count).map(|i| byte(&mem, offset + i)).collect()
+        };
+
+        // An 'A' at each height, and the block at DBh from the second
+        // half of the eight-line font.
+        let a = usize::from(b'A');
+        assert_eq!(bytes(LARGE_FONT + 0x41 * 16, 16), font::GLYPHS[a]);
+        assert_eq!(
+            bytes(MEDIUM_FONT + 0x41 * 14, 14),
+            font::squeezed(&font::GLYPHS[a])
+        );
+        assert_eq!(bytes(SMALL_FONT + 0x41 * 8, 8), font::SMALL_GLYPHS[a]);
+        assert_eq!(bytes(SMALL_FONT + 0xDB * 8, 8), [0xFF; 8]);
+        assert_eq!(bytes(SMALL_FONT_HIGH + 0x5B * 8, 8), [0xFF; 8]);
+        assert_eq!(bytes(SMALL_FONT_FIXED + 0x41 * 8, 8), font::SMALL_GLYPHS[a]);
+        assert_eq!(byte(&mem, NO_ALTERNATES), 0x00);
+    }
+
+    #[test]
+    fn the_fixed_half_of_the_small_font_ends_where_the_next_routine_begins() {
+        let mem = rom();
+
+        assert_eq!(SMALL_FONT_FIXED + 128 * 8, TIME_OF_DAY);
+        assert_eq!(byte(&mem, TIME_OF_DAY), NOP);
+        // The vector for the second half points at it.
+        assert_eq!(routine(0x1F), Some(SMALL_FONT_HIGH));
+    }
+
+    #[test]
     fn table_pointers_and_the_operating_systems_interrupts_get_no_routine() {
         assert_eq!(routine(0x1D), None);
-        assert_eq!(routine(0x1F), None);
+        assert_eq!(routine(0x1E), None);
         assert_eq!(routine(0x20), None);
         assert_eq!(routine(0xFF), None);
     }
