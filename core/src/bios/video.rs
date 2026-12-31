@@ -11,34 +11,48 @@
 //! the rest: to set the video mode, to move or hide the cursor, to
 //! find out what kind of display there is.
 //!
-//! There is one video mode, 80 columns by 25 rows of color text, which
-//! is mode 3. Mode 2 is the same mode by another number. It holds
+//! The video modes are the VGA's color ones: text in 40 or 80 columns
+//! (modes 0 to 3), the CGA's graphics (4 to 6), the EGA's (0Dh, 0Eh
+//! and 10h) and the VGA's own (11h, 12h and 13h). The two modes for a
+//! monochrome monitor, 7 and 0Fh, are not here. A text mode holds
 //! eight pages of text, each a screenful, and a program can write to
 //! any of them while showing another.
 //!
+//! In the graphics modes only setting the mode and choosing a page
+//! are done so far. The functions that put text on the screen keep
+//! track of the cursor there and draw nothing.
+//!
 //! What each function takes and returns, and the video fields of the
 //! BIOS data area, follow the interrupt 10h entries and the memory map
-//! in Ralf Brown's Interrupt List. How the adapter's registers are
-//! programmed follows the FreeVGA Project's pages on the VGA.
+//! in Ralf Brown's Interrupt List. What the adapter's registers mean
+//! follows the FreeVGA Project's pages on the VGA.
+//!
+//! What a mode sets the registers to is in [`MODES`]. IBM's own
+//! manuals describe the registers and do not list the values, so
+//! these are from the mode tables two makers of compatible adapters
+//! printed for the same modes: Appendix A of Video Seven's "V7VGA
+//! Technical Reference Manual" (1988) and section 3.2.4 of Tseng
+//! Labs' "ET4000 Graphics Controller" data book (1990). The two agree
+//! on every value used here but one. For the text modes Tseng prints
+//! a Miscellaneous Output value that selects the slower of the two
+//! dot clocks, which cannot be right for a picture 720 dots wide, and
+//! Video Seven's is used. The columns, rows, character height and
+//! page size of each mode are from Video Seven's table alone.
 
 use super::data_area;
 use crate::cpu::{Cpu, Reg8, Reg16, SegReg};
 use crate::io::{IoBus, Ports};
 use crate::memory::{Memory, physical_address};
 
-/// The one video mode there is, and the bit a program adds to the mode
-/// number to keep what is on the screen.
-const TEXT_MODE: u8 = 0x03;
+/// The bit a program adds to a mode number to keep what is on the
+/// screen.
 const KEEP_SCREEN: u8 = 0x80;
 
-/// The shape of the screen, and of the pages of text behind it.
-pub(super) const COLUMNS: u8 = 80;
+/// How many rows of text the screen has in every mode, and how many
+/// pages of text there are behind it in a text mode. How many columns
+/// there are depends on the mode, and is kept in the data area.
 pub(super) const ROWS: u8 = 25;
 const PAGES: u8 = 8;
-
-/// How many bytes of video memory a page takes. A screenful needs
-/// 4,000, and each page gets a round 4,096.
-const PAGE_BYTES: u16 = 0x1000;
 
 /// Where the text modes' video memory starts, and how much of it there
 /// is, as a mask.
@@ -70,8 +84,9 @@ const DEFAULT_CURSOR: u16 = 0x0607;
 /// The bit of a cursor's starting line that hides it.
 const CURSOR_HIDDEN: u8 = 0x20;
 
-/// How many lines a character has here.
-const CHARACTER_HEIGHT: u16 = 16;
+/// What the sequencer's first register holds when the adapter is
+/// running and not held in reset.
+const SEQUENCER_RESET: u8 = 0x03;
 
 /// The CRT controller's ports in a color mode.
 const CRTC_PORT: u16 = 0x3D4;
@@ -85,40 +100,369 @@ const CRTC_CURSOR_LOCATION_HIGH: u8 = 0x0E;
 const CRTC_CURSOR_LOCATION_LOW: u8 = 0x0F;
 const CRTC_VERTICAL_RETRACE_END: u8 = 0x11;
 
-/// What the adapter's registers hold in mode 3.
-///
-/// These are the standard values for 80 by 25 text at 720 by 400. The
-/// adapter here only acts on a few of them, but programs read them
-/// back, so they are all set.
-const MISC_OUTPUT: u8 = 0x67;
-const SEQUENCER: [u8; 5] = [0x03, 0x00, 0x03, 0x00, 0x02];
-const CRTC: [u8; 25] = [
-    0x5F, 0x4F, 0x50, 0x82, 0x55, 0x81, 0xBF, 0x1F, 0x00, 0x4F, 0x0D, 0x0E, 0x00, 0x00, 0x00, 0x00,
-    0x9C, 0x8E, 0x8F, 0x28, 0x1F, 0x96, 0xB9, 0xA3, 0xFF,
-];
-const GRAPHICS: [u8; 9] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x0E, 0x00, 0xFF];
+/// Where a mode keeps what it shows, which decides how the screen is
+/// cleared and how a page is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Characters and attributes at `B8000h`.
+    Text,
+    /// Dots at `B8000h`, laid out as on the CGA.
+    CgaGraphics,
+    /// Dots in the adapter's planes, at `A0000h`.
+    PlanarGraphics,
+}
 
-/// The attribute controller's registers in mode 3. The first sixteen
-/// are the palette: where in the color table each of the sixteen text
-/// colors is found. The odd one out is color 6, which goes to entry
-/// 14h to come out brown and not dark yellow.
-const ATTRIBUTE: [u8; 21] = [
+/// Which colors a mode loads into the color table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Colors {
+    /// The 64 colors of the EGA's better monitor. See [`ega_color`].
+    Ega,
+    /// The sixteen colors of the CGA's monitor, arranged as the modes
+    /// with 200 lines name them. See [`cga_monitor_color`].
+    CgaMonitor,
+    /// The 256 colors of mode 13h. See [`vga_color`].
+    Vga,
+}
+
+/// Everything that setting a mode needs to know about it.
+struct Mode {
+    kind: Kind,
+    columns: u8,
+    /// The number of the last row of text.
+    last_row: u8,
+    /// How many lines tall a character is.
+    character_height: u8,
+    /// How many bytes of video memory a page takes.
+    page_bytes: u16,
+    pages: u8,
+    colors: Colors,
+    /// What the CGA's mode and color registers would hold, for the
+    /// modes that adapter had.
+    cga_registers: Option<(u8, u8)>,
+    misc_output: u8,
+    /// The sequencer's registers from 01h. Register 00h is always 03h.
+    sequencer: [u8; 4],
+    crtc: [u8; 25],
+    graphics: [u8; 9],
+    /// The attribute controller's registers from 00h to 13h: the
+    /// sixteen of the palette, then four more. Register 14h is always
+    /// zero.
+    attribute: [u8; 20],
+}
+
+/// The palette most modes use: where in the color table each of the
+/// sixteen colors is found, among the EGA's 64. The odd one out is
+/// color 6, which goes to entry 14h to come out brown and not dark
+/// yellow.
+const EGA_PALETTE: [u8; 16] = [
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
-    0x0C, 0x00, 0x0F, 0x08, 0x00,
 ];
+
+/// The palette of the sixteen-color modes with 200 lines, which were
+/// made for the CGA's monitor: the bright colors are sixteen entries
+/// up from the plain ones.
+const CGA_MONITOR_PALETTE: [u8; 16] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+];
+
+/// Puts a palette and the four registers after it together.
+const fn attribute(palette: [u8; 16], rest: [u8; 4]) -> [u8; 20] {
+    let mut registers = [0; 20];
+    let mut number = 0;
+    while number < 16 {
+        registers[number] = palette[number];
+        number += 1;
+    }
+    while number < 20 {
+        registers[number] = rest[number - 16];
+        number += 1;
+    }
+    registers
+}
+
+/// The modes, by number. See the module's notes for where the values
+/// are from.
+const MODES: [(u8, Mode); 13] = [
+    (0x00, text_40(0x2C)),
+    (0x01, text_40(0x28)),
+    (0x02, text_80(0x2D)),
+    (0x03, text_80(0x29)),
+    (0x04, cga_320(0x2A)),
+    (0x05, cga_320(0x2E)),
+    // 640 by 200 in two colors.
+    (
+        0x06,
+        Mode {
+            kind: Kind::CgaGraphics,
+            columns: 80,
+            last_row: 24,
+            character_height: 8,
+            page_bytes: 0x4000,
+            pages: 1,
+            colors: Colors::CgaMonitor,
+            cga_registers: Some((0x1E, 0x3F)),
+            misc_output: 0x63,
+            sequencer: [0x01, 0x01, 0x00, 0x06],
+            crtc: [
+                0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0xC1, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28, 0x00, 0x96, 0xB9, 0xC2, 0xFF,
+            ],
+            graphics: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0D, 0x00, 0xFF],
+            attribute: attribute(
+                [
+                    0x00, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17,
+                    0x17, 0x17, 0x17,
+                ],
+                [0x01, 0x00, 0x01, 0x00],
+            ),
+        },
+    ),
+    // 320 by 200 in sixteen colors.
+    (
+        0x0D,
+        Mode {
+            kind: Kind::PlanarGraphics,
+            columns: 40,
+            last_row: 24,
+            character_height: 8,
+            page_bytes: 0x2000,
+            pages: 8,
+            colors: Colors::CgaMonitor,
+            cga_registers: None,
+            misc_output: 0x63,
+            sequencer: [0x09, 0x0F, 0x00, 0x06],
+            crtc: [
+                0x2D, 0x27, 0x28, 0x90, 0x2B, 0x80, 0xBF, 0x1F, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x14, 0x00, 0x96, 0xB9, 0xE3, 0xFF,
+            ],
+            graphics: PLANAR_GRAPHICS,
+            attribute: attribute(CGA_MONITOR_PALETTE, [0x01, 0x00, 0x0F, 0x00]),
+        },
+    ),
+    // 640 by 200 in sixteen colors.
+    (
+        0x0E,
+        Mode {
+            kind: Kind::PlanarGraphics,
+            columns: 80,
+            last_row: 24,
+            character_height: 8,
+            page_bytes: 0x4000,
+            pages: 4,
+            colors: Colors::CgaMonitor,
+            cga_registers: None,
+            misc_output: 0x63,
+            sequencer: [0x01, 0x0F, 0x00, 0x06],
+            crtc: [
+                0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28, 0x00, 0x96, 0xB9, 0xE3, 0xFF,
+            ],
+            graphics: PLANAR_GRAPHICS,
+            attribute: attribute(CGA_MONITOR_PALETTE, [0x01, 0x00, 0x0F, 0x00]),
+        },
+    ),
+    // 640 by 350 in sixteen colors. The two tables differ on register
+    // 14h here, which only matters to text; this is Tseng's value.
+    (
+        0x10,
+        Mode {
+            kind: Kind::PlanarGraphics,
+            columns: 80,
+            last_row: 24,
+            character_height: 14,
+            page_bytes: 0x8000,
+            pages: 2,
+            colors: Colors::Ega,
+            cga_registers: None,
+            misc_output: 0xA3,
+            sequencer: [0x01, 0x0F, 0x00, 0x06],
+            crtc: [
+                0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x83, 0x85, 0x5D, 0x28, 0x0F, 0x63, 0xBA, 0xE3, 0xFF,
+            ],
+            graphics: PLANAR_GRAPHICS,
+            attribute: attribute(EGA_PALETTE, [0x01, 0x00, 0x0F, 0x00]),
+        },
+    ),
+    // 640 by 480 in two colors.
+    (
+        0x11,
+        Mode {
+            kind: Kind::PlanarGraphics,
+            columns: 80,
+            last_row: 29,
+            character_height: 16,
+            page_bytes: 0x9600,
+            pages: 1,
+            colors: Colors::Ega,
+            cga_registers: None,
+            misc_output: 0xE3,
+            sequencer: [0x01, 0x0F, 0x00, 0x06],
+            crtc: [
+                0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0x0B, 0x3E, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0xEA, 0x8C, 0xDF, 0x28, 0x00, 0xE7, 0x04, 0xC3, 0xFF,
+            ],
+            graphics: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x01, 0xFF],
+            attribute: attribute(
+                [
+                    0x00, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F,
+                    0x3F, 0x3F, 0x3F,
+                ],
+                [0x01, 0x00, 0x0F, 0x00],
+            ),
+        },
+    ),
+    // 640 by 480 in sixteen colors.
+    (
+        0x12,
+        Mode {
+            kind: Kind::PlanarGraphics,
+            columns: 80,
+            last_row: 29,
+            character_height: 16,
+            page_bytes: 0x9600,
+            pages: 1,
+            colors: Colors::Ega,
+            cga_registers: None,
+            misc_output: 0xE3,
+            sequencer: [0x01, 0x0F, 0x00, 0x06],
+            crtc: [
+                0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0x0B, 0x3E, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0xEA, 0x8C, 0xDF, 0x28, 0x00, 0xE7, 0x04, 0xE3, 0xFF,
+            ],
+            graphics: PLANAR_GRAPHICS,
+            attribute: attribute(EGA_PALETTE, [0x01, 0x00, 0x0F, 0x00]),
+        },
+    ),
+    // 320 by 200 in 256 colors.
+    (
+        0x13,
+        Mode {
+            kind: Kind::PlanarGraphics,
+            columns: 40,
+            last_row: 24,
+            character_height: 8,
+            page_bytes: 0xFA00,
+            pages: 1,
+            colors: Colors::Vga,
+            cga_registers: None,
+            misc_output: 0x63,
+            sequencer: [0x01, 0x0F, 0x00, 0x0E],
+            crtc: [
+                0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28, 0x40, 0x96, 0xB9, 0xA3, 0xFF,
+            ],
+            graphics: [0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x0F, 0xFF],
+            attribute: attribute(
+                [
+                    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
+                    0x0D, 0x0E, 0x0F,
+                ],
+                [0x41, 0x00, 0x0F, 0x00],
+            ),
+        },
+    ),
+];
+
+/// The graphics controller's registers in the sixteen-color modes.
+const PLANAR_GRAPHICS: [u8; 9] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x0F, 0xFF];
+
+/// The graphics controller's registers in the text modes.
+const TEXT_GRAPHICS: [u8; 9] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x0E, 0x00, 0xFF];
+
+/// Text in 40 columns: modes 0 and 1, which differ only in what the
+/// CGA's mode register would have held.
+const fn text_40(cga_mode_register: u8) -> Mode {
+    Mode {
+        kind: Kind::Text,
+        columns: 40,
+        last_row: 24,
+        character_height: 16,
+        page_bytes: 0x0800,
+        pages: 8,
+        colors: Colors::Ega,
+        cga_registers: Some((cga_mode_register, 0x30)),
+        misc_output: 0x67,
+        sequencer: [0x08, 0x03, 0x00, 0x02],
+        crtc: [
+            0x2D, 0x27, 0x28, 0x90, 0x2B, 0xA0, 0xBF, 0x1F, 0x00, 0x4F, 0x0D, 0x0E, 0x00, 0x00,
+            0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x14, 0x1F, 0x96, 0xB9, 0xA3, 0xFF,
+        ],
+        graphics: TEXT_GRAPHICS,
+        attribute: attribute(EGA_PALETTE, [0x0C, 0x00, 0x0F, 0x08]),
+    }
+}
+
+/// Text in 80 columns: modes 2 and 3, likewise.
+const fn text_80(cga_mode_register: u8) -> Mode {
+    Mode {
+        kind: Kind::Text,
+        columns: 80,
+        last_row: 24,
+        character_height: 16,
+        page_bytes: 0x1000,
+        pages: 8,
+        colors: Colors::Ega,
+        cga_registers: Some((cga_mode_register, 0x30)),
+        misc_output: 0x67,
+        sequencer: [0x00, 0x03, 0x00, 0x02],
+        crtc: [
+            0x5F, 0x4F, 0x50, 0x82, 0x55, 0x81, 0xBF, 0x1F, 0x00, 0x4F, 0x0D, 0x0E, 0x00, 0x00,
+            0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28, 0x1F, 0x96, 0xB9, 0xA3, 0xFF,
+        ],
+        graphics: TEXT_GRAPHICS,
+        attribute: attribute(EGA_PALETTE, [0x0C, 0x00, 0x0F, 0x08]),
+    }
+}
+
+/// 320 by 200 in four colors: modes 4 and 5, likewise. The four are
+/// black, bright cyan, bright magenta and bright white.
+const fn cga_320(cga_mode_register: u8) -> Mode {
+    Mode {
+        kind: Kind::CgaGraphics,
+        columns: 40,
+        last_row: 24,
+        character_height: 8,
+        page_bytes: 0x4000,
+        pages: 1,
+        colors: Colors::CgaMonitor,
+        cga_registers: Some((cga_mode_register, 0x30)),
+        misc_output: 0x63,
+        sequencer: [0x09, 0x03, 0x00, 0x02],
+        crtc: [
+            0x2D, 0x27, 0x28, 0x90, 0x2B, 0x80, 0xBF, 0x1F, 0x00, 0xC1, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x14, 0x00, 0x96, 0xB9, 0xA2, 0xFF,
+        ],
+        graphics: [0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x0F, 0x00, 0xFF],
+        attribute: attribute(
+            [
+                0x00, 0x13, 0x15, 0x17, 0x02, 0x04, 0x06, 0x07, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+                0x16, 0x17,
+            ],
+            [0x01, 0x00, 0x03, 0x00],
+        ),
+    }
+}
+
+/// What the BIOS knows about a mode, if it is one of its modes.
+fn mode_named(number: u8) -> Option<&'static Mode> {
+    MODES
+        .iter()
+        .find(|(named, _)| *named == number)
+        .map(|(_, mode)| mode)
+}
+
+/// What the BIOS knows about the mode the screen is in. A program can
+/// write anything to the data area, so a mode number that is not one
+/// is taken as 80 columns of text.
+fn current_mode(mem: &Memory) -> &'static Mode {
+    const FALLBACK: Mode = text_80(0x29);
+    mode_named(mem.read_u8(data_area::address(data_area::VIDEO_MODE))).unwrap_or(&FALLBACK)
+}
 
 /// Written to the attribute controller's port after its registers are
 /// set, to put the palette back in use.
 const ATTRIBUTE_PALETTE_IN_USE: u8 = 0x20;
-
-/// How many entries of the color table a text mode fills in.
-const TEXT_COLORS: u8 = 64;
-
-/// What the two older adapters' mode and color registers would hold in
-/// this mode. The BIOS keeps a copy of each in the data area, and some
-/// programs look there.
-const MODE_REGISTER_COPY: u8 = 0x29;
-const COLOR_REGISTER_COPY: u8 = 0x30;
 
 /// What the data area says about the adapter: one with 256 KB of
 /// memory, which is in use.
@@ -157,7 +501,7 @@ pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
         }
         0x08 => {
             let [column, row] = cursor_word(mem, bh).to_le_bytes();
-            let place = cell(bh.min(PAGES - 1), row, column);
+            let place = cell(mem, bh.min(PAGES - 1), row, column);
             cpu.regs.set16(Reg16::AX, mem.read_u16(place));
         }
         0x09 => write_character(mem, bh, al, Some(bl), cx),
@@ -167,7 +511,7 @@ pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
             let mode = mem.read_u8(data_area::address(data_area::VIDEO_MODE));
             let kept = mem.read_u8(data_area::address(data_area::ADAPTER_INFO)) & KEEP_SCREEN;
             cpu.regs.set8(Reg8::AL, mode | kept);
-            cpu.regs.set8(Reg8::AH, COLUMNS);
+            cpu.regs.set8(Reg8::AH, columns(mem));
             cpu.regs.set8(Reg8::BH, active_page(mem));
         }
         0x13 => {
@@ -189,53 +533,75 @@ pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
 /// Sets the video mode: programs the adapter, fills in the data area,
 /// and clears the screen unless asked not to.
 ///
-/// Anything but the text mode is ignored, and the screen stays as it
-/// was.
-pub(super) fn set_mode(mem: &mut Memory, ports: &mut Ports, mode: u8) {
-    let keep_screen = mode & KEEP_SCREEN != 0;
-    // Mode 2 is mode 3 for a monitor without color, and on a VGA they
-    // are the same.
-    if !matches!(mode & !KEEP_SCREEN, 0x02 | TEXT_MODE) {
+/// A mode the BIOS does not have is ignored, and the screen stays as
+/// it was.
+pub(super) fn set_mode(mem: &mut Memory, ports: &mut Ports, number: u8) {
+    let keep_screen = number & KEEP_SCREEN != 0;
+    let number = number & !KEEP_SCREEN;
+    let Some(mode) = mode_named(number) else {
         return;
+    };
+
+    program_adapter(ports, mode);
+    // Memory has to hear how the adapter is set now before anything
+    // is written to the screen. The machine passes that on after
+    // each instruction, and this is still the middle of one.
+    if let Some(access) = ports.take_video_access() {
+        mem.set_video_access(access);
     }
 
-    program_adapter(ports);
-
     let mut set8 = |offset, value| mem.write_u8(data_area::address(offset), value);
-    set8(data_area::VIDEO_MODE, TEXT_MODE);
+    set8(data_area::VIDEO_MODE, number);
     set8(data_area::ACTIVE_PAGE, 0);
-    set8(data_area::MODE_REGISTER_COPY, MODE_REGISTER_COPY);
-    set8(data_area::COLOR_REGISTER_COPY, COLOR_REGISTER_COPY);
-    set8(data_area::LAST_ROW, ROWS - 1);
+    if let Some((mode_register, color_register)) = mode.cga_registers {
+        set8(data_area::MODE_REGISTER_COPY, mode_register);
+        set8(data_area::COLOR_REGISTER_COPY, color_register);
+    }
+    set8(data_area::LAST_ROW, mode.last_row);
     let kept = if keep_screen { KEEP_SCREEN } else { 0 };
     set8(data_area::ADAPTER_INFO, ADAPTER_INFO | kept);
 
     let mut set16 = |offset, value| mem.write_u16(data_area::address(offset), value);
-    set16(data_area::VIDEO_COLUMNS, u16::from(COLUMNS));
-    set16(data_area::VIDEO_PAGE_SIZE, PAGE_BYTES);
+    set16(data_area::VIDEO_COLUMNS, u16::from(mode.columns));
+    set16(data_area::VIDEO_PAGE_SIZE, mode.page_bytes);
     set16(data_area::VIDEO_PAGE_START, 0);
     set16(data_area::CURSOR_SHAPE, DEFAULT_CURSOR);
     set16(data_area::CRTC_PORT, CRTC_PORT);
-    set16(data_area::CHARACTER_HEIGHT, CHARACTER_HEIGHT);
+    set16(
+        data_area::CHARACTER_HEIGHT,
+        u16::from(mode.character_height),
+    );
     for page in 0..PAGES {
         set16(data_area::CURSOR_POSITIONS + u16::from(page) * 2, 0);
     }
 
     if !keep_screen {
-        for place in 0..=VIDEO_MEMORY_MASK / 2 {
-            mem.write_u8(VIDEO_MEMORY + place * 2, BLANK);
-            mem.write_u8(VIDEO_MEMORY + place * 2 + 1, GRAY_ON_BLACK);
+        match mode.kind {
+            Kind::Text => {
+                for place in 0..=VIDEO_MEMORY_MASK / 2 {
+                    mem.write_u8(VIDEO_MEMORY + place * 2, BLANK);
+                    mem.write_u8(VIDEO_MEMORY + place * 2 + 1, GRAY_ON_BLACK);
+                }
+            }
+            Kind::CgaGraphics => {
+                for place in 0..=VIDEO_MEMORY_MASK {
+                    mem.write_u8(VIDEO_MEMORY + place, 0);
+                }
+            }
+            Kind::PlanarGraphics => mem.clear_video(),
         }
     }
 }
 
-/// Gives every register of the adapter its value for mode 3, and fills
-/// in the colors.
-fn program_adapter(ports: &mut Ports) {
-    ports.write_u8(0x3C2, MISC_OUTPUT);
+/// Gives every register of the adapter its value for a mode, and
+/// fills in the colors.
+fn program_adapter(ports: &mut Ports, mode: &Mode) {
+    ports.write_u8(0x3C2, mode.misc_output);
 
-    for (number, &value) in SEQUENCER.iter().enumerate() {
-        ports.write_u8(0x3C4, number as u8);
+    ports.write_u8(0x3C4, 0x00);
+    ports.write_u8(0x3C5, SEQUENCER_RESET);
+    for (number, &value) in mode.sequencer.iter().enumerate() {
+        ports.write_u8(0x3C4, number as u8 + 1);
         ports.write_u8(0x3C5, value);
     }
 
@@ -243,11 +609,11 @@ fn program_adapter(ports: &mut Ports) {
     // last time a mode was set. The lock is a bit of one of its own
     // registers, so that one is cleared first.
     write_crtc(ports, CRTC_VERTICAL_RETRACE_END, 0x00);
-    for (number, &value) in CRTC.iter().enumerate() {
+    for (number, &value) in mode.crtc.iter().enumerate() {
         write_crtc(ports, number as u8, value);
     }
 
-    for (number, &value) in GRAPHICS.iter().enumerate() {
+    for (number, &value) in mode.graphics.iter().enumerate() {
         ports.write_u8(0x3CE, number as u8);
         ports.write_u8(0x3CF, value);
     }
@@ -255,32 +621,39 @@ fn program_adapter(ports: &mut Ports) {
     // Reading the status register makes sure the attribute controller
     // takes the next byte as a register number.
     ports.read_u8(0x3DA);
-    for (number, &value) in ATTRIBUTE.iter().enumerate() {
+    let color_select = [0x00];
+    for (number, &value) in mode.attribute.iter().chain(&color_select).enumerate() {
         ports.write_u8(0x3C0, number as u8);
         ports.write_u8(0x3C0, value);
     }
     ports.write_u8(0x3C0, ATTRIBUTE_PALETTE_IN_USE);
 
     // The color table: let every color number through, then fill in
-    // the first 64 entries, three bytes each.
+    // as many entries as the mode has colors for, three bytes each.
     ports.write_u8(0x3C6, 0xFF);
     ports.write_u8(0x3C8, 0x00);
-    for entry in 0..TEXT_COLORS {
-        for amount in text_color(entry) {
+    let (entries, color): (u16, fn(u8) -> [u8; 3]) = match mode.colors {
+        Colors::Ega => (64, ega_color),
+        Colors::CgaMonitor => (64, cga_monitor_color),
+        Colors::Vga => (256, vga_color),
+    };
+    for entry in 0..entries {
+        for amount in color(entry as u8) {
             ports.write_u8(0x3C9, amount);
         }
     }
 }
 
 /// The red, green and blue of one of the first 64 entries of the color
-/// table.
+/// table, in the text modes and the graphics modes with 350 lines or
+/// more.
 ///
 /// These 64 are the colors of IBM's earlier adapter, the EGA, whose
 /// monitor took six wires: two each for red, green and blue, one worth
 /// two thirds of full strength and one worth a third. The entry's
 /// number is those six wires, as bits. From the bottom: blue, green
 /// and red at two thirds, then blue, green and red at one third.
-fn text_color(entry: u8) -> [u8; 3] {
+fn ega_color(entry: u8) -> [u8; 3] {
     let amount = |two_thirds: u8, one_third: u8| {
         let mut amount = 0;
         if entry & two_thirds != 0 {
@@ -292,6 +665,104 @@ fn text_color(entry: u8) -> [u8; 3] {
         amount
     };
     [amount(0x04, 0x20), amount(0x02, 0x10), amount(0x01, 0x08)]
+}
+
+/// One of the sixteen colors of the CGA and its monitor: a bit each
+/// for blue, green and red, and a fourth that brightens all three.
+/// Color 6 would be a dark yellow, and the monitor made it brown by
+/// halving its green.
+fn cga_color(number: u8) -> [u8; 3] {
+    if number & 0x0F == 6 {
+        return [0x2A, 0x15, 0x00];
+    }
+    let bright = if number & 0x08 != 0 { 0x15 } else { 0x00 };
+    let amount = |bit: u8| bright + if number & bit != 0 { 0x2A } else { 0x00 };
+    [amount(0x04), amount(0x02), amount(0x01)]
+}
+
+/// The red, green and blue of one of the first 64 entries of the
+/// color table in the graphics modes with 200 lines.
+///
+/// Those modes were made for the CGA's monitor, which took four
+/// wires: red, green and blue, and one for brightness. On the EGA's
+/// connector the brightness wire was the one a better monitor used
+/// for a third of green, the bit worth 10h. So here the low three
+/// bits of an entry's number and that bit choose one of the CGA's
+/// sixteen colors, and the other two bits change nothing. That is
+/// what makes the palettes of these modes, which name their bright
+/// colors as 10h to 17h, come out as IBM's manual says they do.
+///
+/// The manual gives the colors and not the table. The table is
+/// worked out from them.
+fn cga_monitor_color(entry: u8) -> [u8; 3] {
+    cga_color(entry & 0x07 | (entry & 0x10) >> 1)
+}
+
+/// The sixteen grays of mode 13h, darkest first.
+const GRAYS: [u8; 16] = [
+    0x00, 0x05, 0x08, 0x0B, 0x0E, 0x11, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2D, 0x32, 0x38, 0x3F,
+];
+
+/// The nine sets of 24 colors in mode 13h: the most there is of red,
+/// green or blue in a set, the least, and the three steps between.
+/// Three sets are at full brightness, three are darker and three
+/// darker still, and within each three the colors get paler.
+const SHADES: [(u8, u8, [u8; 3]); 9] = [
+    (0x3F, 0x00, [0x10, 0x1F, 0x2F]),
+    (0x3F, 0x1F, [0x27, 0x2F, 0x37]),
+    (0x3F, 0x2D, [0x31, 0x36, 0x3A]),
+    (0x1C, 0x00, [0x07, 0x0E, 0x15]),
+    (0x1C, 0x0E, [0x11, 0x15, 0x18]),
+    (0x1C, 0x14, [0x16, 0x18, 0x1A]),
+    (0x10, 0x00, [0x04, 0x08, 0x0C]),
+    (0x10, 0x08, [0x0A, 0x0C, 0x0E]),
+    (0x10, 0x0B, [0x0C, 0x0D, 0x0F]),
+];
+
+/// The red, green and blue of an entry of the color table in mode
+/// 13h.
+///
+/// IBM's manual says how the 256 are arranged: the sixteen colors of
+/// the older adapters, then sixteen evenly spaced grays, then 216
+/// colors made by going around the color wheel at three levels of
+/// brightness and three of paleness. The last eight are black. Each
+/// trip around the wheel is 24 colors: from blue through magenta,
+/// red, yellow, green and cyan and back toward blue, one of the three
+/// amounts moving a step at a time.
+///
+/// The manual does not print the numbers. The ones here are the
+/// values the table is generally given as, and have not been checked
+/// against a real adapter. Function 1017h of interrupt 10h on a real
+/// VGA would settle them.
+fn vga_color(entry: u8) -> [u8; 3] {
+    match entry {
+        0..16 => cga_color(entry),
+        16..32 => [GRAYS[usize::from(entry - 16)]; 3],
+        32..248 => {
+            let (most, least, steps) = SHADES[usize::from(entry - 32) / 24];
+            // The five amounts a color can have, from least to most.
+            let level = |step: u8| match step {
+                0 => least,
+                4 => most,
+                step => steps[usize::from(step - 1)],
+            };
+            // Around the wheel in six parts of four colors. In each
+            // part one amount climbs or falls while one stays at the
+            // most and one at the least.
+            let place = (entry - 32) % 24;
+            let (part, step) = (place / 4, place % 4);
+            let (rising, falling) = (level(step), level(4 - step));
+            match part {
+                0 => [rising, least, most],
+                1 => [most, least, falling],
+                2 => [most, rising, least],
+                3 => [falling, most, least],
+                4 => [least, most, rising],
+                _ => [least, falling, most],
+            }
+        }
+        _ => [0x00; 3],
+    }
 }
 
 /// Sets the shape of the cursor: the line of the character cell it
@@ -344,17 +815,24 @@ fn set_cursor_position(mem: &mut Memory, ports: &mut Ports, page: u8, row: u8, c
     }
 }
 
-/// Makes a page the one on the screen.
+/// Makes a page the one on the screen. A page the mode does not have
+/// is ignored.
 fn select_page(mem: &mut Memory, ports: &mut Ports, page: u8) {
-    if page >= PAGES {
+    let mode = current_mode(mem);
+    if page >= mode.pages {
         return;
     }
-    let start = u16::from(page) * PAGE_BYTES;
+    let start = u16::from(page) * page_bytes(mem);
     mem.write_u8(data_area::address(data_area::ACTIVE_PAGE), page);
     mem.write_u16(data_area::address(data_area::VIDEO_PAGE_START), start);
 
-    // The adapter counts in characters, which are two bytes each.
-    let [low, high] = (start / 2).to_le_bytes();
+    // In text the adapter counts in characters, which are two bytes
+    // each. In graphics it counts in bytes of a plane.
+    let count = match mode.kind {
+        Kind::Text => start / 2,
+        Kind::CgaGraphics | Kind::PlanarGraphics => start,
+    };
+    let [low, high] = count.to_le_bytes();
     write_crtc(ports, CRTC_START_ADDRESS_HIGH, high);
     write_crtc(ports, CRTC_START_ADDRESS_LOW, low);
     show_cursor(mem, ports);
@@ -365,8 +843,8 @@ fn select_page(mem: &mut Memory, ports: &mut Ports, page: u8) {
 fn show_cursor(mem: &Memory, ports: &mut Ports) {
     let page = active_page(mem);
     let [column, row] = cursor_word(mem, page).to_le_bytes();
-    let place = (u16::from(page) * PAGE_BYTES / 2)
-        .wrapping_add(u16::from(row) * u16::from(COLUMNS))
+    let place = (u16::from(page) * page_bytes(mem) / 2)
+        .wrapping_add(u16::from(row) * u16::from(columns(mem)))
         .wrapping_add(u16::from(column));
 
     let [low, high] = place.to_le_bytes();
@@ -417,6 +895,23 @@ pub(super) fn scroll_screen(
     scroll(mem, page, false, lines, attribute, top_left, bottom_right);
 }
 
+/// How many columns of text the screen has in the mode it is in.
+///
+/// A program can write anything to the data area, so a count that
+/// could not be one is taken as 80.
+pub(super) fn columns(mem: &Memory) -> u8 {
+    match mem.read_u16(data_area::address(data_area::VIDEO_COLUMNS)) {
+        columns @ 1..=255 => columns as u8,
+        _ => 80,
+    }
+}
+
+/// How many bytes of video memory a page of text takes in the mode
+/// the screen is in.
+fn page_bytes(mem: &Memory) -> u16 {
+    mem.read_u16(data_area::address(data_area::VIDEO_PAGE_SIZE))
+}
+
 /// The page being shown.
 fn active_page(mem: &Memory) -> u8 {
     mem.read_u8(data_area::address(data_area::ACTIVE_PAGE))
@@ -439,9 +934,9 @@ fn cursor_word(mem: &Memory, page: u8) -> u16 {
 ///
 /// A cursor can be set to a row or column that is off the screen, so
 /// the address is kept inside video memory whatever it is given.
-fn cell(page: u8, row: u8, column: u8) -> u32 {
-    let place = u32::from(row) * u32::from(COLUMNS) + u32::from(column);
-    let offset = u32::from(page) * u32::from(PAGE_BYTES) + place * 2;
+fn cell(mem: &Memory, page: u8, row: u8, column: u8) -> u32 {
+    let place = u32::from(row) * u32::from(columns(mem)) + u32::from(column);
+    let offset = u32::from(page) * u32::from(page_bytes(mem)) + place * 2;
     VIDEO_MEMORY + (offset & VIDEO_MEMORY_MASK)
 }
 
@@ -460,8 +955,12 @@ fn scroll(
     (top, left): (u8, u8),
     (bottom, right): (u8, u8),
 ) {
+    // Text in the graphics modes is not drawn yet.
+    if current_mode(mem).kind != Kind::Text {
+        return;
+    }
     let bottom = bottom.min(ROWS - 1);
-    let right = right.min(COLUMNS - 1);
+    let right = right.min(columns(mem) - 1);
     if top > bottom || left > right {
         return;
     }
@@ -485,10 +984,11 @@ fn scroll(
 
         for column in left..=right {
             let moved = match from {
-                Some(from) => mem.read_u16(cell(page, from, column)),
+                Some(from) => mem.read_u16(cell(mem, page, from, column)),
                 None => u16::from_le_bytes([BLANK, attribute]),
             };
-            mem.write_u16(cell(page, row, column), moved);
+            let place = cell(mem, page, row, column);
+            mem.write_u16(place, moved);
         }
     }
 }
@@ -504,12 +1004,13 @@ fn write_character(mem: &mut Memory, page: u8, character: u8, attribute: Option<
         return;
     }
     let [column, row] = cursor_word(mem, page).to_le_bytes();
-    let first = u32::from(row) * u32::from(COLUMNS) + u32::from(column);
-    let end = u32::from(ROWS) * u32::from(COLUMNS);
+    let columns = u32::from(columns(mem));
+    let first = u32::from(row) * columns + u32::from(column);
+    let end = u32::from(ROWS) * columns;
 
     for place in (first..end).take(usize::from(count)) {
-        let row = (place / u32::from(COLUMNS)) as u8;
-        let column = (place % u32::from(COLUMNS)) as u8;
+        let row = (place / columns) as u8;
+        let column = (place % columns) as u8;
         put(mem, page, row, column, character, attribute);
     }
 }
@@ -517,7 +1018,11 @@ fn write_character(mem: &mut Memory, page: u8, character: u8, attribute: Option<
 /// Puts one character at a row and column of a page, with an attribute
 /// if one is given.
 fn put(mem: &mut Memory, page: u8, row: u8, column: u8, character: u8, attribute: Option<u8>) {
-    let place = cell(page, row, column);
+    // Text in the graphics modes is not drawn yet.
+    if current_mode(mem).kind != Kind::Text {
+        return;
+    }
+    let place = cell(mem, page, row, column);
     mem.write_u8(place, character);
     if let Some(attribute) = attribute {
         mem.write_u8(place + 1, attribute);
@@ -535,7 +1040,8 @@ fn put(mem: &mut Memory, page: u8, row: u8, column: u8, character: u8, attribute
 /// were one.
 fn teletype(mem: &mut Memory, ports: &mut Ports, page: u8, character: u8, attribute: Option<u8>) {
     let [column, row] = cursor_word(mem, page).to_le_bytes();
-    let mut column = column.min(COLUMNS - 1);
+    let columns = columns(mem);
+    let mut column = column.min(columns - 1);
     let mut row = row.min(ROWS - 1);
 
     match character {
@@ -546,7 +1052,7 @@ fn teletype(mem: &mut Memory, ports: &mut Ports, page: u8, character: u8, attrib
         _ => {
             put(mem, page, row, column, character, attribute);
             column += 1;
-            if column == COLUMNS {
+            if column == columns {
                 column = 0;
                 row += 1;
             }
@@ -557,8 +1063,8 @@ fn teletype(mem: &mut Memory, ports: &mut Ports, page: u8, character: u8, attrib
         row = ROWS - 1;
         // The new row at the bottom takes the attribute of what the
         // cursor was over before the scroll.
-        let fill = mem.read_u8(cell(page, row, column) + 1);
-        scroll(mem, page, false, 1, fill, (0, 0), (ROWS - 1, COLUMNS - 1));
+        let fill = mem.read_u8(cell(mem, page, row, column) + 1);
+        scroll(mem, page, false, 1, fill, (0, 0), (ROWS - 1, columns - 1));
     }
     set_cursor_position(mem, ports, page, row, column);
 }
@@ -620,6 +1126,13 @@ mod tests {
     use super::*;
     use crate::bios::{self, post};
     use crate::cpu::CpuModel;
+
+    /// The address of a row and column of a page of 80-column text,
+    /// which is what nearly all of these tests are in.
+    fn cell(page: u8, row: u8, column: u8) -> u32 {
+        let place = u32::from(row) * 80 + u32::from(column);
+        0xB8000 + u32::from(page) * 0x1000 + place * 2
+    }
 
     /// A machine's parts just after the BIOS has set them up.
     fn set_up() -> (Cpu, Memory, Ports) {
@@ -800,14 +1313,18 @@ mod tests {
     }
 
     #[test]
-    fn mode_2_is_mode_3() {
+    fn mode_2_is_mode_3_by_another_number() {
         let mut machine = set_up();
+        let mode_3 = machine.2.clone();
         machine.1.write_u16(0xB8000, 0x1F41);
 
         call(&mut machine, 0x0002, 0, 0, 0);
 
         assert_eq!(machine.1.read_u16(0xB8000), 0x0720);
-        assert_eq!(machine.1.read_u8(0x00449), 0x03);
+        assert_eq!(machine.1.read_u8(0x00449), 0x02);
+        assert_eq!(machine.1.read_u8(0x00465), 0x2D);
+        // The adapter cannot tell the two apart.
+        assert_eq!(machine.2, mode_3);
     }
 
     #[test]
@@ -816,7 +1333,9 @@ mod tests {
         machine.1.write_u16(0xB8000, 0x1F41);
         let before = machine.clone();
 
-        for mode in [0x00, 0x01, 0x04, 0x07, 0x0D, 0x12, 0x13, 0x7F] {
+        // The two modes for a monochrome monitor, the numbers IBM
+        // never used, and numbers past the last mode.
+        for mode in [0x07, 0x08, 0x0C, 0x0F, 0x14, 0x7F, 0x87] {
             call(&mut machine, mode, 0, 0, 0);
         }
 
@@ -1377,5 +1896,378 @@ mod tests {
         assert_eq!(machine.1.read_u16(0x00454), 0x0102);
         // The cursor on the screen belongs to the first page still.
         assert_eq!(cursor_on_screen(&mut machine.2), 0);
+    }
+
+    // --- The other modes ---------------------------------------------------
+
+    /// The size of the picture the adapter draws as it is set now.
+    fn picture_size(machine: &mut (Cpu, Memory, Ports)) -> (usize, usize) {
+        machine.2.draw_frame(&machine.1);
+        machine.2.frame_size()
+    }
+
+    /// The dot of the picture at a place, drawn afresh.
+    fn dot_at(machine: &mut (Cpu, Memory, Ports), x: usize, y: usize) -> u32 {
+        let (width, _) = picture_size(machine);
+        machine.2.framebuffer()[y * width + x]
+    }
+
+    #[test]
+    fn every_mode_fills_in_the_data_area_and_gives_a_picture_of_its_size() {
+        // (mode, columns, last row, character height, page size,
+        //  picture)
+        let modes = [
+            (0x00, 40, 24, 16, 0x0800, (720, 400)),
+            (0x01, 40, 24, 16, 0x0800, (720, 400)),
+            (0x02, 80, 24, 16, 0x1000, (720, 400)),
+            (0x03, 80, 24, 16, 0x1000, (720, 400)),
+            (0x04, 40, 24, 8, 0x4000, (640, 400)),
+            (0x05, 40, 24, 8, 0x4000, (640, 400)),
+            (0x06, 80, 24, 8, 0x4000, (640, 400)),
+            (0x0D, 40, 24, 8, 0x2000, (640, 400)),
+            (0x0E, 80, 24, 8, 0x4000, (640, 400)),
+            (0x10, 80, 24, 14, 0x8000, (640, 350)),
+            (0x11, 80, 29, 16, 0x9600, (640, 480)),
+            (0x12, 80, 29, 16, 0x9600, (640, 480)),
+            (0x13, 40, 24, 8, 0xFA00, (640, 400)),
+        ];
+        for (mode, columns, last_row, height, page, picture) in modes {
+            let mut machine = set_up();
+            // Leave something behind for the mode to clear away.
+            call(&mut machine, 0x0200, 0x0000, 0, 0x0505);
+
+            call(&mut machine, mode, 0, 0, 0);
+
+            let mem = &machine.1;
+            assert_eq!(mem.read_u8(0x00449), mode as u8, "mode {mode:02X}");
+            assert_eq!(mem.read_u16(0x0044A), columns, "mode {mode:02X}");
+            assert_eq!(mem.read_u8(0x00484), last_row, "mode {mode:02X}");
+            assert_eq!(mem.read_u16(0x00485), height, "mode {mode:02X}");
+            assert_eq!(mem.read_u16(0x0044C), page, "mode {mode:02X}");
+            assert_eq!(mem.read_u16(0x00450), 0x0000, "mode {mode:02X}");
+            assert_eq!(mem.read_u16(0x00463), 0x03D4, "mode {mode:02X}");
+            assert_eq!(picture_size(&mut machine), picture, "mode {mode:02X}");
+
+            let [ax, ..] = call(&mut machine, 0x0F00, 0, 0, 0);
+            assert_eq!(ax, columns << 8 | mode, "mode {mode:02X}");
+        }
+    }
+
+    #[test]
+    fn the_copies_of_the_cgas_registers_follow_its_modes() {
+        let copies = [
+            (0x00, 0x2C, 0x30),
+            (0x01, 0x28, 0x30),
+            (0x02, 0x2D, 0x30),
+            (0x03, 0x29, 0x30),
+            (0x04, 0x2A, 0x30),
+            (0x05, 0x2E, 0x30),
+            (0x06, 0x1E, 0x3F),
+        ];
+        let mut machine = set_up();
+        for (mode, mode_register, color_register) in copies {
+            call(&mut machine, mode, 0, 0, 0);
+            assert_eq!(machine.1.read_u8(0x00465), mode_register);
+            assert_eq!(machine.1.read_u8(0x00466), color_register);
+        }
+        // The CGA had no mode 13h, and the copies stay as they were.
+        call(&mut machine, 0x0013, 0, 0, 0);
+        assert_eq!(machine.1.read_u8(0x00465), 0x1E);
+        assert_eq!(machine.1.read_u8(0x00466), 0x3F);
+    }
+
+    #[test]
+    fn text_in_40_columns_wraps_at_the_fortieth() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0001, 0, 0, 0);
+
+        for character in "0123456789".repeat(4).bytes().chain(*b"ab") {
+            call(&mut machine, 0x0E00 | u16::from(character), 0, 0, 0);
+        }
+
+        // A row is 40 characters, 80 bytes.
+        assert_eq!(machine.1.read_u8(0xB8000 + 39 * 2), b'9');
+        assert_eq!(machine.1.read_u8(0xB8000 + 40 * 2), b'a');
+        assert_eq!(machine.1.read_u8(0xB8000 + 41 * 2), b'b');
+        let [.., dx] = call(&mut machine, 0x0300, 0, 0, 0);
+        assert_eq!(dx, 0x0102);
+        assert_eq!(cursor_on_screen(&mut machine.2), 42);
+    }
+
+    #[test]
+    fn text_in_40_columns_scrolls_by_rows_of_forty() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0001, 0, 0, 0);
+        machine.1.write_u8(0xB8000 + 40 * 2, b'x');
+        // The last place of the last row.
+        machine.1.write_u8(0xB8000 + (24 * 40 + 39) * 2, b'y');
+
+        // Scroll the whole screen up a row, however wide it is said
+        // to be.
+        call(&mut machine, 0x0601, 0x0700, 0x0000, 0x184F);
+
+        assert_eq!(machine.1.read_u8(0xB8000), b'x');
+        assert_eq!(machine.1.read_u8(0xB8000 + (23 * 40 + 39) * 2), b'y');
+        assert_eq!(machine.1.read_u8(0xB8000 + (24 * 40 + 39) * 2), b' ');
+        // Nothing past the end of the page was touched.
+        assert_eq!(machine.1.read_u16(0xB8000 + 25 * 40 * 2), 0x0720);
+    }
+
+    #[test]
+    fn pages_of_40_column_text_are_half_as_far_apart() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0001, 0, 0, 0);
+
+        call(&mut machine, 0x0501, 0, 0, 0);
+        call(&mut machine, 0x0E00 | u16::from(b'p'), 0, 0, 0);
+
+        assert_eq!(machine.1.read_u8(0xB8800), b'p');
+        assert_eq!(machine.1.read_u16(0x0044E), 0x0800);
+        // The adapter counts in characters.
+        assert_eq!(crtc(&mut machine.2, 0x0C), 0x04);
+        assert_eq!(cursor_on_screen(&mut machine.2), 0x0401);
+    }
+
+    #[test]
+    fn a_character_of_40_column_text_is_drawn_twice_as_wide() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0001, 0, 0, 0);
+        // A solid block in white, in the second column.
+        machine.1.write_u16(0xB8002, 0x0FDB);
+        // Hide the cursor.
+        call(&mut machine, 0x0100, 0, 0x2000, 0);
+
+        assert_eq!(dot_at(&mut machine, 17, 0), 0xFF00_0000);
+        assert_eq!(dot_at(&mut machine, 18, 0), 0xFFFF_FFFF);
+        assert_eq!(dot_at(&mut machine, 35, 0), 0xFFFF_FFFF);
+        assert_eq!(dot_at(&mut machine, 36, 0), 0xFF00_0000);
+    }
+
+    #[test]
+    fn a_graphics_mode_clears_its_own_memory() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0013, 0, 0, 0);
+        machine.1.write_u8(0xA0000, 0x55);
+        machine.1.write_u8(0xAF9FF, 0x66);
+
+        call(&mut machine, 0x0013, 0, 0, 0);
+        assert_eq!(machine.1.read_u8(0xA0000), 0x00);
+        assert_eq!(machine.1.read_u8(0xAF9FF), 0x00);
+
+        // The CGA's modes keep theirs where text is.
+        call(&mut machine, 0x0003, 0, 0, 0);
+        call(&mut machine, 0x0004, 0, 0, 0);
+        assert_eq!(machine.1.read_u16(0xB8000), 0x0000);
+        assert_eq!(machine.1.read_u16(0xBBFFE), 0x0000);
+    }
+
+    #[test]
+    fn the_top_bit_keeps_what_is_in_a_graphics_mode_too() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0013, 0, 0, 0);
+        machine.1.write_u8(0xA0000, 0x55);
+
+        call(&mut machine, 0x0093, 0, 0, 0);
+
+        assert_eq!(machine.1.read_u8(0xA0000), 0x55);
+        assert_eq!(machine.1.read_u8(0x00449), 0x13);
+    }
+
+    #[test]
+    fn a_planar_mode_puts_video_memory_in_the_planes_at_once() {
+        let mut machine = set_up();
+
+        call(&mut machine, 0x0013, 0, 0, 0);
+        // No instruction has run since, and memory already knows.
+        machine.1.write_u8(0xA0005, 0x77);
+
+        assert_eq!(machine.1.video().plane(1)[4], 0x77);
+    }
+
+    #[test]
+    fn going_back_to_text_gives_the_window_back_to_ordinary_memory() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0012, 0, 0, 0);
+
+        call(&mut machine, 0x0003, 0, 0, 0);
+        machine.1.write_u8(0xA0000, 0x42);
+
+        assert_eq!(machine.1.read_u8(0xA0000), 0x42);
+        // Nothing went to the planes, which no program has used.
+        assert!(machine.1.video().plane(0).is_empty());
+        assert_eq!(machine.1.read_u16(0xB8000), 0x0720);
+        assert_eq!(picture_size(&mut machine), (720, 400));
+    }
+
+    #[test]
+    fn mode_13h_loads_all_256_colors() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0013, 0, 0, 0);
+        let ports = &mut machine.2;
+
+        // The sixteen colors of the older adapters.
+        assert_eq!(colors(ports, 0x01, 1), [[0x00, 0x00, 0x2A]]);
+        assert_eq!(colors(ports, 0x06, 1), [[0x2A, 0x15, 0x00]]);
+        assert_eq!(colors(ports, 0x07, 1), [[0x2A, 0x2A, 0x2A]]);
+        assert_eq!(colors(ports, 0x08, 1), [[0x15, 0x15, 0x15]]);
+        assert_eq!(colors(ports, 0x0C, 1), [[0x3F, 0x15, 0x15]]);
+        assert_eq!(colors(ports, 0x0F, 1), [[0x3F, 0x3F, 0x3F]]);
+        // Sixteen grays.
+        assert_eq!(colors(ports, 0x10, 1), [[0x00, 0x00, 0x00]]);
+        assert_eq!(colors(ports, 0x17, 1), [[0x18, 0x18, 0x18]]);
+        assert_eq!(colors(ports, 0x1F, 1), [[0x3F, 0x3F, 0x3F]]);
+        // Once around the color wheel at full strength: blue, toward
+        // magenta, magenta, red, yellow, green, cyan, toward blue.
+        assert_eq!(
+            colors(ports, 0x20, 5),
+            [
+                [0x00, 0x00, 0x3F],
+                [0x10, 0x00, 0x3F],
+                [0x1F, 0x00, 0x3F],
+                [0x2F, 0x00, 0x3F],
+                [0x3F, 0x00, 0x3F],
+            ]
+        );
+        assert_eq!(colors(ports, 0x25, 1), [[0x3F, 0x00, 0x2F]]);
+        assert_eq!(colors(ports, 0x28, 1), [[0x3F, 0x00, 0x00]]);
+        assert_eq!(colors(ports, 0x2C, 1), [[0x3F, 0x3F, 0x00]]);
+        assert_eq!(colors(ports, 0x30, 1), [[0x00, 0x3F, 0x00]]);
+        assert_eq!(colors(ports, 0x34, 1), [[0x00, 0x3F, 0x3F]]);
+        assert_eq!(colors(ports, 0x37, 1), [[0x00, 0x10, 0x3F]]);
+        // The same again, paler, and then paler still.
+        assert_eq!(colors(ports, 0x38, 1), [[0x1F, 0x1F, 0x3F]]);
+        assert_eq!(colors(ports, 0x50, 1), [[0x2D, 0x2D, 0x3F]]);
+        // Darker, and darker again.
+        assert_eq!(colors(ports, 0x68, 1), [[0x00, 0x00, 0x1C]]);
+        assert_eq!(colors(ports, 0xB0, 1), [[0x00, 0x00, 0x10]]);
+        // The last of the 216, and the eight left over.
+        assert_eq!(colors(ports, 0xF7, 1), [[0x0B, 0x0C, 0x10]]);
+        assert_eq!(colors(ports, 0xF8, 1), [[0x00, 0x00, 0x00]]);
+        assert_eq!(colors(ports, 0xFF, 1), [[0x00, 0x00, 0x00]]);
+    }
+
+    #[test]
+    fn the_200_line_modes_have_the_cgas_colors_where_their_palettes_look() {
+        let mut machine = set_up();
+        call(&mut machine, 0x000D, 0, 0, 0);
+        let ports = &mut machine.2;
+
+        // The plain colors are at 0 to 7 and the bright ones at 10h
+        // to 17h.
+        assert_eq!(colors(ports, 0x04, 1), [[0x2A, 0x00, 0x00]]);
+        assert_eq!(colors(ports, 0x06, 1), [[0x2A, 0x15, 0x00]]);
+        assert_eq!(colors(ports, 0x10, 1), [[0x15, 0x15, 0x15]]);
+        assert_eq!(colors(ports, 0x14, 1), [[0x3F, 0x15, 0x15]]);
+        assert_eq!(colors(ports, 0x16, 1), [[0x3F, 0x3F, 0x15]]);
+        assert_eq!(colors(ports, 0x17, 1), [[0x3F, 0x3F, 0x3F]]);
+    }
+
+    #[test]
+    fn four_color_graphics_start_with_cyan_magenta_and_white() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0004, 0, 0, 0);
+        // Four dots: colors 1, 2, 3 and 0.
+        machine.1.write_u8(0xB8000, 0b01_10_11_00);
+
+        assert_eq!(dot_at(&mut machine, 0, 0), 0xFF55_FFFF);
+        assert_eq!(dot_at(&mut machine, 2, 0), 0xFFFF_55FF);
+        assert_eq!(dot_at(&mut machine, 4, 0), 0xFFFF_FFFF);
+        assert_eq!(dot_at(&mut machine, 6, 0), 0xFF00_0000);
+    }
+
+    #[test]
+    fn two_color_graphics_are_white_on_black() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0006, 0, 0, 0);
+        machine.1.write_u8(0xB8000, 0x80);
+
+        assert_eq!(dot_at(&mut machine, 0, 0), 0xFFFF_FFFF);
+        assert_eq!(dot_at(&mut machine, 1, 0), 0xFF00_0000);
+    }
+
+    #[test]
+    fn sixteen_color_graphics_show_the_sixteen_colors() {
+        // The 200-line modes and the others get there by different
+        // palettes and different color tables.
+        for mode in [0x000D, 0x000E, 0x0010, 0x0012] {
+            let mut machine = set_up();
+            call(&mut machine, mode, 0, 0, 0);
+            // Eight dots in a row: colors 6, 12 and 15, then black.
+            let planes = [0b0010_0000, 0b1010_0000, 0b1110_0000, 0b0110_0000];
+            for (plane, byte) in planes.into_iter().enumerate() {
+                machine.2.write_u16(0x3C4, 0x0002 | 0x0100 << plane);
+                if let Some(access) = machine.2.take_video_access() {
+                    machine.1.set_video_access(access);
+                }
+                machine.1.write_u8(0xA0000, byte);
+            }
+
+            let wide = if mode == 0x000D { 2 } else { 1 };
+            assert_eq!(dot_at(&mut machine, 0, 0), 0xFFAA_5500, "{mode:02X}");
+            assert_eq!(dot_at(&mut machine, wide, 0), 0xFFFF_5555, "{mode:02X}");
+            assert_eq!(dot_at(&mut machine, 2 * wide, 0), 0xFFFF_FFFF, "{mode:02X}");
+            assert_eq!(dot_at(&mut machine, 3 * wide, 0), 0xFF00_0000, "{mode:02X}");
+        }
+    }
+
+    #[test]
+    fn mode_11h_is_white_on_black() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0011, 0, 0, 0);
+        machine.1.write_u8(0xA0000, 0x40);
+
+        assert_eq!(dot_at(&mut machine, 0, 0), 0xFF00_0000);
+        assert_eq!(dot_at(&mut machine, 1, 0), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn a_page_of_graphics_is_chosen_by_where_the_adapter_starts() {
+        let mut machine = set_up();
+        call(&mut machine, 0x000D, 0, 0, 0);
+
+        call(&mut machine, 0x0503, 0, 0, 0);
+
+        assert_eq!(machine.1.read_u8(0x00462), 3);
+        assert_eq!(machine.1.read_u16(0x0044E), 0x6000);
+        // In graphics the adapter counts in bytes.
+        assert_eq!(crtc(&mut machine.2, 0x0C), 0x60);
+        assert_eq!(crtc(&mut machine.2, 0x0D), 0x00);
+    }
+
+    #[test]
+    fn a_mode_has_only_so_many_pages() {
+        // (mode, pages)
+        for (mode, pages) in [
+            (0x0D, 8),
+            (0x0E, 4),
+            (0x10, 2),
+            (0x12, 1),
+            (0x13, 1),
+            (0x04, 1),
+        ] {
+            let mut machine = set_up();
+            call(&mut machine, mode, 0, 0, 0);
+
+            call(&mut machine, 0x0500 | (pages - 1), 0, 0, 0);
+            assert_eq!(machine.1.read_u8(0x00462), (pages - 1) as u8, "{mode:02X}");
+            call(&mut machine, 0x0500 | pages, 0, 0, 0);
+            assert_eq!(machine.1.read_u8(0x00462), (pages - 1) as u8, "{mode:02X}");
+        }
+    }
+
+    #[test]
+    fn text_written_in_a_graphics_mode_moves_the_cursor_and_draws_nothing() {
+        let mut machine = set_up();
+        call(&mut machine, 0x0004, 0, 0, 0);
+
+        for character in *b"hello" {
+            call(&mut machine, 0x0E00 | u16::from(character), 0, 0, 0);
+        }
+        call(&mut machine, 0x0941, 0x0007, 5, 0);
+        call(&mut machine, 0x0600, 0x0700, 0x0000, 0x184F);
+
+        let [.., dx] = call(&mut machine, 0x0300, 0, 0, 0);
+        assert_eq!(dx, 0x0005);
+        assert!((0xB8000..0xBC000).all(|address| machine.1.read_u8(address) == 0));
     }
 }

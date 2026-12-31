@@ -62,6 +62,12 @@ impl Memory {
         self.video.set_access(access);
     }
 
+    /// Empties the video adapter's own memory, as setting a graphics
+    /// mode does.
+    pub fn clear_video(&mut self) {
+        self.video.clear();
+    }
+
     /// The video adapter's memory, for drawing the picture from.
     pub fn video(&self) -> &VideoMemory {
         &self.video

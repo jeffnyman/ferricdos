@@ -241,6 +241,11 @@ impl VideoMemory {
         }
     }
 
+    /// Fills every plane with zeros.
+    pub fn clear(&mut self) {
+        self.planes.fill(0);
+    }
+
     /// A whole plane, for drawing the picture from: 64 KB of it, or
     /// nothing if no program has written to the planes yet.
     pub fn plane(&self, number: usize) -> &[u8] {

@@ -251,7 +251,7 @@ impl Ansi {
                 // last. A row past the bottom of the screen is not
                 // taken at all, and the cursor stays where it is.
                 let row = self.number_or(0, 1);
-                let column = self.number_or(1, 1).min(bios::COLUMNS);
+                let column = self.number_or(1, 1).min(bios::columns(mem));
                 if row <= bios::ROWS {
                     bios::move_cursor(mem, ports, row - 1, column - 1);
                 }
@@ -262,7 +262,7 @@ impl Ansi {
                 bios::move_cursor(mem, ports, row, column);
             }
             b'C' => {
-                let column = column.saturating_add(count).min(bios::COLUMNS - 1);
+                let column = column.saturating_add(count).min(bios::columns(mem) - 1);
                 bios::move_cursor(mem, ports, row, column);
             }
             b'D' => bios::move_cursor(mem, ports, row, column.saturating_sub(count)),
@@ -272,7 +272,7 @@ impl Ansi {
                 bios::clear(mem, self.attribute);
                 bios::move_cursor(mem, ports, 0, 0);
             }
-            b'K' => bios::blank(mem, self.attribute, row, column, bios::COLUMNS - 1),
+            b'K' => bios::blank(mem, self.attribute, row, column, bios::columns(mem) - 1),
             b'm' => {
                 for place in 0..self.numbers.len() {
                     self.color(self.numbers[place]);
@@ -341,7 +341,7 @@ impl Ansi {
             LINE_FEED => row += 1,
             _ => {
                 bios::put(mem, row, column, character, self.attribute);
-                if column < bios::COLUMNS - 1 {
+                if column < bios::columns(mem) - 1 {
                     column += 1;
                 } else if self.wrap {
                     column = 0;
@@ -361,7 +361,7 @@ impl Ansi {
 /// BIOS's cursor anywhere at all.
 fn position(mem: &Memory) -> (u8, u8) {
     let (row, column) = bios::cursor(mem);
-    (row.min(bios::ROWS - 1), column.min(bios::COLUMNS - 1))
+    (row.min(bios::ROWS - 1), column.min(bios::columns(mem) - 1))
 }
 
 #[cfg(test)]
