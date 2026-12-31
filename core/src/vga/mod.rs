@@ -33,13 +33,11 @@
 //! Programs wait on that to change the screen while nothing is being
 //! drawn, or simply to pace themselves.
 //!
-//! The timing is fixed at that of the 80-column text mode: 900 dots to
-//! a line, of which 720 are shown, and 449 lines to a frame, of which
-//! 400 are shown, on a 28.322 MHz dot clock. The CRT controller's
-//! timing registers are kept but not obeyed. The size of the picture
-//! does follow the registers (see [`render`]); it is only the time a
-//! frame takes that does not, so a mode with 480 lines comes at
-//! seventy frames a second here and sixty on a real card.
+//! How long a line and a frame take follows the CRT controller's
+//! timing registers and the clock the miscellaneous output register
+//! chooses (see [`timing`]), so a mode with 400 lines comes seventy
+//! times a second and one with 480 lines sixty. Until those registers
+//! are set, the timing is that of the 80-column text mode.
 //!
 //! This follows the register descriptions in the FreeVGA Project's
 //! "VGA/SVGA Video Programming" pages ("External Registers", "Sequencer
@@ -52,11 +50,13 @@ pub mod planes;
 
 mod font;
 mod render;
+mod timing;
 
 use crate::io::UNCONNECTED;
 use dac::Dac;
 use planes::{Access, Function};
 use render::Picture;
+use timing::{PER_CYCLES, Timing};
 
 /// The attribute controller's one port for both the register number and
 /// the register's new value.
@@ -135,36 +135,9 @@ const STATUS_DISPLAY_DISABLED: u8 = 0x01;
 /// retrace, while the beam goes back to the top of the screen.
 const STATUS_VERTICAL_RETRACE: u8 = 0x08;
 
-/// How many dots go by in how many cycles of the processor's clock.
-///
-/// The processor's clock is a third of the PC's 14.31818 MHz crystal,
-/// which is exactly 105/22 MHz. The adapter has a crystal of its own,
-/// and in the 720-dot modes it is the 28.322 MHz one. That makes
-/// 28.322 * 22 / 105 dots to a cycle, a little under six, and in whole
-/// numbers 155,771 dots to every 26,250 cycles.
-const DOTS: u64 = 155_771;
-const PER_CYCLES: u64 = 26_250;
-
-/// The shape of a frame in the 80-column text mode: how many dots make
-/// a line, counting the part off the edge of the screen, and how many
-/// of them are shown.
-const DOTS_PER_LINE: u64 = 900;
-const VISIBLE_DOTS: u64 = 720;
-
-/// How many lines make a frame, and how many of them are shown.
-const LINES_PER_FRAME: u64 = 449;
-const VISIBLE_LINES: u64 = 400;
-
-/// The line on which the vertical retrace starts, and the line on
-/// which it is over.
-const RETRACE_START_LINE: u64 = 412;
-const RETRACE_END_LINE: u64 = 414;
-
-const DOTS_PER_FRAME: u64 = DOTS_PER_LINE * LINES_PER_FRAME;
-const RETRACE_START: u64 = RETRACE_START_LINE * DOTS_PER_LINE;
-
 /// The registers that say how the processor reaches video memory:
 /// two of the sequencer's and all nine of the graphics controller's.
+const SEQUENCER_CLOCKING_MODE: usize = 1;
 const SEQUENCER_MAP_MASK: usize = 2;
 const SEQUENCER_MEMORY_MODE: usize = 4;
 const GRAPHICS_SET_RESET: usize = 0;
@@ -253,8 +226,11 @@ pub struct Vga {
     /// the first dot of the first line shown.
     dot: u64,
     /// What is left over of the cycles that have gone by after taking
-    /// whole dots out of them, in units of 1/26,250 of a dot.
+    /// whole dots out of them, in units of 1/52,500 of a dot.
     part_dot: u64,
+    /// The shape of a frame in time, as the registers have it. It is
+    /// worked out again whenever one of them is written.
+    timing: Timing,
     /// How many vertical retraces have started since power-on.
     frames: u64,
     /// The picture as it was last drawn.
@@ -302,9 +278,15 @@ impl Vga {
     pub fn write(&mut self, port: u16, value: u8) {
         match port {
             ATTRIBUTE_WRITE => self.write_attribute(value),
-            MISC_WRITE => self.misc_output = value,
+            MISC_WRITE => {
+                self.misc_output = value;
+                self.retime();
+            }
             SEQUENCER_INDEX => self.sequencer.index = value,
-            SEQUENCER_DATA => self.access_changed |= self.sequencer.write(value),
+            SEQUENCER_DATA => {
+                self.access_changed |= self.sequencer.write(value);
+                self.retime();
+            }
             DAC_BASE..=DAC_LAST => self.dac.write((port - DAC_BASE) as u8, value),
             GRAPHICS_INDEX => self.graphics.index = value,
             GRAPHICS_DATA => self.access_changed |= self.graphics.write(value),
@@ -324,16 +306,34 @@ impl Vga {
     /// The beam moves on by the dots that fit in that time, and what is
     /// left over is kept for the next call.
     pub fn advance(&mut self, cycles: u64) {
-        let total = self.part_dot + cycles * DOTS;
+        let frame = self.timing.frame();
+        let retrace_start = self.timing.retrace_start * self.timing.line;
+        let total = self.part_dot + cycles * self.timing.dots;
         self.part_dot = total % PER_CYCLES;
         let end = self.dot + total / PER_CYCLES;
 
         // A frame is counted each time the beam reaches the start of
         // the vertical retrace. Measured from one such start, that is
         // each time a whole frame's worth of dots has gone by.
-        let since_retrace = |dot: u64| (dot + DOTS_PER_FRAME - RETRACE_START) / DOTS_PER_FRAME;
+        let since_retrace = |dot: u64| (dot + frame - retrace_start) / frame;
         self.frames += since_retrace(end) - since_retrace(self.dot);
-        self.dot = end % DOTS_PER_FRAME;
+        self.dot = end % frame;
+    }
+
+    /// Works the timing out again after a register it comes from has
+    /// been written.
+    ///
+    /// The beam keeps its place if the new frame is long enough to
+    /// have such a place, and otherwise wraps around into it. A real
+    /// monitor takes a moment to find the picture again after a change
+    /// like this, and a program does not look at the beam meanwhile.
+    fn retime(&mut self) {
+        self.timing = Timing::from_registers(
+            self.misc_output,
+            self.sequencer.values[SEQUENCER_CLOCKING_MODE],
+            &self.crtc.values,
+        );
+        self.dot %= self.timing.frame();
     }
 
     /// How many frames have been finished since power-on.
@@ -418,9 +418,10 @@ impl Vga {
         if protected && number == CRTC_OVERFLOW {
             let kept = self.crtc.values[CRTC_OVERFLOW] & !CRTC_OVERFLOW_UNPROTECTED;
             self.crtc.write(kept | value & CRTC_OVERFLOW_UNPROTECTED);
-            return;
+        } else {
+            self.crtc.write(value);
         }
-        self.crtc.write(value);
+        self.retime();
     }
 
     /// Reads the attribute controller's chosen register.
@@ -463,13 +464,13 @@ impl Vga {
     fn read_status(&mut self) -> u8 {
         self.attribute_expects_value = false;
 
-        let line = self.dot / DOTS_PER_LINE;
-        let across = self.dot % DOTS_PER_LINE;
+        let line = self.dot / self.timing.line;
+        let across = self.dot % self.timing.line;
         let mut status = 0;
-        if line >= VISIBLE_LINES || across >= VISIBLE_DOTS {
+        if line >= self.timing.shown_lines || across >= self.timing.shown {
             status |= STATUS_DISPLAY_DISABLED;
         }
-        if (RETRACE_START_LINE..RETRACE_END_LINE).contains(&line) {
+        if self.timing.in_retrace(line) {
             status |= STATUS_VERTICAL_RETRACE;
         }
         status
@@ -735,7 +736,7 @@ mod tests {
     /// across.
     fn beam_at(line: u64, across: u64) -> Vga {
         let mut vga = vga();
-        vga.dot = line * DOTS_PER_LINE + across;
+        vga.dot = line * vga.timing.line + across;
         vga
     }
 
@@ -776,6 +777,7 @@ mod tests {
 
         vga.advance(26_248);
         assert_eq!(vga.dot, 155_771);
+        assert_eq!(vga.part_dot, 0);
     }
 
     #[test]
@@ -828,6 +830,74 @@ mod tests {
         vga.advance(47_727_270);
 
         assert_eq!(vga.frames(), 700);
+    }
+
+    /// A VGA with its timing registers set as the BIOS sets them for
+    /// 640 by 480 in sixteen colors.
+    fn with_480_lines() -> Vga {
+        let mut vga = vga();
+        vga.write(0x3C2, 0xE3);
+        vga.write(0x3C4, 0x01);
+        vga.write(0x3C5, 0x01);
+        for (number, value) in [
+            (0x00, 0x5F),
+            (0x01, 0x4F),
+            (0x06, 0x0B),
+            (0x07, 0x3E),
+            (0x10, 0xEA),
+            (0x11, 0x8C),
+            (0x12, 0xDF),
+        ] {
+            write_crtc(&mut vga, number, value);
+        }
+        vga
+    }
+
+    #[test]
+    fn a_480_line_mode_has_sixty_frames_a_second() {
+        let mut vga = with_480_lines();
+        let mut cycles = 0;
+        while cycles < 4_772_727 {
+            vga.advance(12);
+            cycles += 12;
+        }
+
+        assert_eq!(vga.frames(), 60);
+    }
+
+    #[test]
+    fn the_status_register_follows_the_timing_registers() {
+        let mut vga = with_480_lines();
+        let mut at = |line: u64, across: u64| {
+            vga.dot = line * 800 + across;
+            vga.read(0x3DA)
+        };
+
+        assert_eq!(at(0, 639), 0x00);
+        assert_eq!(at(0, 640), 0x01);
+        assert_eq!(at(479, 0), 0x00);
+        assert_eq!(at(480, 0), 0x01);
+        assert_eq!(at(490, 0), 0x09);
+        assert_eq!(at(491, 799), 0x09);
+        assert_eq!(at(492, 0), 0x01);
+        assert_eq!(at(524, 799), 0x01);
+    }
+
+    #[test]
+    fn a_shorter_frame_brings_the_beam_back_inside_it() {
+        // Deep in a 525-line frame, the program asks for one of 449
+        // lines.
+        let mut vga = with_480_lines();
+        vga.dot = 500 * 800;
+
+        write_crtc(&mut vga, 0x11, 0x0C);
+        write_crtc(&mut vga, 0x10, 0x9C);
+        write_crtc(&mut vga, 0x06, 0xBF);
+        write_crtc(&mut vga, 0x07, 0x1F);
+
+        assert_eq!(vga.dot, 51 * 800);
+        vga.advance(100_000);
+        assert_eq!(vga.frames(), 1);
     }
 
     #[test]

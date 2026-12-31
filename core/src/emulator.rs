@@ -321,8 +321,11 @@ impl Emulator {
     /// natural one for a frontend that shows the picture: run a frame,
     /// show [`framebuffer`](Self::framebuffer), repeat. A frame is
     /// finished when the vertical retrace starts, which is the moment
-    /// everything on the screen has been drawn. There are a little over
-    /// 70 frames a second, and one takes about 68,098 cycles.
+    /// everything on the screen has been drawn. How long that takes
+    /// follows the video mode: in text and the other modes with 350 or
+    /// 400 lines there are a little over 70 frames a second, and one
+    /// takes about 68,098 cycles; with 480 lines there are 60, of
+    /// about 79,625 cycles each.
     ///
     /// The frame comes around whatever the program does, so this
     /// returns even when the processor is halted.
