@@ -6,7 +6,6 @@ use crate::dos::{self, Dos};
 use crate::host::{DosError, Host};
 use crate::io::Ports;
 use crate::memory::Memory;
-use crate::vga;
 
 /// What software a machine has built in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -358,10 +357,18 @@ impl Emulator {
 
     /// The width and height of the picture, in dots.
     ///
-    /// For now this is always 720 by 400, the size of 80 columns by 25
-    /// rows of text.
+    /// This is the size of what the video adapter sends to the
+    /// monitor, and it changes with the video mode: 720 by 400 for 80
+    /// columns of text, 640 by 400 for the 320 by 200 graphics modes
+    /// (which the adapter sends with every dot doubled each way), and
+    /// so on. It can change whenever a frame is finished, so ask each
+    /// time the picture is read.
+    ///
+    /// None of these sizes is the shape of the screen. A monitor shows
+    /// all of them four units wide by three high, and whoever shows
+    /// the picture should stretch it to that.
     pub fn frame_size(&self) -> (usize, usize) {
-        (vga::WIDTH, vga::HEIGHT)
+        self.ports.frame_size()
     }
 
     /// How many frames the video adapter has finished since the
@@ -1244,8 +1251,11 @@ mod tests {
     }
 
     /// A program that sets up one color and puts one character on the
-    /// screen: a solid block in color 7, made a medium gray.
-    const SHOWS_A_BLOCK: [u8; 38] = [
+    /// screen: a solid block in color 7, made a medium gray. With no
+    /// BIOS to do it, the program also has to say where text is in
+    /// memory, how many lines a row of it has, and how many
+    /// characters.
+    const SHOWS_A_BLOCK: [u8; 56] = [
         0xBA, 0xC6, 0x03, // MOV DX, 03C6h
         0xB0, 0xFF, // MOV AL, FFh
         0xEE, // OUT DX, AL       ; let every color number through
@@ -1261,6 +1271,14 @@ mod tests {
         0xB0, 0x07, // MOV AL, 07h
         0xEE, // OUT DX, AL       ; palette register 7
         0xEE, // OUT DX, AL       ; is color table entry 7
+        0xBA, 0xCE, 0x03, // MOV DX, 03CEh
+        0xB8, 0x06, 0x0E, // MOV AX, 0E06h
+        0xEF, // OUT DX, AX       ; text, with memory at B8000h
+        0xBA, 0xB4, 0x03, // MOV DX, 03B4h
+        0xB8, 0x09, 0x0F, // MOV AX, 0F09h
+        0xEF, // OUT DX, AX       ; sixteen lines to a row
+        0xB8, 0x13, 0x28, // MOV AX, 2813h
+        0xEF, // OUT DX, AX       ; eighty characters to a row
         0xB8, 0x00, 0xB8, // MOV AX, B800h
         0x8E, 0xC0, // MOV ES, AX
         0x26, 0xC7, 0x06, 0x00, 0x00, 0xDB, 0x07, // MOV WORD PTR ES:[0], 07DBh
