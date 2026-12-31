@@ -24,6 +24,7 @@ use ferricdos::host::{DateTime, FixedClock, Host, HostDirectory};
 use ferricdos::{Config, Emulator};
 use ferricdos_harness::keys;
 use ferricdos_harness::session::{self, Options, Outcome};
+use ferricdos_harness::wav;
 
 const USAGE: &str = "\
 Runs a DOS program and reports what it did.
@@ -48,6 +49,7 @@ Options, which come before the directory:
                      that has not loaded ANSI.SYS
   --read-only        do not let the program change the directory
   --picture <file>   save the last frame drawn as a PPM picture
+  --sound <file>     save the sound the program made as a WAV file
   --help             show this
 ";
 
@@ -73,6 +75,7 @@ struct Request {
     read_only: bool,
     ansi: bool,
     picture: Option<String>,
+    sound: Option<String>,
 }
 
 /// Reads the command line. `Ok(None)` means it asked for the usage.
@@ -83,6 +86,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
     let mut read_only = false;
     let mut ansi = true;
     let mut picture = None;
+    let mut sound = None;
 
     let directory = loop {
         let Some(argument) = arguments.next() else {
@@ -108,6 +112,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
             "--read-only" => read_only = true,
             "--no-ansi" => ansi = false,
             "--picture" => picture = Some(value("a file name")?),
+            "--sound" => sound = Some(value("a file name")?),
             option if option.starts_with("--") => {
                 return Err(format!("{option} is not an option I know"));
             }
@@ -128,6 +133,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
         read_only,
         ansi,
         picture,
+        sound,
     }))
 }
 
@@ -147,6 +153,13 @@ fn save_picture(emu: &Emulator, path: &str) -> io::Result<()> {
         let [blue, green, red, _alpha] = dot.to_le_bytes();
         file.write_all(&[red, green, blue])?;
     }
+    file.flush()
+}
+
+/// Writes the sound of a run as a WAV file.
+fn save_sound(report: &session::Report, path: &str) -> io::Result<()> {
+    let mut file = BufWriter::new(File::create(path)?);
+    wav::write(&mut file, report.sample_rate, &report.sound)?;
     file.flush()
 }
 
@@ -178,6 +191,10 @@ fn run(request: &Request) -> Result<Outcome, String> {
     if let Some(path) = &request.picture {
         save_picture(&emu, path).map_err(|error| format!("{path} cannot be saved: {error}"))?;
         println!("\nThe picture is in {path}.");
+    }
+    if let Some(path) = &request.sound {
+        save_sound(&report, path).map_err(|error| format!("{path} cannot be saved: {error}"))?;
+        println!("\nThe sound is in {path}.");
     }
     Ok(report.outcome)
 }
@@ -223,6 +240,7 @@ mod tests {
         assert!(!request.read_only);
         assert!(request.ansi);
         assert_eq!(request.picture, None);
+        assert_eq!(request.sound, None);
     }
 
     #[test]
@@ -249,6 +267,8 @@ mod tests {
             "--no-ansi",
             "--picture",
             "out.ppm",
+            "--sound",
+            "out.wav",
             "games",
             "KROZ.EXE",
         ])
@@ -261,6 +281,7 @@ mod tests {
         assert!(request.read_only);
         assert!(!request.ansi);
         assert_eq!(request.picture.as_deref(), Some("out.ppm"));
+        assert_eq!(request.sound.as_deref(), Some("out.wav"));
     }
 
     #[test]
