@@ -1452,6 +1452,42 @@ fn a_program_asks_the_bios_for_256_colors() {
 }
 
 #[test]
+fn a_program_times_the_frames_of_a_480_line_mode() {
+    // Games pace themselves by the vertical retrace. With 480 lines
+    // there are sixty frames in a second and not seventy, so 120 of
+    // them take two seconds: 36 ticks of the BIOS's clock and a bit.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB8, 0x12, 0x00, // MOV AX, 0012h
+            0xCD, 0x10, //       INT 10h          ; 640 by 480
+            0xB4, 0x00, //       MOV AH, 00h
+            0xCD, 0x1A, //       INT 1Ah          ; the tick count
+            0x89, 0xD3, //       MOV BX, DX
+            0xBA, 0xDA, 0x03, // MOV DX, 03DAh
+            0xB9, 0x78, 0x00, // MOV CX, 120
+            0xEC, //       over: IN AL, DX
+            0xA8, 0x08, //       TEST AL, 08h
+            0x75, 0xFB, //       JNZ over         ; let a retrace end
+            0xEC, //      start: IN AL, DX
+            0xA8, 0x08, //       TEST AL, 08h
+            0x74, 0xFB, //       JZ start         ; and the next begin
+            0xE2, 0xF4, //       LOOP over
+            0xB4, 0x00, //       MOV AH, 00h
+            0xCD, 0x1A, //       INT 1Ah
+            0x29, 0xDA, //       SUB DX, BX
+            0x88, 0xD0, //       MOV AL, DL       ; ticks gone by
+            0xB4, 0x4C, //       MOV AH, 4Ch
+            0xCD, 0x21, //       INT 21h
+        ],
+    )]);
+    let code = guest.run_for("C:\\TEST.COM", "", 200).unwrap();
+
+    // Seventy frames a second would make it 31.
+    assert!(matches!(code, Some(36 | 37)), "took {code:?} ticks");
+}
+
+#[test]
 fn a_program_writes_in_40_columns() {
     let message: Vec<u8> = (0..45).map(|n| b'a' + n % 26).collect();
     let mut image = vec![
