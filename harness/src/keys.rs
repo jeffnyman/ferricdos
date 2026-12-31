@@ -157,6 +157,10 @@ pub enum Step {
 ///   while another is struck. The other key is a name from the list
 ///   above or a single character, and more than one can be held:
 ///   `{ctrl-alt-del}`.
+/// - `{hold right}` puts a key down and leaves it there, and
+///   `{release right}` lets it up again. A game that watches the
+///   keyboard itself wants a key held for as long as something should
+///   keep moving. The key is named as above.
 /// - `{wait 70}` lets 70 frames go by, which is about a second.
 /// - `{screen}` notes what is on the screen at that point.
 /// - `{{` is an opening brace.
@@ -202,6 +206,14 @@ fn braced(inside: &str) -> Result<Step, String> {
             .parse()
             .map(Step::Wait)
             .map_err(|_| format!("{{{inside}}} does not say how many frames to wait"));
+    }
+
+    for (word, pressed) in [("hold ", true), ("release ", false)] {
+        if let Some(key) = lower.strip_prefix(word) {
+            let scan_code =
+                named(key.trim()).ok_or_else(|| format!("{{{inside}}} is not a key I know"))?;
+            return Ok(Step::Keys(vec![(scan_code, pressed)]));
+        }
     }
 
     let mut holding = Vec::new();
@@ -330,6 +342,22 @@ mod tests {
                 (CTRL, false),
             ])]
         );
+    }
+
+    #[test]
+    fn a_script_holds_a_key_down_and_lets_it_up() {
+        assert_eq!(
+            script("{hold right}{wait 30}{release right}{hold x}{Release X}").unwrap(),
+            [
+                Step::Keys(vec![(0x4D, true)]),
+                Step::Wait(30),
+                Step::Keys(vec![(0x4D, false)]),
+                Step::Keys(vec![(0x2D, true)]),
+                Step::Keys(vec![(0x2D, false)]),
+            ]
+        );
+        assert!(script("{hold bogus}").unwrap_err().contains("not a key"));
+        assert!(script("{release}").unwrap_err().contains("not a key"));
     }
 
     #[test]

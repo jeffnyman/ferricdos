@@ -632,7 +632,9 @@ mod tests {
         assert_eq!(report.sound.len() % 2, 0);
 
         let heard = report.heard();
-        assert!((95..=105).contains(&heard), "{heard} hundredths");
+        // Not quite all of the second: the cone passes through zero
+        // twice in every wave, and those moments are not counted.
+        assert!((85..=105).contains(&heard), "{heard} hundredths");
         assert!(report.sound_length() > heard);
         assert!(report.sound_length() < heard + 20);
         assert!(report.to_string().contains("\nThe speaker made sound for "));

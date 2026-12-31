@@ -39,6 +39,8 @@ Options, which come before the directory:
 
   --keys <script>    keys to type at the program, such as
                      'dir{enter}{wait 70}{f1}{ctrl-c}{alt-x}{screen}'
+                     {hold right} puts a key down and {release right}
+                     lets it up
                      {wait N} lets N frames go by; {screen} shows the
                      screen as it is at that point
   --frames <count>   give up after this many frames (default 700,
