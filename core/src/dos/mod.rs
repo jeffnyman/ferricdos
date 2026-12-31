@@ -33,6 +33,7 @@ mod clock;
 mod console;
 mod directories;
 mod exec;
+mod fcb;
 mod files;
 mod functions;
 mod paths;
@@ -85,8 +86,9 @@ pub(crate) fn service_at(offset: u16) -> Option<Service> {
     }
 }
 
-/// The longest file DOS will read in as a program: all of conventional
-/// memory. Anything longer cannot fit, so there is no use reading it.
+/// The most of a file DOS will read in as a program: all of
+/// conventional memory. Nothing past that can be part of what gets
+/// loaded, so there is no use reading it.
 const LARGEST_PROGRAM: u32 = 640 * 1024;
 
 /// What DOS keeps to itself.
@@ -306,14 +308,17 @@ fn command_tail(arguments: &str) -> Result<Vec<u8>, DosError> {
     Ok(tail)
 }
 
-/// Reads a whole file from a drive.
+/// Reads a program's file from a drive: all of it, or as much of it
+/// as could be loaded.
+///
+/// A file can be far longer than the program in it. An `.EXE` header
+/// says how much of the file to load, and a large program keeps the
+/// rest for itself, to read in pieces as it runs: Fractint's file is
+/// 1.4 megabytes, of which DOS loads 285 kilobytes. Whether what was
+/// read is a program that fits is for [`program::check`] to say.
 fn read_file(drive: &mut dyn Drive, path: &DosPath) -> Result<Vec<u8>, DosError> {
-    let size = drive.entry(path)?.size;
+    let size = drive.entry(path)?.size.min(LARGEST_PROGRAM);
     let file = drive.open(path, Access::Read)?;
-    if size > LARGEST_PROGRAM {
-        drive.close(file);
-        return Err(DosError::InsufficientMemory);
-    }
     let mut image = vec![0; size as usize];
     let mut filled = 0;
     let result = loop {
@@ -533,7 +538,30 @@ mod tests {
     }
 
     #[test]
-    fn a_file_far_too_big_to_be_a_program_is_not_even_read() {
+    fn a_program_with_much_more_after_it_in_its_file_is_loaded() {
+        // A header of 512 bytes that says the program is the 16 bytes
+        // after it, and then far more than memory could hold: what a
+        // large program keeps in its file to read in later.
+        let mut file = vec![0; 512];
+        file[..2].copy_from_slice(b"MZ");
+        file[2..4].copy_from_slice(&16u16.to_le_bytes()); // bytes in the last page
+        file[4..6].copy_from_slice(&2u16.to_le_bytes()); // pages
+        file[8..10].copy_from_slice(&32u16.to_le_bytes()); // header paragraphs
+        file[0x10..0x12].copy_from_slice(&0x0100u16.to_le_bytes()); // SP
+        file[0x18..0x1A].copy_from_slice(&0x001Cu16.to_le_bytes());
+        file.extend(IMAGE);
+        file.resize(512 + 16 + 700_000, 0xEE);
+
+        let (mut dos, _, _) = booted();
+        let mut drive = MemoryDrive::new();
+        drive.insert("LAYERS.EXE", &file).unwrap();
+        let mut host = Host::default();
+        host.mount('C', Box::new(drive)).unwrap();
+        assert_eq!(dos.run_program(&mut host, "LAYERS.EXE", ""), Ok(()));
+    }
+
+    #[test]
+    fn a_file_far_too_big_to_be_a_program_is_refused() {
         let (mut dos, _, _) = booted();
         let mut drive = MemoryDrive::new();
         drive.insert("VAST.COM", &vec![0; 700_000]).unwrap();
