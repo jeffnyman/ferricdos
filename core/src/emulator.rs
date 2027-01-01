@@ -301,15 +301,25 @@ impl Emulator {
             bios::run(service, &mut self.cpu, &mut self.mem, &mut self.ports);
             if has_dos && service == bios::Service::Bootstrap {
                 self.dos.boot(&mut self.cpu, &mut self.mem, &mut self.host);
+                if self.mouse.is_some() {
+                    Mouse::start(&mut self.mem, &mut self.ports);
+                }
             }
             return true;
         }
-        if entry == mouse::ENTRY
-            && let Some(mouse) = &mut self.mouse
-        {
-            self.cpu.ip = entry.wrapping_add(1);
-            mouse.call(&mut self.cpu, &self.mem);
-            return true;
+        if let Some(mouse) = &mut self.mouse {
+            if entry == mouse::ENTRY {
+                self.cpu.ip = entry.wrapping_add(1);
+                mouse.call(&mut self.cpu, &self.mem);
+                self.request_mouse_interrupt();
+                return true;
+            }
+            if entry == mouse::INTERRUPT_ENTRY {
+                self.cpu.ip = entry.wrapping_add(1);
+                mouse.interrupt(&mut self.cpu, &mut self.mem);
+                self.request_mouse_interrupt();
+                return true;
+            }
         }
         if has_dos && let Some(service) = dos::service_at(entry) {
             self.cpu.ip = entry.wrapping_add(1);
@@ -490,6 +500,17 @@ impl Emulator {
     pub fn mouse_motion(&mut self, dx: i16, dy: i16) {
         if let Some(mouse) = &mut self.mouse {
             mouse.motion(&self.mem, dx, dy);
+            self.request_mouse_interrupt();
+        }
+    }
+
+    /// Holds the mouse's interrupt request line high for as long as
+    /// the driver has news that a program's routine has not been
+    /// called about, and low otherwise.
+    fn request_mouse_interrupt(&mut self) {
+        if let Some(mouse) = &self.mouse {
+            self.ports
+                .request_interrupt(mouse::REQUEST_LINE, mouse.wants_attention());
         }
     }
 
@@ -499,6 +520,7 @@ impl Emulator {
     pub fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
         if let Some(mouse) = &mut self.mouse {
             mouse.button(&self.mem, button, pressed);
+            self.request_mouse_interrupt();
         }
     }
 
