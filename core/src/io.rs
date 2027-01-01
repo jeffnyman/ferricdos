@@ -189,6 +189,13 @@ impl Ports {
     }
 
     /// How many frames the video adapter has finished since power-on.
+    /// Raises or lowers an interrupt request line, for a device that
+    /// is not one of the machine's own: the mouse driver stands in
+    /// for a mouse this way.
+    pub(crate) fn request_interrupt(&mut self, line: u8, high: bool) {
+        self.pic.set_line(line, high);
+    }
+
     pub(crate) fn frames(&self) -> u64 {
         self.vga.frames()
     }

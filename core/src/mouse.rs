@@ -25,19 +25,43 @@
 //! into dots at a ratio a program can set: 8 mickeys to 8 dots
 //! across and 16 to 8 down, unless it says otherwise.
 //!
+//! **A program's own routine.** A program can hand the driver a
+//! routine to call when the mouse moves or a button changes (function
+//! 0Ch), and say which of those it cares about. A real mouse
+//! interrupts the processor when it has something to say, and the
+//! driver's routine for that interrupt is what calls the program's.
+//! It is the same here. When something the program asked about
+//! happens, the driver raises interrupt request line 4, the one a
+//! serial mouse on the first serial port uses. That leads to a
+//! routine in the ROM, [`INTERRUPT`], which saves the registers,
+//! calls the program's routine with the news in them, tells the
+//! interrupt controller it is done and puts the registers back. It is
+//! real instructions but for one entry point in the middle, where
+//! [`Mouse::interrupt`] fills in the registers and sends the
+//! processor to the program's routine.
+//!
 //! **What this does not do yet.** It draws no cursor: showing and
 //! hiding are counted and the shapes are kept, and nothing appears on
-//! the screen. It does not call a program's own routine when
-//! something happens (function 0Ch). And these functions are not
-//! here at all: 10h, 13h to 17h, 1Ah and up except 21h and 24h.
+//! the screen. And these functions are not here at all: 10h, 13h,
+//! 15h to 17h, 18h and up except 21h and 24h.
 //!
-//! One thing is my own reading where the list is silent. A real
-//! driver watches for the video mode changing and starts over with
-//! the new screen's size. This notices a change the next time the
-//! mouse moves or a program calls, and then does what a reset does to
-//! the position, the limits and the cursor, leaving the rest alone.
+//! Some things are my own reading where the list is silent.
+//!
+//! - A real driver watches for the video mode changing and starts
+//!   over with the new screen's size. This notices a change the next
+//!   time the mouse moves or a program calls, and then does what a
+//!   reset does to the position, the limits and the cursor, leaving
+//!   the rest alone.
+//! - The program's routine is told only about the kinds of thing it
+//!   asked for. If several happen before the routine can be called,
+//!   it is called once and told all of them, with the position and
+//!   buttons as they are by then.
+//! - The interrupt controller is told the interrupt is over after
+//!   the program's routine returns, not before, so the routine is
+//!   never called again while it is still running.
 
 use crate::cpu::{Cpu, Reg16, SegReg};
+use crate::io::IoBus;
 use crate::memory::{Memory, physical_address};
 
 /// Where the driver's entry point is in the ROM's segment: a
@@ -46,8 +70,34 @@ use crate::memory::{Memory, physical_address};
 /// DOS points interrupt 33h at it when the machine has a mouse.
 pub(crate) const ENTRY: u16 = 0xD070;
 
+/// The driver's routine for the mouse's interrupt. It saves nine
+/// registers, comes to an entry point where the emulator runs
+/// [`Mouse::interrupt`], and then ends the interrupt and puts the
+/// registers back.
+pub(crate) const INTERRUPT: u16 = 0xD080;
+
+/// The entry point inside that routine.
+pub(crate) const INTERRUPT_ENTRY: u16 = INTERRUPT + 9;
+
+/// The interrupt request line the mouse uses, and the interrupt that
+/// line leads to.
+pub(crate) const REQUEST_LINE: u8 = 4;
+const REQUEST_INTERRUPT: u8 = 0x08 + REQUEST_LINE;
+
+/// The interrupt controller's ports: commands, and the mask.
+const CONTROLLER_COMMAND: u8 = 0x20;
+const CONTROLLER_MASK: u16 = 0x21;
+
 const NOP: u8 = 0x90;
 const IRET: u8 = 0xCF;
+
+/// The things a program's routine can be called about, as bits of
+/// the mask it gives and the one it is handed.
+const MOVED: u16 = 0x01;
+const LEFT_PRESSED: u16 = 0x02;
+const LEFT_RELEASED: u16 = 0x04;
+const RIGHT_PRESSED: u16 = 0x08;
+const RIGHT_RELEASED: u16 = 0x10;
 
 /// Where the BIOS keeps the number of the video mode and how many
 /// columns of text there are.
@@ -72,7 +122,6 @@ const TEXT_CURSOR_MASK: u16 = 0x7700;
 /// interrupt request line 4.
 const VERSION: u16 = 0x0700;
 const SERIAL_MOUSE: u8 = 2;
-const REQUEST_LINE: u8 = 4;
 
 /// A button of the mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +188,14 @@ pub(crate) struct Mouse {
     hardware_text_cursor: bool,
     text_cursor: (u16, u16),
     graphics_cursor: Shape,
+    /// What a program wants its routine called about, and the
+    /// segment and offset of the routine. A mask of zero is no
+    /// routine.
+    call_mask: u16,
+    routine: (u16, u16),
+    /// What has happened that the routine has not been called about
+    /// yet.
+    happened: u16,
 }
 
 impl Mouse {
@@ -160,14 +217,109 @@ impl Mouse {
             hardware_text_cursor: false,
             text_cursor: (TEXT_SCREEN_MASK, TEXT_CURSOR_MASK),
             graphics_cursor: Shape::default(),
+            call_mask: 0,
+            routine: (0, 0),
+            happened: 0,
         };
         mouse.fit_screen();
         mouse
     }
 
-    /// Writes the driver's entry point into the ROM.
+    /// Writes the driver's entry points into the ROM.
     pub fn install(mem: &mut Memory) {
-        mem.load(physical_address(crate::bios::SEGMENT, ENTRY), &[NOP, IRET]);
+        let rom = |offset| physical_address(crate::bios::SEGMENT, offset);
+        mem.load(rom(ENTRY), &[NOP, IRET]);
+        mem.load(
+            rom(INTERRUPT),
+            &[
+                0x50, // PUSH AX
+                0x53, // PUSH BX
+                0x51, // PUSH CX
+                0x52, // PUSH DX
+                0x56, // PUSH SI
+                0x57, // PUSH DI
+                0x55, // PUSH BP
+                0x1E, // PUSH DS
+                0x06, // PUSH ES
+                NOP,  // the entry point
+                0xB0, // MOV AL, 20h      ; end of interrupt
+                0x20,
+                0xE6, // OUT 20h, AL
+                CONTROLLER_COMMAND,
+                0x07, // POP ES
+                0x1F, // POP DS
+                0x5D, // POP BP
+                0x5F, // POP DI
+                0x5E, // POP SI
+                0x5A, // POP DX
+                0x59, // POP CX
+                0x5B, // POP BX
+                0x58, // POP AX
+                IRET,
+            ],
+        );
+    }
+
+    /// What the driver does when it is loaded, once the BIOS has set
+    /// the machine up: points the mouse's interrupt at its routine
+    /// and unmasks the mouse's line at the interrupt controller.
+    pub fn start(mem: &mut Memory, ports: &mut impl IoBus) {
+        let vector = u32::from(REQUEST_INTERRUPT) * 4;
+        mem.write_u16(vector, INTERRUPT);
+        mem.write_u16(vector + 2, crate::bios::SEGMENT);
+        let mask = ports.read_u8(CONTROLLER_MASK);
+        ports.write_u8(CONTROLLER_MASK, mask & !(1 << REQUEST_LINE));
+    }
+
+    /// Whether something has happened that a program's routine is to
+    /// be called about, which is when the mouse's interrupt request
+    /// line is high.
+    pub fn wants_attention(&self) -> bool {
+        self.happened != 0
+    }
+
+    /// The entry point in the middle of the interrupt routine. If
+    /// there is news for a program's routine, the registers get it
+    /// and the processor goes there, with the rest of the interrupt
+    /// routine as the place to return to.
+    ///
+    /// The routine gets what happened in `AX`, the buttons in `BX`,
+    /// where the mouse is in `CX` and `DX`, and how far it has moved
+    /// in `SI` and `DI`. It is reached as a far call and ends with a
+    /// far return.
+    pub fn interrupt(&mut self, cpu: &mut Cpu, mem: &mut Memory) {
+        self.watch_mode(mem);
+        let happened = std::mem::take(&mut self.happened) & self.call_mask;
+        if happened == 0 {
+            return;
+        }
+        let (cells_x, cells_y) = cells(mem);
+        cpu.regs.set16(Reg16::AX, happened);
+        cpu.regs.set16(Reg16::BX, self.buttons);
+        cpu.regs
+            .set16(Reg16::CX, (self.x / cells_x * cells_x) as u16);
+        cpu.regs
+            .set16(Reg16::DX, (self.y / cells_y * cells_y) as u16);
+        cpu.regs.set16(Reg16::SI, self.mickeys.0 as u16);
+        cpu.regs.set16(Reg16::DI, self.mickeys.1 as u16);
+
+        // A far call: the segment and then the offset to come back
+        // to go on the stack.
+        let stack = cpu.regs.seg(SegReg::SS);
+        let mut top = cpu.regs.get16(Reg16::SP);
+        for word in [cpu.regs.seg(SegReg::CS), cpu.ip] {
+            top = top.wrapping_sub(2);
+            mem.write_u16(physical_address(stack, top), word);
+        }
+        cpu.regs.set16(Reg16::SP, top);
+        cpu.regs.set_seg(SegReg::CS, self.routine.0);
+        cpu.ip = self.routine.1;
+    }
+
+    /// Notes that something happened, if a program's routine is to
+    /// be called about that kind of thing.
+    fn note(&mut self, what: u16) {
+        self.happened |= what & self.call_mask;
     }
 
     /// The mouse moved: `dx` mickeys to the right and `dy` down.
@@ -185,6 +337,9 @@ impl Mouse {
         self.spare.0 %= self.ratio.0;
         self.spare.1 %= self.ratio.1;
         self.keep_in_range();
+        if dx != 0 || dy != 0 {
+            self.note(MOVED);
+        }
     }
 
     /// A button went down or came up.
@@ -202,12 +357,19 @@ impl Mouse {
         };
         clicks.count = clicks.count.saturating_add(1);
         (clicks.x, clicks.y) = (self.x, self.y);
+        self.note(match (button, pressed) {
+            (MouseButton::Left, true) => LEFT_PRESSED,
+            (MouseButton::Left, false) => LEFT_RELEASED,
+            (MouseButton::Right, true) => RIGHT_PRESSED,
+            (MouseButton::Right, false) => RIGHT_RELEASED,
+        });
     }
 
     /// Interrupt 33h. The function is in `AX`. One the driver does
     /// not have returns with nothing changed.
     pub fn call(&mut self, cpu: &mut Cpu, mem: &Memory) {
         self.watch_mode(mem);
+        let es = cpu.regs.seg(SegReg::ES);
         let (bx, cx, dx) = (
             cpu.regs.get16(Reg16::BX),
             cpu.regs.get16(Reg16::CX),
@@ -277,7 +439,7 @@ impl Mouse {
             // The cursor for graphics modes: the hot spot, and the
             // two masks at ES:DX.
             0x09 => {
-                let masks = physical_address(cpu.regs.seg(SegReg::ES), dx);
+                let masks = physical_address(es, dx);
                 self.graphics_cursor = Shape {
                     masks: std::array::from_fn(|row| mem.read_u16(masks + row as u32 * 2)),
                     hot_spot: (bx as i16, cx as i16),
@@ -293,6 +455,23 @@ impl Mouse {
                 cpu.regs.set16(Reg16::CX, self.mickeys.0 as u16);
                 cpu.regs.set16(Reg16::DX, self.mickeys.1 as u16);
                 self.mickeys = (0, 0);
+            }
+            // A routine at ES:DX to call when something in the mask
+            // in CX happens. A mask of zero takes the routine away.
+            0x0C => {
+                self.call_mask = cx;
+                self.routine = (es, dx);
+                self.happened = 0;
+            }
+            // The same, handing back the mask and routine there were
+            // before.
+            0x14 => {
+                cpu.regs.set16(Reg16::CX, self.call_mask);
+                cpu.regs.set16(Reg16::DX, self.routine.1);
+                cpu.regs.set_seg(SegReg::ES, self.routine.0);
+                self.call_mask = cx;
+                self.routine = (es, dx);
+                self.happened = 0;
             }
             // How many mickeys move the mouse eight dots. None at all
             // is not a ratio, and is ignored.
@@ -411,6 +590,169 @@ mod tests {
     fn place(mouse: &mut Mouse, cpu: &mut Cpu, mem: &Memory) -> (u16, u16, u16) {
         let [_, buttons, x, y] = call(mouse, cpu, mem, [3, 0, 0, 0]);
         (x, y, buttons)
+    }
+
+    /// Hands the driver a routine at 2000:0100 to call about the
+    /// things in `mask`.
+    fn watching(mask: u16) -> (Mouse, Cpu, Memory) {
+        let (mut mouse, mut cpu, mem) = text();
+        cpu.regs.set_seg(SegReg::ES, 0x2000);
+        call(&mut mouse, &mut cpu, &mem, [0x0C, 0, mask, 0x0100]);
+        (mouse, cpu, mem)
+    }
+
+    /// Puts the processor where it is when the interrupt routine
+    /// reaches its entry point, and runs the entry point.
+    fn interrupt(mouse: &mut Mouse, cpu: &mut Cpu, mem: &mut Memory) {
+        cpu.regs.set_seg(SegReg::CS, crate::bios::SEGMENT);
+        cpu.ip = INTERRUPT_ENTRY + 1;
+        cpu.regs.set_seg(SegReg::SS, 0x3000);
+        cpu.regs.set16(Reg16::SP, 0x0200);
+        mouse.interrupt(cpu, mem);
+    }
+
+    #[test]
+    fn the_interrupt_routine_saves_the_registers_around_its_entry_point() {
+        let mut mem = Memory::new();
+        crate::bios::install(&mut mem);
+        Mouse::install(&mut mem);
+        let at = |offset: u16| mem.read_u8(physical_address(crate::bios::SEGMENT, offset));
+        let routine: Vec<u8> = (0..24).map(|i| at(INTERRUPT + i)).collect();
+        assert_eq!(
+            routine,
+            [
+                0x50, 0x53, 0x51, 0x52, 0x56, 0x57, 0x55, 0x1E, 0x06, // the pushes
+                0x90, // the entry point
+                0xB0, 0x20, 0xE6, 0x20, // end of interrupt
+                0x07, 0x1F, 0x5D, 0x5F, 0x5E, 0x5A, 0x59, 0x5B, 0x58, // the pops
+                0xCF,
+            ]
+        );
+        assert_eq!(at(INTERRUPT_ENTRY), 0x90);
+    }
+
+    #[test]
+    fn starting_points_the_interrupt_at_the_routine_and_unmasks_the_line() {
+        let mut mem = Memory::new();
+        let mut ports = crate::io::Ports::new();
+        ports.write_u8(0x21, 0xFC);
+        Mouse::start(&mut mem, &mut ports);
+        assert_eq!(mem.read_u16(0x0C * 4), INTERRUPT);
+        assert_eq!(mem.read_u16(0x0C * 4 + 2), 0xF000);
+        assert_eq!(ports.read_u8(0x21), 0xEC);
+    }
+
+    #[test]
+    fn with_no_routine_nothing_wants_attention() {
+        let (mut mouse, _, mem) = text();
+        mouse.motion(&mem, 5, 5);
+        mouse.button(&mem, MouseButton::Left, true);
+        assert!(!mouse.wants_attention());
+    }
+
+    #[test]
+    fn a_routine_is_called_only_about_what_it_asked_for() {
+        // Presses of either button, and nothing else.
+        let (mut mouse, _, mem) = watching(LEFT_PRESSED | RIGHT_PRESSED);
+        mouse.motion(&mem, 5, 5);
+        assert!(!mouse.wants_attention());
+        mouse.button(&mem, MouseButton::Left, true);
+        assert!(mouse.wants_attention());
+    }
+
+    #[test]
+    fn a_mouse_that_did_not_move_has_not_moved() {
+        let (mut mouse, _, mem) = watching(MOVED);
+        mouse.motion(&mem, 0, 0);
+        assert!(!mouse.wants_attention());
+        mouse.motion(&mem, 0, -1);
+        assert!(mouse.wants_attention());
+    }
+
+    #[test]
+    fn the_routine_is_reached_as_a_far_call_with_the_news_in_the_registers() {
+        let (mut mouse, mut cpu, mut mem) = watching(0x1F);
+        mouse.motion(&mem, -100, 32);
+        mouse.button(&mem, MouseButton::Right, true);
+        interrupt(&mut mouse, &mut cpu, &mut mem);
+
+        assert_eq!(cpu.regs.get16(Reg16::AX), MOVED | RIGHT_PRESSED);
+        assert_eq!(cpu.regs.get16(Reg16::BX), 0b10);
+        // From the middle, 320 and 100: 100 dots left and 16 down.
+        assert_eq!(cpu.regs.get16(Reg16::CX), 216);
+        assert_eq!(cpu.regs.get16(Reg16::DX), 112);
+        assert_eq!(cpu.regs.get16(Reg16::SI) as i16, -100);
+        assert_eq!(cpu.regs.get16(Reg16::DI), 32);
+
+        assert_eq!((cpu.regs.seg(SegReg::CS), cpu.ip), (0x2000, 0x0100));
+        // The way back: the offset on top, the segment under it.
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x01FC);
+        assert_eq!(mem.read_u16(0x301FC), INTERRUPT_ENTRY + 1);
+        assert_eq!(mem.read_u16(0x301FE), 0xF000);
+        assert!(!mouse.wants_attention());
+    }
+
+    #[test]
+    fn being_told_does_not_use_up_the_counts_a_program_can_ask_for() {
+        let (mut mouse, mut cpu, mut mem) = watching(0x1F);
+        mouse.motion(&mem, 7, 3);
+        mouse.button(&mem, MouseButton::Left, true);
+        interrupt(&mut mouse, &mut cpu, &mut mem);
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [0x0B, 0, 0, 0]),
+            [0x0B, 0, 7, 3]
+        );
+        let [_, presses, ..] = call(&mut mouse, &mut cpu, &mem, [0x05, 0, 0, 0]);
+        assert_eq!(presses, 1);
+    }
+
+    #[test]
+    fn an_interrupt_with_no_news_goes_straight_on() {
+        let (mut mouse, mut cpu, mut mem) = watching(MOVED);
+        interrupt(&mut mouse, &mut cpu, &mut mem);
+        assert_eq!(
+            (cpu.regs.seg(SegReg::CS), cpu.ip),
+            (0xF000, INTERRUPT_ENTRY + 1)
+        );
+        assert_eq!(cpu.regs.get16(Reg16::SP), 0x0200);
+    }
+
+    #[test]
+    fn taking_the_routine_away_drops_the_news_it_was_waiting_for() {
+        let (mut mouse, mut cpu, mem) = watching(MOVED);
+        mouse.motion(&mem, 1, 0);
+        call(&mut mouse, &mut cpu, &mem, [0x0C, 0, 0, 0]);
+        assert!(!mouse.wants_attention());
+        mouse.motion(&mem, 1, 0);
+        assert!(!mouse.wants_attention());
+    }
+
+    #[test]
+    fn a_reset_takes_the_routine_away() {
+        let (mut mouse, mut cpu, mem) = watching(MOVED);
+        mouse.motion(&mem, 1, 0);
+        call(&mut mouse, &mut cpu, &mem, [0, 0, 0, 0]);
+        assert!(!mouse.wants_attention());
+        mouse.motion(&mem, 1, 0);
+        assert!(!mouse.wants_attention());
+    }
+
+    #[test]
+    fn routines_can_be_exchanged() {
+        let (mut mouse, mut cpu, mut mem) = watching(MOVED);
+        cpu.regs.set_seg(SegReg::ES, 0x4000);
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [0x14, 9, LEFT_RELEASED, 0x0555]),
+            [0x14, 9, MOVED, 0x0100]
+        );
+        assert_eq!(cpu.regs.seg(SegReg::ES), 0x2000);
+
+        // The new one is in place.
+        mouse.button(&mem, MouseButton::Left, true);
+        mouse.button(&mem, MouseButton::Left, false);
+        interrupt(&mut mouse, &mut cpu, &mut mem);
+        assert_eq!(cpu.regs.get16(Reg16::AX), LEFT_RELEASED);
+        assert_eq!((cpu.regs.seg(SegReg::CS), cpu.ip), (0x4000, 0x0555));
     }
 
     #[test]
@@ -718,7 +1060,7 @@ mod tests {
     fn a_function_the_driver_does_not_have_changes_nothing() {
         let (mut mouse, mut cpu, mem) = text();
         let before = mouse.clone();
-        for function in [0x0C, 0x10, 0x13, 0x15, 0x1A, 0x25, 0x4D, 0xFFFF] {
+        for function in [0x0D, 0x10, 0x13, 0x15, 0x1A, 0x25, 0x4D, 0xFFFF] {
             assert_eq!(
                 call(&mut mouse, &mut cpu, &mem, [function, 1, 2, 3]),
                 [function, 1, 2, 3]
