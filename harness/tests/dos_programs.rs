@@ -1263,6 +1263,48 @@ fn a_program_that_asks_for_a_mouse_finds_one() {
 }
 
 #[test]
+fn a_program_shows_the_cursor_and_it_follows_the_mouse() {
+    // Reset the driver, show the cursor, wait for a key, hide the
+    // cursor and end.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB8, 0x00, 0x00, // MOV AX, 0
+            0xCD, 0x33, //       INT 33h         ; reset
+            0xB8, 0x01, 0x00, // MOV AX, 1
+            0xCD, 0x33, //       INT 33h         ; show the cursor
+            0xB4, 0x08, //       MOV AH, 08h
+            0xCD, 0x21, //       INT 21h         ; wait for a key
+            0xB8, 0x02, 0x00, // MOV AX, 2
+            0xCD, 0x33, //       INT 33h         ; hide the cursor
+            0xB8, 0x00, 0x4C, // MOV AX, 4C00h
+            0xCD, 0x21, //       INT 21h
+        ],
+    )]);
+    // The colors of the character at a column of row 12. The screen
+    // is blank, gray on black, which is 07h. The cursor flips that
+    // to 70h.
+    let colors = |guest: &Guest, column: u32| {
+        guest
+            .emulator()
+            .mem()
+            .read_u8(0xB8000 + (12 * 80 + column) * 2 + 1)
+    };
+    let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+    assert_eq!(code, None, "the program should be waiting for a key");
+    assert_eq!(colors(&guest, 40), 0x70);
+
+    guest.move_mouse(-80, 0);
+    assert_eq!(colors(&guest, 40), 0x07);
+    assert_eq!(colors(&guest, 30), 0x70);
+
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(0));
+    assert_eq!(colors(&guest, 30), 0x07);
+}
+
+#[test]
 fn a_program_has_its_own_routine_called_when_a_button_goes_down() {
     // Hand the driver a routine to call when either button goes
     // down, wait for a key, and end with a tally the routine keeps:

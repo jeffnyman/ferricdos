@@ -122,6 +122,21 @@ impl Screen {
         })
     }
 
+    /// How many dots the picture has across and down.
+    pub(super) fn size(&self) -> (u32, u32) {
+        (self.columns * 8, self.lines)
+    }
+
+    /// How many bits of video memory make up one dot.
+    pub(super) fn depth(&self) -> u8 {
+        match self.dots {
+            Dots::OneBit => 1,
+            Dots::TwoBits => 2,
+            Dots::Planes => 4,
+            Dots::Bytes => 8,
+        }
+    }
+
     /// Sets the color of one dot. A dot that is off the screen is
     /// ignored.
     pub(super) fn write_dot(&self, mem: &mut Memory, x: u16, y: u16, color: u8) {

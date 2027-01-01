@@ -311,6 +311,7 @@ impl Emulator {
             if entry == mouse::ENTRY {
                 self.cpu.ip = entry.wrapping_add(1);
                 mouse.call(&mut self.cpu, &self.mem);
+                mouse.draw_cursor(&mut self.mem);
                 self.request_mouse_interrupt();
                 return true;
             }
@@ -500,6 +501,7 @@ impl Emulator {
     pub fn mouse_motion(&mut self, dx: i16, dy: i16) {
         if let Some(mouse) = &mut self.mouse {
             mouse.motion(&self.mem, dx, dy);
+            mouse.draw_cursor(&mut self.mem);
             self.request_mouse_interrupt();
         }
     }
