@@ -121,6 +121,10 @@ pub(crate) struct Dos {
     /// The ANSI driver, if the machine has one: what `ANSI.SYS` is on
     /// a PC.
     ansi: Option<ansi::Ansi>,
+    /// Whether a mouse driver is loaded. DOS has nothing to do with
+    /// the driver except this: when it puts its own interrupt vectors
+    /// back, the driver's goes back to the driver.
+    mouse_driver: bool,
 }
 
 impl Dos {
@@ -133,6 +137,22 @@ impl Dos {
         }
     }
 
+    /// Notes that the machine has a mouse driver, at
+    /// [`mouse::ENTRY`](crate::mouse::ENTRY) in the ROM, for
+    /// interrupt 33h to lead to.
+    pub(crate) fn load_mouse_driver(&mut self) {
+        self.mouse_driver = true;
+    }
+
+    /// Points DOS's interrupt vectors at their routines, and the
+    /// mouse driver's at the driver if there is one.
+    fn set_up_vectors(&self, mem: &mut Memory) {
+        rom::set_up_vectors(mem);
+        if self.mouse_driver {
+            rom::set_vector(mem, 0x33, bios::SEGMENT, crate::mouse::ENTRY);
+        }
+    }
+
     /// Sets DOS up, as it is when the machine has just started: its
     /// interrupt vectors in place, all of memory free, and no program
     /// running. A program that was named and has not started yet is
@@ -140,7 +160,7 @@ impl Dos {
     pub(crate) fn boot(&mut self, cpu: &mut Cpu, mem: &mut Memory, host: &mut Host) {
         self.reset(host);
         self.clock.start(mem, host.now());
-        rom::set_up_vectors(mem);
+        self.set_up_vectors(mem);
         arena::init(mem);
         cpu.regs.set_seg(SegReg::CS, bios::SEGMENT);
         cpu.ip = rom::IDLE;
@@ -246,7 +266,7 @@ impl Dos {
         // of blocks in. With all of memory free, a program that passed
         // the check when it was named always fits.
         arena::init(mem);
-        rom::set_up_vectors(mem);
+        self.set_up_vectors(mem);
         if let Ok(psp) = program::load(cpu, mem, &program, None) {
             self.current_psp = Some(psp);
             self.console = console::Console::default();

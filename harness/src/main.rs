@@ -40,7 +40,8 @@ Options, which come before the directory:
   --keys <script>    keys to type at the program, such as
                      'dir{enter}{wait 70}{f1}{ctrl-c}{alt-x}{screen}'
                      {hold right} puts a key down and {release right}
-                     lets it up
+                     lets it up; {mouse 10 -5} moves the mouse and
+                     {click left} clicks a button
                      {wait N} lets N frames go by; {screen} shows the
                      screen as it is at that point
   --frames <count>   give up after this many frames (default 700,
@@ -51,6 +52,7 @@ Options, which come before the directory:
   --cpu <model>      8088 (the default) or 80186
   --no-ansi          run without the ANSI console driver, as on a PC
                      that has not loaded ANSI.SYS
+  --no-mouse         run without a mouse or its driver
   --read-only        do not let the program change the directory
   --picture <file>   save the last frame drawn as a PPM picture
   --sound <file>     save the sound the program made as a WAV file
@@ -78,6 +80,7 @@ struct Request {
     cpu_model: CpuModel,
     read_only: bool,
     ansi: bool,
+    mouse: bool,
     picture: Option<String>,
     sound: Option<String>,
 }
@@ -89,6 +92,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
     let mut cpu_model = CpuModel::default();
     let mut read_only = false;
     let mut ansi = true;
+    let mut mouse = true;
     let mut picture = None;
     let mut sound = None;
 
@@ -116,6 +120,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
             }
             "--read-only" => read_only = true,
             "--no-ansi" => ansi = false,
+            "--no-mouse" => mouse = false,
             "--picture" => picture = Some(value("a file name")?),
             "--sound" => sound = Some(value("a file name")?),
             option if option.starts_with("--") => {
@@ -137,6 +142,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
         cpu_model,
         read_only,
         ansi,
+        mouse,
         picture,
         sound,
     }))
@@ -181,6 +187,7 @@ fn run(request: &Request) -> Result<Outcome, String> {
     let config = Config {
         cpu_model: request.cpu_model,
         ansi: request.ansi,
+        mouse: request.mouse,
         ..Config::default()
     };
     let mut emu = Emulator::with_host(config, host);
@@ -244,6 +251,7 @@ mod tests {
         assert_eq!(request.cpu_model, CpuModel::Intel8088);
         assert!(!request.read_only);
         assert!(request.ansi);
+        assert!(request.mouse);
         assert_eq!(request.picture, None);
         assert_eq!(request.sound, None);
     }
@@ -272,6 +280,7 @@ mod tests {
             "80186",
             "--read-only",
             "--no-ansi",
+            "--no-mouse",
             "--picture",
             "out.ppm",
             "--sound",
@@ -288,6 +297,7 @@ mod tests {
         assert_eq!(request.cpu_model, CpuModel::Intel80186);
         assert!(request.read_only);
         assert!(!request.ansi);
+        assert!(!request.mouse);
         assert_eq!(request.picture.as_deref(), Some("out.ppm"));
         assert_eq!(request.sound.as_deref(), Some("out.wav"));
     }

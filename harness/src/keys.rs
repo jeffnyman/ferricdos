@@ -16,6 +16,8 @@
 //! The scan codes are the PC XT's, set 1, as listed in the IBM PC
 //! Technical Reference's keyboard chapter.
 
+use ferricdos::MouseButton;
+
 /// One key going down or coming up: its scan code, and which.
 pub type KeyEvent = (u8, bool);
 
@@ -146,6 +148,10 @@ pub enum Step {
     Wait(u32),
     /// Note what is on the screen at this point.
     Screen,
+    /// Move the mouse this many mickeys to the right and down.
+    Mouse(i16, i16),
+    /// Put a button of the mouse down, or let it up.
+    Button(MouseButton, bool),
 }
 
 /// Reads a script: text to type, with the rest in braces.
@@ -161,6 +167,11 @@ pub enum Step {
 ///   `{release right}` lets it up again. A game that watches the
 ///   keyboard itself wants a key held for as long as something should
 ///   keep moving. The key is named as above.
+/// - `{mouse 10 -5}` moves the mouse 10 mickeys to the right and 5
+///   up. `{click left}` presses a button of the mouse and lets it go
+///   a keystroke's time later; `{button left down}` and
+///   `{button left up}` do one or the other. The buttons are `left`
+///   and `right`.
 /// - `{wait 70}` lets 70 frames go by, which is about a second.
 /// - `{screen}` notes what is on the screen at that point.
 /// - `{{` is an opening brace.
@@ -189,30 +200,65 @@ pub fn script(text: &str) -> Result<Vec<Step>, String> {
                 None => return Err(format!("{{{inside} has no closing brace")),
             }
         }
-        steps.push(braced(&inside)?);
+        steps.extend(braced(&inside)?);
     }
     Ok(steps)
 }
 
 /// What the text between a pair of braces asks for.
-fn braced(inside: &str) -> Result<Step, String> {
+fn braced(inside: &str) -> Result<Vec<Step>, String> {
     let lower = inside.trim().to_ascii_lowercase();
     if lower == "screen" {
-        return Ok(Step::Screen);
+        return Ok(vec![Step::Screen]);
     }
     if let Some(count) = lower.strip_prefix("wait") {
         return count
             .trim()
             .parse()
-            .map(Step::Wait)
+            .map(|count| vec![Step::Wait(count)])
             .map_err(|_| format!("{{{inside}}} does not say how many frames to wait"));
+    }
+
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let button = |name: &str| match name {
+        "left" => Ok(MouseButton::Left),
+        "right" => Ok(MouseButton::Right),
+        _ => Err(format!("{{{inside}}} does not name a button of the mouse")),
+    };
+    match words[..] {
+        ["mouse", dx, dy] => {
+            let far = |text: &str| {
+                text.parse()
+                    .map_err(|_| format!("{{{inside}}} does not say how far to move the mouse"))
+            };
+            return Ok(vec![Step::Mouse(far(dx)?, far(dy)?)]);
+        }
+        ["mouse", ..] => {
+            return Err(format!(
+                "{{{inside}}} does not say how far to move the mouse"
+            ));
+        }
+        ["click", name] => {
+            let button = button(name)?;
+            return Ok(vec![
+                Step::Button(button, true),
+                Step::Button(button, false),
+            ]);
+        }
+        ["button", name, way @ ("down" | "up")] => {
+            return Ok(vec![Step::Button(button(name)?, way == "down")]);
+        }
+        ["click" | "button", ..] => {
+            return Err(format!("{{{inside}}} does not name a button of the mouse"));
+        }
+        _ => {}
     }
 
     for (word, pressed) in [("hold ", true), ("release ", false)] {
         if let Some(key) = lower.strip_prefix(word) {
             let scan_code =
                 named(key.trim()).ok_or_else(|| format!("{{{inside}}} is not a key I know"))?;
-            return Ok(Step::Keys(vec![(scan_code, pressed)]));
+            return Ok(vec![Step::Keys(vec![(scan_code, pressed)])]);
         }
     }
 
@@ -233,7 +279,7 @@ fn braced(inside: &str) -> Result<Step, String> {
     }
 
     let scan_code = named(key).ok_or_else(|| format!("{{{inside}}} is not a key I know"))?;
-    Ok(Step::Keys(held(&holding, scan_code)))
+    Ok(vec![Step::Keys(held(&holding, scan_code))])
 }
 
 /// The scan code of a key written in braces: one with a name, or one
@@ -358,6 +404,24 @@ mod tests {
         );
         assert!(script("{hold bogus}").unwrap_err().contains("not a key"));
         assert!(script("{release}").unwrap_err().contains("not a key"));
+    }
+
+    #[test]
+    fn a_script_moves_the_mouse_and_works_its_buttons() {
+        assert_eq!(
+            script("{mouse 10 -5}{click left}{button Right down}{button right up}").unwrap(),
+            [
+                Step::Mouse(10, -5),
+                Step::Button(MouseButton::Left, true),
+                Step::Button(MouseButton::Left, false),
+                Step::Button(MouseButton::Right, true),
+                Step::Button(MouseButton::Right, false),
+            ]
+        );
+        assert!(script("{mouse 10}").unwrap_err().contains("how far"));
+        assert!(script("{mouse ten 5}").unwrap_err().contains("how far"));
+        assert!(script("{click middle}").unwrap_err().contains("button"));
+        assert!(script("{button left}").unwrap_err().contains("button"));
     }
 
     #[test]

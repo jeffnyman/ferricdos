@@ -6,8 +6,8 @@
 //! then looks at what a person would see, which is the program's
 //! return code and the screen.
 
-use ferricdos::Config;
 use ferricdos::host::{DateTime, DosError};
+use ferricdos::{Config, MouseButton};
 use ferricdos_harness::guest::{F1, Guest};
 
 /// Runs one program with no arguments and returns the machine it ran
@@ -1228,19 +1228,74 @@ fn a_program_asks_the_driver_where_the_cursor_is() {
 
 // --- Interrupts nobody answers ---------------------------------------------
 
+/// Asks whether there is a mouse and ends with 7 if nothing answers
+/// and 6 if a driver does. The way to ask is to call the driver with
+/// zero in AX. A driver answers with FFFFh. With no driver, the call
+/// comes back with AX as it was.
+const ASKS_FOR_A_MOUSE: [u8; 11] = [
+    0xB8, 0x00, 0x00, // MOV AX, 0
+    0xCD, 0x33, //       INT 33h
+    0x04, 0x07, //       ADD AL, 7
+    0xB4, 0x4C, //       MOV AH, 4Ch
+    0xCD, 0x21, //       INT 21h
+];
+
 #[test]
-fn a_program_that_asks_for_a_mouse_is_told_there_is_none() {
-    // The way to ask is to call the mouse driver with zero in AX. A
-    // driver answers with FFFFh. With no driver, the call comes back
-    // with AX as it was.
-    let (_, code) = run(&[
-        0xB8, 0x00, 0x00, // MOV AX, 0
-        0xCD, 0x33, //       INT 33h
-        0x04, 0x07, //       ADD AL, 7       ; 7 if nothing answered
-        0xB4, 0x4C, //       MOV AH, 4Ch
-        0xCD, 0x21, //       INT 21h
-    ]);
-    assert_eq!(code, Some(7));
+fn a_program_that_asks_for_a_mouse_on_a_machine_without_one_is_told_so() {
+    let config = Config {
+        mouse: false,
+        ..Config::default()
+    };
+    let files: &[(&str, &[u8])] = &[("TEST.COM", &ASKS_FOR_A_MOUSE)];
+    let mut guest = Guest::with_config(config, DateTime::EARLIEST, files);
+    assert_eq!(guest.run("C:\\TEST.COM", "").unwrap(), Some(7));
+}
+
+// --- The mouse -------------------------------------------------------------
+
+#[test]
+fn a_program_that_asks_for_a_mouse_finds_one() {
+    let (mut guest, code) = run(&ASKS_FOR_A_MOUSE);
+    assert_eq!(code, Some(6));
+
+    // The driver stays when one program ends and the next starts.
+    assert_eq!(guest.run("C:\\TEST.COM", "").unwrap(), Some(6));
+}
+
+#[test]
+fn a_program_follows_the_mouse_and_its_buttons() {
+    // Reset the driver, wait for a key, then ask where the mouse is
+    // and end with a code made of the column of text it is in and
+    // the buttons that are down.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB8, 0x00, 0x00, // MOV AX, 0
+            0xCD, 0x33, //       INT 33h         ; reset
+            0xB4, 0x08, //       MOV AH, 08h
+            0xCD, 0x21, //       INT 21h         ; wait for a key
+            0xB8, 0x03, 0x00, // MOV AX, 3
+            0xCD, 0x33, //       INT 33h         ; CX across, BX buttons
+            0x89, 0xC8, //       MOV AX, CX
+            0xB1, 0x03, //       MOV CL, 3
+            0xD3, 0xE8, //       SHR AX, CL      ; dots to columns
+            0xB1, 0x06, //       MOV CL, 6
+            0xD2, 0xE3, //       SHL BL, CL      ; buttons to the top
+            0x08, 0xD8, //       OR AL, BL
+            0xB4, 0x4C, //       MOV AH, 4Ch
+            0xCD, 0x21, //       INT 21h
+        ],
+    )]);
+    let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+    assert_eq!(code, None, "the program should be waiting for a key");
+
+    // From the middle of the screen, column 40, 100 mickeys left is
+    // 100 dots: into column 27. The right button is held.
+    guest.move_mouse(-100, 0);
+    guest.mouse_button(MouseButton::Right, true);
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(0x80 | 27));
 }
 
 // --- Graphics --------------------------------------------------------------

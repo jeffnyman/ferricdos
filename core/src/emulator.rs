@@ -6,6 +6,7 @@ use crate::dos::{self, Dos};
 use crate::host::{DosError, Host};
 use crate::io::Ports;
 use crate::memory::Memory;
+use crate::mouse::{self, Mouse, MouseButton};
 
 /// What software a machine has built in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,6 +68,14 @@ pub struct Config {
     /// the way. Zero makes a machine with no sound, which costs a
     /// little less to run.
     pub sample_rate: u32,
+    /// Whether the machine has a mouse and the driver for one, which
+    /// on a PC is `MOUSE.COM`. The driver comes with DOS here, so a
+    /// machine with no DOS has no mouse whatever this says.
+    ///
+    /// It is on by default. A program that finds a mouse may show a
+    /// cursor for it, and still works from the keyboard. A few
+    /// programs will not run without one.
+    pub mouse: bool,
 }
 
 impl Default for Config {
@@ -77,6 +86,7 @@ impl Default for Config {
             cycles_per_step: 12,
             ansi: true,
             sample_rate: 48_000,
+            mouse: true,
         }
     }
 }
@@ -95,6 +105,8 @@ pub struct Emulator {
     mem: Memory,
     ports: Ports,
     dos: Dos,
+    /// The mouse driver, if the machine has a mouse.
+    mouse: Option<Mouse>,
     host: Host,
     firmware: Firmware,
     cycles: u64,
@@ -126,12 +138,22 @@ impl Emulator {
         if config.firmware == Firmware::Dos {
             dos::install(&mut mem);
         }
+        let mouse = (config.mouse && config.firmware == Firmware::Dos).then(|| {
+            Mouse::install(&mut mem);
+            Mouse::new()
+        });
+
+        let mut dos = Dos::new(config.ansi);
+        if mouse.is_some() {
+            dos.load_mouse_driver();
+        }
 
         Self {
             cpu: Cpu::new(config.cpu_model),
             mem,
             ports: Ports::with_sample_rate(config.sample_rate),
-            dos: Dos::new(config.ansi),
+            dos,
+            mouse,
             host,
             firmware: config.firmware,
             cycles: 0,
@@ -280,6 +302,13 @@ impl Emulator {
             if has_dos && service == bios::Service::Bootstrap {
                 self.dos.boot(&mut self.cpu, &mut self.mem, &mut self.host);
             }
+            return true;
+        }
+        if entry == mouse::ENTRY
+            && let Some(mouse) = &mut self.mouse
+        {
+            self.cpu.ip = entry.wrapping_add(1);
+            mouse.call(&mut self.cpu, &self.mem);
             return true;
         }
         if has_dos && let Some(service) = dos::service_at(entry) {
@@ -444,6 +473,33 @@ impl Emulator {
     /// clock through port 61h before anything comes across at all.
     pub fn key_event(&mut self, scan_code: u8, pressed: bool) {
         self.ports.key_event(scan_code, pressed);
+    }
+
+    /// Reports that the mouse moved: `dx` to the right and `dy` down,
+    /// either of which can be negative.
+    ///
+    /// The unit is the mouse's own, the mickey, which is about a
+    /// two-hundredth of an inch of travel. A frontend that has
+    /// captured the pointer can pass on the movement its own system
+    /// reports, a count for a count. The mouse driver decides where
+    /// on the screen that puts the mouse, and a program can change
+    /// how far a mickey goes, so there is no way to say "put the
+    /// mouse here" from outside.
+    ///
+    /// A machine with no mouse ignores this. See [`Config::mouse`].
+    pub fn mouse_motion(&mut self, dx: i16, dy: i16) {
+        if let Some(mouse) = &mut self.mouse {
+            mouse.motion(&self.mem, dx, dy);
+        }
+    }
+
+    /// Reports that a button of the mouse went down or came up.
+    ///
+    /// A machine with no mouse ignores this. See [`Config::mouse`].
+    pub fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        if let Some(mouse) = &mut self.mouse {
+            mouse.button(&self.mem, button, pressed);
+        }
     }
 
     /// The drives and the clock the machine was built with.

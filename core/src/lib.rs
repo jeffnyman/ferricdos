@@ -18,5 +18,7 @@ pub mod vga;
 mod bios;
 mod dos;
 mod emulator;
+mod mouse;
 
 pub use emulator::{Config, Emulator, Firmware};
+pub use mouse::MouseButton;

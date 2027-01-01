@@ -222,6 +222,16 @@ pub fn run(
                         waiting = options.pace.saturating_sub(1);
                         break;
                     }
+                    Step::Mouse(dx, dy) => {
+                        emu.mouse_motion(dx, dy);
+                        waiting = options.pace.saturating_sub(1);
+                        break;
+                    }
+                    Step::Button(button, pressed) => {
+                        emu.mouse_button(button, pressed);
+                        waiting = options.pace.saturating_sub(1);
+                        break;
+                    }
                 }
             }
         }

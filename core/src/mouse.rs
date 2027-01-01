@@ -1,0 +1,729 @@
+//! The mouse driver: interrupt 33h.
+//!
+//! On a PC the mouse is two things. One is hardware, a box on the end
+//! of a serial cable or a card in a slot. The other is a program,
+//! `MOUSE.COM`, that talks to the hardware and answers interrupt 33h,
+//! and that is the only part other programs ever deal with. So this
+//! is the driver and there is no hardware behind it: the frontend
+//! says how far the mouse moved and which buttons changed, and the
+//! driver keeps track, as the BIOS and DOS here are Rust behind an
+//! entry point in the ROM.
+//!
+//! The functions follow the Microsoft mouse driver's interface as
+//! Ralf Brown's Interrupt List documents it, function by function.
+//!
+//! **Where the mouse is.** The driver keeps a position in dots of a
+//! screen that is 640 across in every mode the BIOS has up to 13h,
+//! and as many down as the mode has lines. In a mode with fewer dots
+//! or with characters, the position a program is told is the corner
+//! of the dot or character the mouse is in: a multiple of 8 each way
+//! in 80 columns of text, of 16 across in 40 columns, of 2 across in
+//! the 320-dot graphics modes.
+//!
+//! **Mickeys.** The mouse reports movement in its own unit, the
+//! mickey, about a two-hundredth of an inch. The driver turns mickeys
+//! into dots at a ratio a program can set: 8 mickeys to 8 dots
+//! across and 16 to 8 down, unless it says otherwise.
+//!
+//! **What this does not do yet.** It draws no cursor: showing and
+//! hiding are counted and the shapes are kept, and nothing appears on
+//! the screen. It does not call a program's own routine when
+//! something happens (function 0Ch). And these functions are not
+//! here at all: 10h, 13h to 17h, 1Ah and up except 21h and 24h.
+//!
+//! One thing is my own reading where the list is silent. A real
+//! driver watches for the video mode changing and starts over with
+//! the new screen's size. This notices a change the next time the
+//! mouse moves or a program calls, and then does what a reset does to
+//! the position, the limits and the cursor, leaving the rest alone.
+
+use crate::cpu::{Cpu, Reg16, SegReg};
+use crate::memory::{Memory, physical_address};
+
+/// Where the driver's entry point is in the ROM's segment: a
+/// do-nothing instruction, where the emulator runs [`Mouse::call`],
+/// and then a return from the interrupt. It follows DOS's own, and
+/// DOS points interrupt 33h at it when the machine has a mouse.
+pub(crate) const ENTRY: u16 = 0xD070;
+
+const NOP: u8 = 0x90;
+const IRET: u8 = 0xCF;
+
+/// Where the BIOS keeps the number of the video mode and how many
+/// columns of text there are.
+const VIDEO_MODE: u32 = 0x449;
+const VIDEO_COLUMNS: u32 = 0x44A;
+
+/// How wide the driver's screen is, whatever the mode.
+const WIDTH: i32 = 640;
+
+/// What function 00h answers in `AX` when there is a mouse.
+const INSTALLED: u16 = 0xFFFF;
+
+/// How many buttons the mouse has.
+const BUTTONS: u16 = 2;
+
+/// The text cursor a reset chooses: keep the character and its
+/// colors, then flip the colors.
+const TEXT_SCREEN_MASK: u16 = 0xFFFF;
+const TEXT_CURSOR_MASK: u16 = 0x7700;
+
+/// What function 24h says: driver version 7.00, a serial mouse, on
+/// interrupt request line 4.
+const VERSION: u16 = 0x0700;
+const SERIAL_MOUSE: u8 = 2;
+const REQUEST_LINE: u8 = 4;
+
+/// A button of the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+}
+
+impl MouseButton {
+    fn number(self) -> usize {
+        match self {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+        }
+    }
+}
+
+/// How many times a button has gone one way since a program last
+/// asked, and where the mouse was the last time it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Clicks {
+    count: u16,
+    x: i32,
+    y: i32,
+}
+
+/// The shape of the cursor in graphics modes: sixteen rows of a mask
+/// for what stays of the screen, sixteen of a mask for what is
+/// flipped, and which dot of the shape is the one that points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Shape {
+    masks: [u16; 32],
+    hot_spot: (i16, i16),
+}
+
+/// The mouse driver's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mouse {
+    /// The video mode the limits below were worked out for.
+    mode: u8,
+    /// Where the mouse is, in dots of the driver's screen.
+    x: i32,
+    y: i32,
+    /// The least and most `x` and `y` can be.
+    range_x: (i32, i32),
+    range_y: (i32, i32),
+    /// How far the mouse has moved, in mickeys, since a program last
+    /// asked.
+    mickeys: (i16, i16),
+    /// Movement that has not yet added up to a dot, in eighths of a
+    /// mickey.
+    spare: (i32, i32),
+    /// How many mickeys move the mouse eight dots, across and down.
+    ratio: (i32, i32),
+    /// Which buttons are down: bit 0 the left, bit 1 the right.
+    buttons: u16,
+    presses: [Clicks; 2],
+    releases: [Clicks; 2],
+    /// Zero when the cursor is shown, and one less for every time it
+    /// has been hidden since.
+    hidden: i16,
+    /// The text cursor: whether it is the adapter's own, and the two
+    /// masks or the two scan lines.
+    hardware_text_cursor: bool,
+    text_cursor: (u16, u16),
+    graphics_cursor: Shape,
+}
+
+impl Mouse {
+    /// A driver that has just been loaded.
+    pub fn new() -> Mouse {
+        let mut mouse = Mouse {
+            mode: 0x03,
+            x: 0,
+            y: 0,
+            range_x: (0, 0),
+            range_y: (0, 0),
+            mickeys: (0, 0),
+            spare: (0, 0),
+            ratio: (8, 16),
+            buttons: 0,
+            presses: [Clicks::default(); 2],
+            releases: [Clicks::default(); 2],
+            hidden: -1,
+            hardware_text_cursor: false,
+            text_cursor: (TEXT_SCREEN_MASK, TEXT_CURSOR_MASK),
+            graphics_cursor: Shape::default(),
+        };
+        mouse.fit_screen();
+        mouse
+    }
+
+    /// Writes the driver's entry point into the ROM.
+    pub fn install(mem: &mut Memory) {
+        mem.load(physical_address(crate::bios::SEGMENT, ENTRY), &[NOP, IRET]);
+    }
+
+    /// The mouse moved: `dx` mickeys to the right and `dy` down.
+    pub fn motion(&mut self, mem: &Memory, dx: i16, dy: i16) {
+        self.watch_mode(mem);
+        self.mickeys.0 = self.mickeys.0.wrapping_add(dx);
+        self.mickeys.1 = self.mickeys.1.wrapping_add(dy);
+
+        // Eight dots for every `ratio` mickeys, keeping what is left
+        // over for next time.
+        self.spare.0 += i32::from(dx) * 8;
+        self.spare.1 += i32::from(dy) * 8;
+        self.x += self.spare.0 / self.ratio.0;
+        self.y += self.spare.1 / self.ratio.1;
+        self.spare.0 %= self.ratio.0;
+        self.spare.1 %= self.ratio.1;
+        self.keep_in_range();
+    }
+
+    /// A button went down or came up.
+    pub fn button(&mut self, mem: &Memory, button: MouseButton, pressed: bool) {
+        self.watch_mode(mem);
+        let bit = 1 << button.number();
+        if (self.buttons & bit != 0) == pressed {
+            return;
+        }
+        self.buttons ^= bit;
+        let clicks = if pressed {
+            &mut self.presses[button.number()]
+        } else {
+            &mut self.releases[button.number()]
+        };
+        clicks.count = clicks.count.saturating_add(1);
+        (clicks.x, clicks.y) = (self.x, self.y);
+    }
+
+    /// Interrupt 33h. The function is in `AX`. One the driver does
+    /// not have returns with nothing changed.
+    pub fn call(&mut self, cpu: &mut Cpu, mem: &Memory) {
+        self.watch_mode(mem);
+        let (bx, cx, dx) = (
+            cpu.regs.get16(Reg16::BX),
+            cpu.regs.get16(Reg16::CX),
+            cpu.regs.get16(Reg16::DX),
+        );
+        let (cells_x, cells_y) = cells(mem);
+
+        match cpu.regs.get16(Reg16::AX) {
+            // Reset, and say whether there is a mouse. Function 21h
+            // is the same without touching the hardware, and there
+            // is none to touch.
+            0x00 | 0x21 => {
+                self.reset();
+                cpu.regs.set16(Reg16::AX, INSTALLED);
+                cpu.regs.set16(Reg16::BX, BUTTONS);
+            }
+            // Show the cursor: one step back toward shown.
+            0x01 => self.hidden = (self.hidden + 1).min(0),
+            // Hide it: one step further from shown.
+            0x02 => self.hidden = self.hidden.saturating_sub(1),
+            // Where the mouse is and which buttons are down.
+            0x03 => {
+                cpu.regs.set16(Reg16::BX, self.buttons);
+                cpu.regs
+                    .set16(Reg16::CX, (self.x / cells_x * cells_x) as u16);
+                cpu.regs
+                    .set16(Reg16::DX, (self.y / cells_y * cells_y) as u16);
+            }
+            // Put the mouse somewhere.
+            0x04 => {
+                self.x = i32::from(cx as i16);
+                self.y = i32::from(dx as i16);
+                self.spare = (0, 0);
+                self.keep_in_range();
+            }
+            // How many times a button has gone down, or come up,
+            // since this was last asked, and where it last did.
+            function @ (0x05 | 0x06) => {
+                cpu.regs.set16(Reg16::AX, self.buttons);
+                let kept = if function == 0x05 {
+                    &mut self.presses
+                } else {
+                    &mut self.releases
+                };
+                let clicks = match kept.get_mut(usize::from(bx)) {
+                    Some(clicks) => std::mem::take(clicks),
+                    None => Clicks::default(),
+                };
+                cpu.regs.set16(Reg16::BX, clicks.count);
+                cpu.regs
+                    .set16(Reg16::CX, (clicks.x / cells_x * cells_x) as u16);
+                cpu.regs
+                    .set16(Reg16::DX, (clicks.y / cells_y * cells_y) as u16);
+            }
+            // The limits across, and down. Given the wrong way
+            // around, they are swapped.
+            function @ (0x07 | 0x08) => {
+                let (one, other) = (i32::from(cx as i16), i32::from(dx as i16));
+                let range = (one.min(other), one.max(other));
+                if function == 0x07 {
+                    self.range_x = range;
+                } else {
+                    self.range_y = range;
+                }
+                self.keep_in_range();
+            }
+            // The cursor for graphics modes: the hot spot, and the
+            // two masks at ES:DX.
+            0x09 => {
+                let masks = physical_address(cpu.regs.seg(SegReg::ES), dx);
+                self.graphics_cursor = Shape {
+                    masks: std::array::from_fn(|row| mem.read_u16(masks + row as u32 * 2)),
+                    hot_spot: (bx as i16, cx as i16),
+                };
+            }
+            // The cursor for text modes.
+            0x0A => {
+                self.hardware_text_cursor = bx != 0;
+                self.text_cursor = (cx, dx);
+            }
+            // How far the mouse has moved since this was last asked.
+            0x0B => {
+                cpu.regs.set16(Reg16::CX, self.mickeys.0 as u16);
+                cpu.regs.set16(Reg16::DX, self.mickeys.1 as u16);
+                self.mickeys = (0, 0);
+            }
+            // How many mickeys move the mouse eight dots. None at all
+            // is not a ratio, and is ignored.
+            0x0F => {
+                if cx != 0 && dx != 0 {
+                    self.ratio = (i32::from(cx), i32::from(dx));
+                    self.spare = (0, 0);
+                }
+            }
+            // What driver this is.
+            0x24 => {
+                cpu.regs.set16(Reg16::BX, VERSION);
+                cpu.regs
+                    .set16(Reg16::CX, u16::from_be_bytes([SERIAL_MOUSE, REQUEST_LINE]));
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts everything back as a newly loaded driver has it, for the
+    /// video mode the machine is in.
+    fn reset(&mut self) {
+        *self = Mouse {
+            mode: self.mode,
+            // A reset does not let go of a button that is held.
+            buttons: self.buttons,
+            ..Mouse::new()
+        };
+        self.fit_screen();
+    }
+
+    /// Notices that the video mode has changed, and starts over with
+    /// the new screen: limits at its edges, the mouse in the middle,
+    /// the cursor hidden.
+    fn watch_mode(&mut self, mem: &Memory) {
+        let mode = mem.read_u8(VIDEO_MODE);
+        if mode != self.mode {
+            self.mode = mode;
+            self.hidden = -1;
+            self.fit_screen();
+        }
+    }
+
+    /// Sets the limits to the edges of the screen and puts the mouse
+    /// in the middle of it.
+    fn fit_screen(&mut self) {
+        let height = match self.mode {
+            0x0F | 0x10 => 350,
+            0x11 | 0x12 => 480,
+            _ => 200,
+        };
+        self.range_x = (0, WIDTH - 1);
+        self.range_y = (0, height - 1);
+        (self.x, self.y) = (WIDTH / 2, height / 2);
+        self.spare = (0, 0);
+    }
+
+    fn keep_in_range(&mut self) {
+        self.x = self.x.clamp(self.range_x.0, self.range_x.1);
+        self.y = self.y.clamp(self.range_y.0, self.range_y.1);
+    }
+}
+
+/// How many dots of the driver's screen one dot or character of the
+/// video mode covers, across and down.
+fn cells(mem: &Memory) -> (i32, i32) {
+    match mem.read_u8(VIDEO_MODE) {
+        // Text: a character is eight lines of the 200, and eight or
+        // sixteen dots of the 640.
+        0x00..=0x03 | 0x07 => {
+            if mem.read_u16(VIDEO_COLUMNS) == 40 {
+                (16, 8)
+            } else {
+                (8, 8)
+            }
+        }
+        // Graphics 320 dots across.
+        0x04 | 0x05 | 0x0D | 0x13 => (2, 1),
+        _ => (1, 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::CpuModel;
+
+    /// A driver, a processor and memory, with the BIOS's note of the
+    /// video mode set.
+    fn set_up(mode: u8, columns: u16) -> (Mouse, Cpu, Memory) {
+        let mut mem = Memory::new();
+        mem.write_u8(VIDEO_MODE, mode);
+        mem.write_u16(VIDEO_COLUMNS, columns);
+        let mut mouse = Mouse::new();
+        let mut cpu = Cpu::new(CpuModel::Intel8088);
+        call(&mut mouse, &mut cpu, &mem, [0, 0, 0, 0]);
+        (mouse, cpu, mem)
+    }
+
+    fn text() -> (Mouse, Cpu, Memory) {
+        set_up(0x03, 80)
+    }
+
+    /// Calls the driver with `AX`, `BX`, `CX` and `DX` and returns
+    /// what they hold afterward.
+    fn call(mouse: &mut Mouse, cpu: &mut Cpu, mem: &Memory, registers: [u16; 4]) -> [u16; 4] {
+        let names = [Reg16::AX, Reg16::BX, Reg16::CX, Reg16::DX];
+        for (name, value) in names.into_iter().zip(registers) {
+            cpu.regs.set16(name, value);
+        }
+        mouse.call(cpu, mem);
+        names.map(|name| cpu.regs.get16(name))
+    }
+
+    /// Where function 03h says the mouse is, and the buttons.
+    fn place(mouse: &mut Mouse, cpu: &mut Cpu, mem: &Memory) -> (u16, u16, u16) {
+        let [_, buttons, x, y] = call(mouse, cpu, mem, [3, 0, 0, 0]);
+        (x, y, buttons)
+    }
+
+    #[test]
+    fn the_entry_point_is_a_do_nothing_and_a_return() {
+        let mut mem = Memory::new();
+        crate::bios::install(&mut mem);
+        Mouse::install(&mut mem);
+
+        assert_eq!(mem.read_u8(0xFD070), 0x90);
+        assert_eq!(mem.read_u8(0xFD071), 0xCF);
+    }
+
+    #[test]
+    fn a_reset_says_there_is_a_mouse_with_two_buttons() {
+        let (mut mouse, mut cpu, mem) = text();
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [0, 0x1234, 5, 6]),
+            [0xFFFF, 2, 5, 6]
+        );
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [0x21, 0x1234, 5, 6]),
+            [0xFFFF, 2, 5, 6]
+        );
+    }
+
+    #[test]
+    fn a_reset_puts_the_mouse_in_the_middle_of_the_screen() {
+        let (mut mouse, mut cpu, mem) = text();
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 96, 0));
+
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 240, 0));
+
+        let (mut mouse, mut cpu, mem) = set_up(0x10, 80);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 175, 0));
+    }
+
+    #[test]
+    fn eight_mickeys_are_eight_dots_across_and_sixteen_are_eight_down() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        mouse.motion(&mem, 10, 32);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (330, 256, 0));
+
+        mouse.motion(&mem, -20, -4);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (310, 254, 0));
+    }
+
+    #[test]
+    fn movement_too_small_for_a_dot_is_kept_for_later() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        // One mickey down is half a dot.
+        mouse.motion(&mem, 0, 1);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 240, 0));
+        mouse.motion(&mem, 0, 1);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 241, 0));
+    }
+
+    #[test]
+    fn the_mouse_stops_at_the_edges_of_the_screen() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        mouse.motion(&mem, 5000, 5000);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (639, 479, 0));
+        mouse.motion(&mem, -5000, -5000);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (0, 0, 0));
+        // It does not have to be brought back from beyond the edge.
+        mouse.motion(&mem, 3, 0);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (3, 0, 0));
+    }
+
+    #[test]
+    fn in_text_the_place_is_the_corner_of_a_character() {
+        let (mut mouse, mut cpu, mem) = text();
+        mouse.motion(&mem, 5, 6);
+        // 325 across and 99 down, in the character at 320 and 96.
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 96, 0));
+        mouse.motion(&mem, 3, 10);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (328, 104, 0));
+
+        let (mut mouse, mut cpu, mem) = set_up(0x01, 40);
+        mouse.motion(&mem, 15, 0);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 96, 0));
+        mouse.motion(&mem, 1, 0);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (336, 96, 0));
+    }
+
+    #[test]
+    fn in_320_dot_graphics_the_place_is_an_even_number_across() {
+        let (mut mouse, mut cpu, mem) = set_up(0x13, 40);
+        mouse.motion(&mem, 1, 2);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 101, 0));
+        mouse.motion(&mem, 1, 0);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (322, 101, 0));
+    }
+
+    #[test]
+    fn a_program_can_put_the_mouse_somewhere() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        call(&mut mouse, &mut cpu, &mem, [4, 0, 100, 50]);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (100, 50, 0));
+
+        // Somewhere off the screen is the nearest place on it.
+        call(&mut mouse, &mut cpu, &mem, [4, 0, 2000, 0xFFFF]);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (639, 0, 0));
+    }
+
+    #[test]
+    fn a_program_can_set_the_limits() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        call(&mut mouse, &mut cpu, &mem, [7, 0, 100, 200]);
+        // Given the wrong way around, they still work.
+        call(&mut mouse, &mut cpu, &mem, [8, 0, 60, 50]);
+        // The mouse was outside them and is brought in.
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (200, 60, 0));
+
+        mouse.motion(&mem, -500, -500);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (100, 50, 0));
+    }
+
+    #[test]
+    fn the_buttons_are_two_bits() {
+        let (mut mouse, mut cpu, mem) = text();
+        mouse.button(&mem, MouseButton::Right, true);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem).2, 0b10);
+        mouse.button(&mem, MouseButton::Left, true);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem).2, 0b11);
+        mouse.button(&mem, MouseButton::Right, false);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem).2, 0b01);
+    }
+
+    #[test]
+    fn presses_are_counted_until_a_program_asks() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        mouse.button(&mem, MouseButton::Left, true);
+        mouse.button(&mem, MouseButton::Left, false);
+        mouse.motion(&mem, 10, 0);
+        mouse.button(&mem, MouseButton::Left, true);
+
+        // Two presses, the last at 330, and the button is down now.
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [5, 0, 0, 0]),
+            [0b01, 2, 330, 240]
+        );
+        // Asking empties the count.
+        assert_eq!(call(&mut mouse, &mut cpu, &mem, [5, 0, 0, 0])[1], 0);
+        // The other button was never pressed.
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [5, 1, 7, 7]),
+            [0b01, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn releases_are_counted_apart_from_presses() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        mouse.button(&mem, MouseButton::Right, true);
+        mouse.motion(&mem, 0, 20);
+        mouse.button(&mem, MouseButton::Right, false);
+
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [6, 1, 0, 0]),
+            [0, 1, 320, 250]
+        );
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [5, 1, 0, 0]),
+            [0, 1, 320, 240]
+        );
+    }
+
+    #[test]
+    fn a_button_that_is_already_down_is_not_pressed_again() {
+        let (mut mouse, mut cpu, mem) = text();
+        mouse.button(&mem, MouseButton::Left, true);
+        mouse.button(&mem, MouseButton::Left, true);
+        mouse.button(&mem, MouseButton::Right, false);
+
+        assert_eq!(call(&mut mouse, &mut cpu, &mem, [5, 0, 0, 0])[1], 1);
+        assert_eq!(call(&mut mouse, &mut cpu, &mem, [6, 1, 0, 0])[1], 0);
+    }
+
+    #[test]
+    fn a_button_number_the_mouse_does_not_have_was_never_pressed() {
+        let (mut mouse, mut cpu, mem) = text();
+        mouse.button(&mem, MouseButton::Left, true);
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [5, 2, 9, 9]),
+            [0b01, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn the_motion_counters_are_mickeys_and_empty_when_read() {
+        let (mut mouse, mut cpu, mem) = text();
+        mouse.motion(&mem, 30, -7);
+        mouse.motion(&mem, 5, -1);
+        let [_, _, across, down] = call(&mut mouse, &mut cpu, &mem, [0x0B, 0, 0, 0]);
+        assert_eq!((across as i16, down as i16), (35, -8));
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [0x0B, 0, 9, 9]),
+            [0x0B, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn the_motion_counters_count_past_the_edge_of_the_screen() {
+        let (mut mouse, mut cpu, mem) = text();
+        mouse.motion(&mem, 2000, 0);
+        let [_, _, across, _] = call(&mut mouse, &mut cpu, &mem, [0x0B, 0, 0, 0]);
+        assert_eq!(across, 2000);
+    }
+
+    #[test]
+    fn a_program_can_make_the_mouse_slower_or_faster() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        // Sixteen mickeys to eight dots across, and four down.
+        call(&mut mouse, &mut cpu, &mem, [0x0F, 0, 16, 4]);
+        mouse.motion(&mem, 16, 4);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (328, 248, 0));
+
+        // A ratio of nothing is ignored.
+        call(&mut mouse, &mut cpu, &mem, [0x0F, 0, 0, 4]);
+        mouse.motion(&mem, 16, 0);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (336, 248, 0));
+    }
+
+    #[test]
+    fn showing_and_hiding_are_counted() {
+        let (mut mouse, mut cpu, mem) = text();
+        assert_eq!(mouse.hidden, -1, "hidden after a reset");
+        call(&mut mouse, &mut cpu, &mem, [1, 0, 0, 0]);
+        assert_eq!(mouse.hidden, 0);
+        // Shown is as shown as it gets.
+        call(&mut mouse, &mut cpu, &mem, [1, 0, 0, 0]);
+        assert_eq!(mouse.hidden, 0);
+        // Hidden twice has to be shown twice.
+        call(&mut mouse, &mut cpu, &mem, [2, 0, 0, 0]);
+        call(&mut mouse, &mut cpu, &mem, [2, 0, 0, 0]);
+        call(&mut mouse, &mut cpu, &mem, [1, 0, 0, 0]);
+        assert_eq!(mouse.hidden, -1);
+    }
+
+    #[test]
+    fn the_cursor_shapes_are_kept() {
+        let (mut mouse, mut cpu, mut mem) = text();
+        call(&mut mouse, &mut cpu, &mem, [0x0A, 0, 0x00FF, 0x1F00]);
+        assert!(!mouse.hardware_text_cursor);
+        assert_eq!(mouse.text_cursor, (0x00FF, 0x1F00));
+        call(&mut mouse, &mut cpu, &mem, [0x0A, 1, 6, 7]);
+        assert!(mouse.hardware_text_cursor);
+
+        for row in 0..32u16 {
+            mem.write_u16(0x20000 + u32::from(row) * 2, 0x1000 + row);
+        }
+        cpu.regs.set_seg(SegReg::ES, 0x2000);
+        call(&mut mouse, &mut cpu, &mem, [0x09, 3, 0xFFFE, 0x0000]);
+        assert_eq!(mouse.graphics_cursor.hot_spot, (3, -2));
+        assert_eq!(mouse.graphics_cursor.masks[0], 0x1000);
+        assert_eq!(mouse.graphics_cursor.masks[31], 0x101F);
+    }
+
+    #[test]
+    fn a_reset_undoes_what_a_program_set_and_keeps_a_held_button() {
+        let (mut mouse, mut cpu, mem) = set_up(0x12, 80);
+        call(&mut mouse, &mut cpu, &mem, [1, 0, 0, 0]);
+        call(&mut mouse, &mut cpu, &mem, [7, 0, 10, 20]);
+        call(&mut mouse, &mut cpu, &mem, [0x0F, 0, 1, 1]);
+        call(&mut mouse, &mut cpu, &mem, [0x0A, 0, 1, 2]);
+        mouse.motion(&mem, 3, 3);
+        mouse.button(&mem, MouseButton::Left, true);
+
+        call(&mut mouse, &mut cpu, &mem, [0, 0, 0, 0]);
+
+        let mut fresh = Mouse::new();
+        fresh.mode = 0x12;
+        fresh.fit_screen();
+        fresh.buttons = 0b01;
+        assert_eq!(mouse, fresh);
+    }
+
+    #[test]
+    fn a_new_video_mode_is_a_new_screen() {
+        let (mut mouse, mut cpu, mut mem) = text();
+        call(&mut mouse, &mut cpu, &mem, [1, 0, 0, 0]);
+        call(&mut mouse, &mut cpu, &mem, [7, 0, 0, 100]);
+        call(&mut mouse, &mut cpu, &mem, [0x0F, 0, 16, 16]);
+
+        mem.write_u8(VIDEO_MODE, 0x12);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (320, 240, 0));
+        assert_eq!(mouse.hidden, -1);
+        mouse.motion(&mem, 5000, 5000);
+        assert_eq!(place(&mut mouse, &mut cpu, &mem), (639, 479, 0));
+        // The ratio is the program's and stays.
+        assert_eq!(mouse.ratio, (16, 16));
+    }
+
+    #[test]
+    fn the_driver_says_what_it_is() {
+        let (mut mouse, mut cpu, mem) = text();
+        assert_eq!(
+            call(&mut mouse, &mut cpu, &mem, [0x24, 0, 0, 7]),
+            [0x24, 0x0700, 0x0204, 7]
+        );
+    }
+
+    #[test]
+    fn a_function_the_driver_does_not_have_changes_nothing() {
+        let (mut mouse, mut cpu, mem) = text();
+        let before = mouse.clone();
+        for function in [0x0C, 0x10, 0x13, 0x15, 0x1A, 0x25, 0x4D, 0xFFFF] {
+            assert_eq!(
+                call(&mut mouse, &mut cpu, &mem, [function, 1, 2, 3]),
+                [function, 1, 2, 3]
+            );
+        }
+        assert_eq!(mouse, before);
+    }
+}
