@@ -1263,6 +1263,54 @@ fn a_program_that_asks_for_a_mouse_finds_one() {
 }
 
 #[test]
+fn a_program_has_its_own_routine_called_when_a_button_goes_down() {
+    // Hand the driver a routine to call when either button goes
+    // down, wait for a key, and end with a tally the routine keeps:
+    // what it was told, added up, and 20h more for every call.
+    let mut guest = Guest::new(&[(
+        "TEST.COM",
+        &[
+            0xB8, 0x00, 0x00, //             0100 MOV AX, 0
+            0xCD, 0x33, //                   0103 INT 33h       ; reset
+            0xB8, 0x0C, 0x00, //             0105 MOV AX, 0Ch
+            0xB9, 0x0A, 0x00, //             0108 MOV CX, 0Ah   ; both presses
+            0xBA, 0x20, 0x01, //             010B MOV DX, 0120h ; ES is ours
+            0xCD, 0x33, //                   010E INT 33h
+            0xB4, 0x08, //                   0110 MOV AH, 08h
+            0xCD, 0x21, //                   0112 INT 21h       ; wait for a key
+            0xA0, 0x30, 0x01, //             0114 MOV AL, [0130h]
+            0xB4, 0x4C, //                   0117 MOV AH, 4Ch
+            0xCD, 0x21, //                   0119 INT 21h
+            0x90, 0x90, 0x90, 0x90, 0x90, // 011B
+            // The routine. It leaves AX and the rest changed, which
+            // the driver has to undo.
+            0x2E, 0x00, 0x06, 0x30, 0x01, //       0120 ADD CS:[0130h], AL
+            0x2E, 0x80, 0x06, 0x30, 0x01, 0x20, // 0125 ADD BYTE CS:[0130h], 20h
+            0x31, 0xDB, //                         012B XOR BX, BX
+            0xCB, //                               012D RETF
+            0x90, 0x90, //                         012E
+            0x00, //                               0130 the tally
+        ],
+    )]);
+    let code = guest.run_for("C:\\TEST.COM", "", 4).unwrap();
+    assert_eq!(code, None, "the program should be waiting for a key");
+
+    // Moving and letting go are not asked about. The two presses
+    // are, a frame apart: 02h and 08h, and two calls.
+    guest.move_mouse(30, 30);
+    guest.step_frame();
+    guest.mouse_button(MouseButton::Left, true);
+    guest.step_frame();
+    guest.mouse_button(MouseButton::Left, false);
+    guest.step_frame();
+    guest.mouse_button(MouseButton::Right, true);
+    guest.step_frame();
+    guest.type_text("x");
+    guest.step_frame();
+    assert_eq!(guest.emulator().exit_code(), Some(0x02 + 0x08 + 0x40));
+}
+
+#[test]
 fn a_program_follows_the_mouse_and_its_buttons() {
     // Reset the driver, wait for a key, then ask where the mouse is
     // and end with a code made of the column of text it is in and
