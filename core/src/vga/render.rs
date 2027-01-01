@@ -94,9 +94,26 @@
 //! the VGA instead: the line graphics bit, when set, is what joins
 //! the box-drawing characters up.
 //!
+//! **Panning.** The Start Address moves the picture eight dots at a
+//! time, which is a jerk and not a scroll. The attribute controller's
+//! Horizontal Pixel Panning register covers the steps in between: it
+//! holds a number of ticks of the dot clock, 0 to 7, and the picture
+//! is sent that much further along, so that it sits that many dots to
+//! the left. A game that scrolls smoothly counts this register up to
+//! 7 and then moves the Start Address on by one and goes back to 0.
+//! In the 256-color modes a dot takes two ticks, so the values that
+//! move the picture by whole dots are 0, 2, 4 and 6.
+//!
+//! The register is read when the frame is drawn, with the Start
+//! Address. A real adapter takes a new value from the next line on,
+//! so a program that changes it partway down the screen would split
+//! the picture there, and this would not show that.
+//!
 //! Left out: the Line Compare register, which splits the screen in
-//! two, and the panning registers, which shift the picture by less
-//! than a character.
+//! two; panning in text modes, where the numbers mean something else
+//! when characters are nine dots wide; and the Preset Row Scan
+//! register, which does for rows of text what panning does for
+//! columns.
 
 use super::Vga;
 use super::font::GLYPHS;
@@ -188,6 +205,7 @@ const CURSOR_LINE_MASK: u8 = 0x1F;
 /// sixteen palette registers.
 const ATTRIBUTE_MODE_CONTROL: usize = 0x10;
 const ATTRIBUTE_COLOR_PLANE_ENABLE: usize = 0x12;
+const ATTRIBUTE_PIXEL_PANNING: usize = 0x13;
 const ATTRIBUTE_COLOR_SELECT: usize = 0x14;
 
 /// The bit of the mode control register that makes the ninth dot of a
@@ -202,6 +220,10 @@ const MODE_BLINK: u8 = 0x08;
 /// The bit of the mode control register that takes two bits of every
 /// color number from the color select register, not from the palette.
 const MODE_PALETTE_BITS_5_4: u8 = 0x80;
+
+/// The bits of the Horizontal Pixel Panning register that count
+/// ticks of the dot clock when a step of the count is eight dots.
+const PANNING_MASK: u8 = 0x07;
 
 /// The top bit of an attribute: blinking, or a bright background.
 const ATTRIBUTE_BLINK: u8 = 0x80;
@@ -408,13 +430,18 @@ impl Vga {
             line_repeat,
             ..
         } = raster;
+        // A line is worked out one step of the count longer than the
+        // picture is wide, and the picture is the part of it that
+        // starts as many ticks in as the panning says.
+        let panning = self.panning() * stretch;
+        let mut sent = vec![0; width + cell_width * stretch];
 
         for (y, dots) in self.picture.dots.chunks_exact_mut(width).enumerate() {
             let scan = y / line_repeat;
             let (row, line) = (scan / row_lines, scan % row_lines);
 
             // One step of the count is eight dots.
-            for (column, cell) in dots.chunks_exact_mut(cell_width * stretch).enumerate() {
+            for (column, cell) in sent.chunks_exact_mut(cell_width * stretch).enumerate() {
                 let mut address = (start + row * pitch + column) << shift;
                 if control & ADDRESS_13_FROM_COUNT == 0 {
                     address = address & !0x2000 | (line & 1) << 13;
@@ -462,7 +489,14 @@ impl Vga {
                     *dot = colors[(number & enabled) as usize];
                 }
             }
+            dots.copy_from_slice(&sent[panning..panning + width]);
         }
+    }
+
+    /// How many ticks of the dot clock the picture is moved to the
+    /// left by.
+    fn panning(&self) -> usize {
+        usize::from(self.attribute.values[ATTRIBUTE_PIXEL_PANNING] & PANNING_MASK)
     }
 
     /// Draws text.
@@ -551,10 +585,15 @@ impl Vga {
         // A byte takes two ticks of the dot clock to send.
         let dot_width = 2 * raster.stretch;
         let row_lines = raster.row_lines * raster.line_repeat;
+        // As with sixteen colors: a line is worked out one step of
+        // the count longer than the picture, and the panning says
+        // where in it the picture starts.
+        let panning = self.panning() * raster.stretch;
+        let mut sent = vec![0; raster.width + 4 * dot_width];
 
         for (y, dots) in self.picture.dots.chunks_exact_mut(raster.width).enumerate() {
             let count = start + (y / row_lines) * pitch;
-            for (across, pair) in dots.chunks_mut(dot_width).enumerate() {
+            for (across, pair) in sent.chunks_mut(dot_width).enumerate() {
                 // Four dots to each step of the count, one from each
                 // plane.
                 let offset = ((count + across / 4) << shift) & PLANE_MASK;
@@ -563,6 +602,7 @@ impl Vga {
                 let number = planes[across & 3].get(offset).copied().unwrap_or(0);
                 pair.fill(colors[number as usize]);
             }
+            dots.copy_from_slice(&sent[panning..panning + raster.width]);
         }
     }
 
@@ -1283,6 +1323,41 @@ mod tests {
     }
 
     #[test]
+    fn panning_moves_256_colors_left_by_half_a_dot_for_each_tick() {
+        let (mut vga, mut mem) = mode_13h();
+        plot(&mut mem, 3, 0, 4);
+        plot(&mut mem, 320, 0, 1);
+
+        // Two ticks are one dot of 320, which is two of the picture's.
+        write_attribute(&mut vga, 0x13, 2);
+        vga.render(&mem);
+        assert_eq!(dot_at(&vga, 4, 0), RED);
+        assert_eq!(dot_at(&vga, 5, 0), RED);
+        assert_eq!(dot_at(&vga, 3, 0), BLACK);
+        assert_eq!(dot_at(&vga, 6, 0), BLACK);
+        // What was just past the right edge has come into view.
+        assert_eq!(dot_at(&vga, 638, 0), BLUE);
+        assert_eq!(dot_at(&vga, 639, 0), BLUE);
+        // The next row starts where it always did in memory, so its
+        // first dot has gone off the left.
+        assert_eq!(dot_at(&vga, 638, 2), BLACK);
+
+        write_attribute(&mut vga, 0x13, 6);
+        vga.render(&mem);
+        assert_eq!(dot_at(&vga, 0, 0), RED);
+        assert_eq!(dot_at(&vga, 1, 0), RED);
+        assert_eq!(dot_at(&vga, 2, 0), BLACK);
+
+        // An odd number of ticks is half a dot.
+        write_attribute(&mut vga, 0x13, 1);
+        vga.render(&mem);
+        assert_eq!(dot_at(&vga, 5, 0), RED);
+        assert_eq!(dot_at(&vga, 6, 0), RED);
+        assert_eq!(dot_at(&vga, 4, 0), BLACK);
+        assert_eq!(dot_at(&vga, 7, 0), BLACK);
+    }
+
+    #[test]
     fn a_dot_is_a_number_in_the_color_table_and_not_in_the_palette() {
         let (mut vga, mut mem) = mode_13h();
         // Entry 200 of the color table.
@@ -1443,6 +1518,78 @@ mod tests {
         assert_eq!(dot_at(&vga, 7, 0), WHITE);
         assert_eq!(dot_at(&vga, 8, 0), BLACK);
         assert_eq!(dot_at(&vga, 0, 1), BLACK);
+    }
+
+    #[test]
+    fn panning_moves_sixteen_colors_left_a_dot_at_a_time() {
+        let (mut vga, mut mem) = mode_12h();
+        // Dot 5 of the first row in red, and the first dot past the
+        // right edge, which is the first of the next row, in white.
+        write_planes(&mut vga, &mut mem, 0b0100, 0, 0b0000_0100);
+        write_planes(&mut vga, &mut mem, 0b1111, 80, 0b1000_0000);
+
+        for panning in 0..8 {
+            write_attribute(&mut vga, 0x13, panning);
+            vga.render(&mem);
+
+            let lit: Vec<(usize, u32)> = (0..640)
+                .map(|x| (x, dot_at(&vga, x, 0)))
+                .filter(|&(_, dot)| dot != BLACK)
+                .collect();
+            let panning = usize::from(panning);
+            let mut expected = Vec::new();
+            if panning <= 5 {
+                expected.push((5 - panning, RED));
+            }
+            if panning >= 1 {
+                expected.push((640 - panning, WHITE));
+            }
+            assert_eq!(lit, expected, "panning {panning}");
+        }
+    }
+
+    #[test]
+    fn panning_with_the_start_address_scrolls_without_a_jump() {
+        let (mut vga, mut mem) = mode_12h();
+        // One red dot, 20 dots in.
+        write_planes(&mut vga, &mut mem, 0b0100, 2, 0b0000_1000);
+        let place = |vga: &Vga| (0..640).find(|&x| dot_at(vga, x, 0) == RED);
+
+        // Seven steps of panning, then the start address moves on by
+        // one and the panning goes back to none: the dot moves left
+        // by one every time.
+        for step in 0..16 {
+            write_crtc(&mut vga, 0x0D, step / 8);
+            write_attribute(&mut vga, 0x13, step % 8);
+            vga.render(&mem);
+            assert_eq!(place(&vga), Some(20 - usize::from(step)), "step {step}");
+        }
+    }
+
+    #[test]
+    fn panning_in_320_dots_moves_a_doubled_dot_at_a_time() {
+        let (mut vga, mut mem) = mode_0dh();
+        write_planes(&mut vga, &mut mem, 0b0100, 0, 0b0001_0000);
+        write_attribute(&mut vga, 0x13, 3);
+
+        vga.render(&mem);
+
+        // Dot 3 of 320 has moved to dot 0, which is two dots of the
+        // picture and two lines.
+        assert_eq!(dot_at(&vga, 0, 0), RED);
+        assert_eq!(dot_at(&vga, 1, 1), RED);
+        assert_eq!(dot_at(&vga, 2, 0), BLACK);
+    }
+
+    #[test]
+    fn only_the_low_three_bits_of_the_panning_count() {
+        let (mut vga, mut mem) = mode_12h();
+        write_planes(&mut vga, &mut mem, 0b0100, 0, 0b0000_0100);
+        write_attribute(&mut vga, 0x13, 0x0A);
+
+        vga.render(&mem);
+
+        assert_eq!(dot_at(&vga, 3, 0), RED);
     }
 
     #[test]
