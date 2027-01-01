@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 
 use ferricdos::host::{Access, DateTime, DosError, DosPath, FixedClock, Host, MemoryDrive};
-use ferricdos::{Config, Emulator};
+use ferricdos::{Config, Emulator, MouseButton};
 
 use crate::keys::{self, KeyEvent};
 use crate::screen;
@@ -192,6 +192,16 @@ impl Guest {
         let path = DosPath::parse(path).ok()?;
         let drive = self.emu.host_mut().drive('C')?;
         Some(drive.entry(&path).ok()?.modified)
+    }
+
+    /// Moves the mouse: `dx` mickeys to the right and `dy` down.
+    pub fn move_mouse(&mut self, dx: i16, dy: i16) {
+        self.emu.mouse_motion(dx, dy);
+    }
+
+    /// Puts a button of the mouse down or lets it up.
+    pub fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        self.emu.mouse_button(button, pressed);
     }
 
     /// All the sound the machine has made since this was last asked
