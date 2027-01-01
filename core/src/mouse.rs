@@ -40,10 +40,30 @@
 //! [`Mouse::interrupt`] fills in the registers and sends the
 //! processor to the program's routine.
 //!
-//! **What this does not do yet.** It draws no cursor: showing and
-//! hiding are counted and the shapes are kept, and nothing appears on
-//! the screen. And these functions are not here at all: 10h, 13h,
-//! 15h to 17h, 18h and up except 21h and 24h.
+//! **The cursor.** The adapter knows nothing of a mouse. The driver
+//! draws the cursor itself, into video memory, and puts back what was
+//! under it before drawing it somewhere else. A program that draws
+//! while the cursor is showing is expected to hide it first and show
+//! it again after (functions 02h and 01h), and hiding is counted, so
+//! that two hides take two shows to undo.
+//!
+//! In a text mode the cursor is one character. The character and its
+//! colors are a word of video memory, and the driver ANDs that word
+//! with one mask and exclusive-ORs it with another. The masks a reset
+//! chooses leave the character alone and flip its colors. In a
+//! graphics mode the cursor is a shape sixteen dots square, again a
+//! mask to AND with and a mask to exclusive-OR with, a bit to a dot.
+//! One dot of the shape is the hot spot, the one that sits where the
+//! mouse is.
+//!
+//! The cursor is brought up to date by [`Mouse::draw_cursor`], which
+//! the emulator calls after the mouse moves and after every call to
+//! the driver.
+//!
+//! **What this does not do.** A text cursor that is the adapter's own
+//! blinking one (function 0Ah with `BX` = 1) is kept and not shown.
+//! And these functions are not here at all: 10h, 13h, 15h to 17h, 18h
+//! and up except 21h and 24h.
 //!
 //! Some things are my own reading where the list is silent.
 //!
@@ -52,6 +72,18 @@
 //!   time the mouse moves or a program calls, and then does what a
 //!   reset does to the position, the limits and the cursor, leaving
 //!   the rest alone.
+//! - The list does not say what cursor a reset chooses for graphics
+//!   modes. Mine is an arrow of my own drawing, white with a black
+//!   edge, with its tip as the hot spot.
+//! - The list says only that the masks are a bit to a dot, sixteen
+//!   dots a row. So the shape is sixteen dots wide in every graphics
+//!   mode, the 320-dot ones included, and a bit stands for a whole
+//!   dot: all of it kept or none, and flipped to white or not. White
+//!   is the mode's last color, and color 15 in mode 13h.
+//! - When the driver takes the cursor away, a dot or character that
+//!   no longer holds what the driver drew is left as it is. Something
+//!   else has been drawn there since, and the old contents would be
+//!   wrong.
 //! - The program's routine is told only about the kinds of thing it
 //!   asked for. If several happen before the routine can be called,
 //!   it is called once and told all of them, with the position and
@@ -60,6 +92,7 @@
 //!   the program's routine returns, not before, so the routine is
 //!   never called again while it is still running.
 
+use crate::bios::dots::{self, Picture};
 use crate::cpu::{Cpu, Reg16, SegReg};
 use crate::io::IoBus;
 use crate::memory::{Memory, physical_address};
@@ -103,6 +136,15 @@ const RIGHT_RELEASED: u16 = 0x10;
 /// columns of text there are.
 const VIDEO_MODE: u32 = 0x449;
 const VIDEO_COLUMNS: u32 = 0x44A;
+
+/// Where the BIOS keeps how far into video memory the page being
+/// shown starts.
+const VIDEO_PAGE_START: u32 = 0x44E;
+
+/// Where the characters of the color text modes are, and those of
+/// the monochrome one.
+const COLOR_TEXT: u32 = 0xB8000;
+const MONOCHROME_TEXT: u32 = 0xB0000;
 
 /// How wide the driver's screen is, whatever the mode.
 const WIDTH: i32 = 640;
@@ -150,11 +192,91 @@ struct Clicks {
 
 /// The shape of the cursor in graphics modes: sixteen rows of a mask
 /// for what stays of the screen, sixteen of a mask for what is
-/// flipped, and which dot of the shape is the one that points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// flipped, and which dot of the shape is the one that points. The
+/// leftmost dot of a row is the top bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Shape {
     masks: [u16; 32],
     hot_spot: (i16, i16),
+}
+
+/// How many dots wide and tall the shape is.
+const SHAPE_SIZE: i32 = 16;
+
+/// The cursor a reset chooses for graphics modes, drawn here as it
+/// looks: `#` is white, `.` is black, and the screen shows through
+/// the rest. The tip, at the top left, is the hot spot.
+const ARROW: [&[u8; 16]; 16] = [
+    b".               ",
+    b"..              ",
+    b".#.             ",
+    b".##.            ",
+    b".###.           ",
+    b".####.          ",
+    b".#####.         ",
+    b".######.        ",
+    b".#######.       ",
+    b".########.      ",
+    b".#####.....     ",
+    b".##.##.         ",
+    b".#. .##.        ",
+    b"..  .##.        ",
+    b".    .##.       ",
+    b"      ...       ",
+];
+
+impl Shape {
+    /// The arrow, as the two masks: the screen is kept wherever the
+    /// arrow is not, and flipped to white where the arrow is white.
+    const fn arrow() -> Shape {
+        let mut masks = [0; 32];
+        let mut row = 0;
+        while row < 16 {
+            let mut dot = 0;
+            while dot < 16 {
+                let bit = 0x8000 >> dot;
+                match ARROW[row][dot] {
+                    b' ' => masks[row] |= bit,
+                    b'#' => masks[16 + row] |= bit,
+                    _ => {}
+                }
+                dot += 1;
+            }
+            row += 1;
+        }
+        Shape {
+            masks,
+            hot_spot: (0, 0),
+        }
+    }
+}
+
+/// A cursor the driver has drawn, and what it takes to undo it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Drawn {
+    /// One character of a text mode: which column and row, where in
+    /// memory its word is, what the word was and what it was made.
+    Text {
+        at: (i32, i32),
+        address: u32,
+        under: u16,
+        drew: u16,
+    },
+    /// A square of dots whose top left dot is at `at`: the color
+    /// each dot had and the color it was given, row by row.
+    Dots {
+        at: (i32, i32),
+        under: Vec<u8>,
+        drew: Vec<u8>,
+    },
+}
+
+impl Drawn {
+    fn at(&self) -> (i32, i32) {
+        match self {
+            Drawn::Text { at, .. } | Drawn::Dots { at, .. } => *at,
+        }
+    }
 }
 
 /// The mouse driver's state.
@@ -196,6 +318,10 @@ pub(crate) struct Mouse {
     /// What has happened that the routine has not been called about
     /// yet.
     happened: u16,
+    /// The cursor as it is in video memory now, if it is there.
+    drawn: Option<Drawn>,
+    /// Whether the cursor's shape has changed since it was drawn.
+    reshaped: bool,
 }
 
 impl Mouse {
@@ -216,10 +342,12 @@ impl Mouse {
             hidden: -1,
             hardware_text_cursor: false,
             text_cursor: (TEXT_SCREEN_MASK, TEXT_CURSOR_MASK),
-            graphics_cursor: Shape::default(),
+            graphics_cursor: Shape::arrow(),
             call_mask: 0,
             routine: (0, 0),
             happened: 0,
+            drawn: None,
+            reshaped: false,
         };
         mouse.fit_screen();
         mouse
@@ -314,6 +442,129 @@ impl Mouse {
         cpu.regs.set16(Reg16::SP, top);
         cpu.regs.set_seg(SegReg::CS, self.routine.0);
         cpu.ip = self.routine.1;
+    }
+
+    /// Brings the cursor in video memory up to date: takes it away
+    /// if it is hidden or in the wrong place or the wrong shape, and
+    /// draws it if it is to be seen and is not there.
+    pub fn draw_cursor(&mut self, mem: &mut Memory) {
+        self.watch_mode(mem);
+        let shown = self.hidden == 0;
+        let picture = dots::picture(mem);
+        let (cells_x, cells_y) = cells(mem);
+        let (column, row) = (self.x / cells_x, self.y / cells_y);
+        let at = match picture {
+            Some(_) => (
+                column - i32::from(self.graphics_cursor.hot_spot.0),
+                row - i32::from(self.graphics_cursor.hot_spot.1),
+            ),
+            None => (column, row),
+        };
+        match &self.drawn {
+            Some(drawn) if shown && !self.reshaped && drawn.at() == at => return,
+            None if !shown => return,
+            _ => {}
+        }
+
+        self.erase(mem);
+        self.reshaped = false;
+        if !shown {
+            return;
+        }
+        self.drawn = match picture {
+            Some(picture) => Some(self.draw_shape(mem, picture, at)),
+            None => self.draw_character(mem, at),
+        };
+    }
+
+    /// Draws the text cursor over the character at a column and row.
+    /// The adapter's own cursor is not drawn here, and a place that
+    /// is off the screen has nothing to draw on.
+    fn draw_character(&self, mem: &mut Memory, at: (i32, i32)) -> Option<Drawn> {
+        let columns = i32::from(mem.read_u16(VIDEO_COLUMNS));
+        if self.hardware_text_cursor || at.0 >= columns {
+            return None;
+        }
+        let text = if mem.read_u8(VIDEO_MODE) == 0x07 {
+            MONOCHROME_TEXT
+        } else {
+            COLOR_TEXT
+        };
+        let page = u32::from(mem.read_u16(VIDEO_PAGE_START));
+        let address = text + page + (at.1 * columns + at.0) as u32 * 2;
+        let under = mem.read_u16(address);
+        let drew = under & self.text_cursor.0 ^ self.text_cursor.1;
+        mem.write_u16(address, drew);
+        Some(Drawn::Text {
+            at,
+            address,
+            under,
+            drew,
+        })
+    }
+
+    /// Draws the graphics cursor with its top left dot at `at`. Dots
+    /// of it that are off the picture are left out.
+    fn draw_shape(&self, mem: &mut Memory, picture: Picture, at: (i32, i32)) -> Drawn {
+        let white = match picture.depth() {
+            8 => 0x0F,
+            depth => (1 << depth) - 1,
+        };
+        let masks = &self.graphics_cursor.masks;
+        let mut under = Vec::with_capacity(256);
+        let mut drew = Vec::with_capacity(256);
+        for (dot, x, y) in square(picture, at) {
+            let (Some(x), Some(y)) = (x, y) else {
+                under.push(0);
+                drew.push(0);
+                continue;
+            };
+            let (row, bit) = (dot / 16, 0x8000 >> (dot % 16));
+            let old = picture.read(mem, x, y);
+            let kept = if masks[row] & bit != 0 { old } else { 0 };
+            let new = if masks[16 + row] & bit != 0 {
+                kept ^ white
+            } else {
+                kept
+            };
+            if new != old {
+                picture.write(mem, x, y, new);
+            }
+            under.push(old);
+            drew.push(new);
+        }
+        Drawn::Dots { at, under, drew }
+    }
+
+    /// Takes the cursor out of video memory, putting back what was
+    /// under it wherever what the driver drew is still there.
+    fn erase(&mut self, mem: &mut Memory) {
+        match self.drawn.take() {
+            Some(Drawn::Text {
+                address,
+                under,
+                drew,
+                ..
+            }) => {
+                if mem.read_u16(address) == drew {
+                    mem.write_u16(address, under);
+                }
+            }
+            Some(Drawn::Dots { at, under, drew }) => {
+                let Some(picture) = dots::picture(mem) else {
+                    return;
+                };
+                for (dot, x, y) in square(picture, at) {
+                    let (Some(x), Some(y)) = (x, y) else {
+                        continue;
+                    };
+                    if drew[dot] != under[dot] && picture.read(mem, x, y) == drew[dot] {
+                        picture.write(mem, x, y, under[dot]);
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     /// Notes that something happened, if a program's routine is to
@@ -440,15 +691,19 @@ impl Mouse {
             // two masks at ES:DX.
             0x09 => {
                 let masks = physical_address(es, dx);
+                // Only the low byte of each part of the hot spot
+                // counts, as the list notes of Microsoft's driver.
                 self.graphics_cursor = Shape {
                     masks: std::array::from_fn(|row| mem.read_u16(masks + row as u32 * 2)),
-                    hot_spot: (bx as i16, cx as i16),
+                    hot_spot: (i16::from(bx as u8 as i8), i16::from(cx as u8 as i8)),
                 };
+                self.reshaped = true;
             }
             // The cursor for text modes.
             0x0A => {
                 self.hardware_text_cursor = bx != 0;
                 self.text_cursor = (cx, dx);
+                self.reshaped = true;
             }
             // How far the mouse has moved since this was last asked.
             0x0B => {
@@ -498,6 +753,9 @@ impl Mouse {
             mode: self.mode,
             // A reset does not let go of a button that is held.
             buttons: self.buttons,
+            // The cursor is still on the screen until it is next
+            // brought up to date, which takes it away.
+            drawn: self.drawn.take(),
             ..Mouse::new()
         };
         self.fit_screen();
@@ -511,6 +769,8 @@ impl Mouse {
         if mode != self.mode {
             self.mode = mode;
             self.hidden = -1;
+            // Setting a mode clears the screen, cursor and all.
+            self.drawn = None;
             self.fit_screen();
         }
     }
@@ -533,6 +793,24 @@ impl Mouse {
         self.x = self.x.clamp(self.range_x.0, self.range_x.1);
         self.y = self.y.clamp(self.range_y.0, self.range_y.1);
     }
+}
+
+/// The dots of a square the size of the cursor's shape whose top left
+/// dot is at `at`, row by row: each one's number, and where it is
+/// across and down, or nothing if that is off the picture.
+fn square(
+    picture: Picture,
+    at: (i32, i32),
+) -> impl Iterator<Item = (usize, Option<u16>, Option<u16>)> {
+    let (width, height) = picture.size();
+    (0..SHAPE_SIZE * SHAPE_SIZE).map(move |dot| {
+        let (x, y) = (at.0 + dot % SHAPE_SIZE, at.1 + dot / SHAPE_SIZE);
+        (
+            dot as usize,
+            (0..width).contains(&x).then_some(x as u16),
+            (0..height).contains(&y).then_some(y as u16),
+        )
+    })
 }
 
 /// How many dots of the driver's screen one dot or character of the
@@ -753,6 +1031,280 @@ mod tests {
         interrupt(&mut mouse, &mut cpu, &mut mem);
         assert_eq!(cpu.regs.get16(Reg16::AX), LEFT_RELEASED);
         assert_eq!((cpu.regs.seg(SegReg::CS), cpu.ip), (0x4000, 0x0555));
+    }
+
+    // --- The cursor -------------------------------------------------
+
+    /// Calls the driver and then brings the cursor up to date, as
+    /// the emulator does.
+    fn act(mouse: &mut Mouse, cpu: &mut Cpu, mem: &mut Memory, registers: [u16; 4]) {
+        call(mouse, cpu, mem, registers);
+        mouse.draw_cursor(mem);
+    }
+
+    fn moved(mouse: &mut Mouse, mem: &mut Memory, dx: i16, dy: i16) {
+        mouse.motion(mem, dx, dy);
+        mouse.draw_cursor(mem);
+    }
+
+    /// The word of video memory for a column and row of text.
+    fn cell(mem: &Memory, column: u32, row: u32) -> u16 {
+        let columns = u32::from(mem.read_u16(VIDEO_COLUMNS));
+        mem.read_u16(COLOR_TEXT + (row * columns + column) * 2)
+    }
+
+    /// A text screen full of gray-on-black letter As, with the
+    /// driver reset.
+    fn page_of_text() -> (Mouse, Cpu, Memory) {
+        let (mouse, cpu, mut mem) = text();
+        for place in 0..2000 {
+            mem.write_u16(COLOR_TEXT + place * 2, 0x0741);
+        }
+        (mouse, cpu, mem)
+    }
+
+    #[test]
+    fn nothing_is_drawn_until_the_cursor_is_shown() {
+        let (mut mouse, _, mut mem) = page_of_text();
+        moved(&mut mouse, &mut mem, 8, 0);
+        assert!((0..2000).all(|place| mem.read_u16(COLOR_TEXT + place * 2) == 0x0741));
+    }
+
+    #[test]
+    fn the_text_cursor_flips_the_colors_of_the_character_it_is_on() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // The middle of the screen is column 40 of row 12.
+        assert_eq!(cell(&mem, 40, 12), 0x7041);
+        assert_eq!(cell(&mem, 39, 12), 0x0741);
+        assert_eq!(cell(&mem, 41, 12), 0x0741);
+
+        act(&mut mouse, &mut cpu, &mut mem, [2, 0, 0, 0]);
+        assert_eq!(cell(&mem, 40, 12), 0x0741);
+    }
+
+    #[test]
+    fn a_cursor_hidden_twice_takes_two_shows_to_come_back() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        act(&mut mouse, &mut cpu, &mut mem, [2, 0, 0, 0]);
+        act(&mut mouse, &mut cpu, &mut mem, [2, 0, 0, 0]);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        assert_eq!(cell(&mem, 40, 12), 0x0741);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        assert_eq!(cell(&mem, 40, 12), 0x7041);
+    }
+
+    #[test]
+    fn the_text_cursor_follows_the_mouse_and_cleans_up_behind_it() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // Less than a character's worth of movement changes nothing.
+        moved(&mut mouse, &mut mem, 3, 0);
+        assert_eq!(cell(&mem, 40, 12), 0x7041);
+        // Sixteen dots right and sixteen down: two columns, two rows.
+        moved(&mut mouse, &mut mem, 13, 32);
+        assert_eq!(cell(&mem, 40, 12), 0x0741);
+        assert_eq!(cell(&mem, 42, 14), 0x7041);
+        // And put somewhere outright.
+        act(&mut mouse, &mut cpu, &mut mem, [4, 0, 0, 0]);
+        assert_eq!(cell(&mem, 42, 14), 0x0741);
+        assert_eq!(cell(&mem, 0, 0), 0x7041);
+    }
+
+    #[test]
+    fn the_text_cursor_finds_its_place_in_forty_columns() {
+        let (mut mouse, mut cpu, mut mem) = set_up(0x01, 40);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // 320 across is column 20 when a column is sixteen wide.
+        assert_eq!(cell(&mem, 20, 12), 0x7700);
+    }
+
+    #[test]
+    fn the_text_cursor_is_drawn_on_the_page_being_shown() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        mem.write_u16(VIDEO_PAGE_START, 0x1000);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        assert_eq!(cell(&mem, 40, 12), 0x0741);
+        assert_eq!(
+            mem.read_u16(COLOR_TEXT + 0x1000 + (12 * 80 + 40) * 2),
+            0x7700
+        );
+    }
+
+    #[test]
+    fn a_program_chooses_the_masks_of_the_text_cursor() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // Keep nothing, and put a white-on-red diamond there. The
+        // cursor is showing, so it changes at once.
+        act(&mut mouse, &mut cpu, &mut mem, [0x0A, 0, 0x0000, 0x4F04]);
+        assert_eq!(cell(&mem, 40, 12), 0x4F04);
+        act(&mut mouse, &mut cpu, &mut mem, [2, 0, 0, 0]);
+        assert_eq!(cell(&mem, 40, 12), 0x0741);
+    }
+
+    #[test]
+    fn the_adapters_own_cursor_is_not_drawn_in_video_memory() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        act(&mut mouse, &mut cpu, &mut mem, [0x0A, 1, 6, 7]);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        assert_eq!(cell(&mem, 40, 12), 0x0741);
+    }
+
+    #[test]
+    fn what_a_program_wrote_over_the_cursor_is_left_alone() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        mem.write_u16(COLOR_TEXT + (12 * 80 + 40) * 2, 0x1E42);
+        moved(&mut mouse, &mut mem, 8, 0);
+        assert_eq!(cell(&mem, 40, 12), 0x1E42);
+        assert_eq!(cell(&mem, 41, 12), 0x7041);
+    }
+
+    #[test]
+    fn a_reset_takes_the_cursor_off_the_screen() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        act(&mut mouse, &mut cpu, &mut mem, [0, 0, 0, 0]);
+        assert_eq!(cell(&mem, 40, 12), 0x0741);
+    }
+
+    #[test]
+    fn a_new_video_mode_has_no_cursor_to_clean_up() {
+        let (mut mouse, mut cpu, mut mem) = page_of_text();
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // Setting a mode clears the screen. What the driver saved
+        // must not come back onto the new one.
+        mem.write_u8(VIDEO_MODE, 0x01);
+        mem.write_u16(VIDEO_COLUMNS, 40);
+        for place in 0..2000 {
+            mem.write_u16(COLOR_TEXT + place * 2, 0x0720);
+        }
+        moved(&mut mouse, &mut mem, 1, 0);
+        assert!((0..2000).all(|place| mem.read_u16(COLOR_TEXT + place * 2) == 0x0720));
+    }
+
+    /// A machine in a graphics mode, its picture filled with color
+    /// 5 where the cursor will go, and the driver reset.
+    fn page_of_dots(mode: u8) -> (Mouse, Cpu, Memory, Picture) {
+        let mut mem = Memory::new();
+        let mut ports = crate::io::Ports::new();
+        crate::bios::install(&mut mem);
+        crate::bios::console::set_mode(&mut mem, &mut ports, mode);
+        let picture = dots::picture(&mem).unwrap();
+        let (width, height) = picture.size();
+        for y in 0..height as u16 {
+            for x in 0..width as u16 {
+                picture.write(&mut mem, x, y, 5);
+            }
+        }
+        let mut mouse = Mouse::new();
+        let mut cpu = Cpu::new(CpuModel::Intel8088);
+        call(&mut mouse, &mut cpu, &mem, [0, 0, 0, 0]);
+        (mouse, cpu, mem, picture)
+    }
+
+    /// The colors of the dots from `x` on in a row.
+    fn dots_at<const N: usize>(mem: &Memory, picture: Picture, x: u16, y: u16) -> [u8; N] {
+        std::array::from_fn(|dot| picture.read(mem, x + dot as u16, y))
+    }
+
+    #[test]
+    fn the_arrow_is_white_with_a_black_edge_and_points_with_its_tip() {
+        let arrow = Shape::arrow();
+        assert_eq!(arrow.hot_spot, (0, 0));
+        // The top row is one black dot, the third is black, white,
+        // black, and the rest of each shows the screen.
+        assert_eq!(arrow.masks[0], 0x7FFF);
+        assert_eq!(arrow.masks[16], 0x0000);
+        assert_eq!(arrow.masks[2], 0x1FFF);
+        assert_eq!(arrow.masks[18], 0x4000);
+    }
+
+    #[test]
+    fn the_arrow_is_drawn_in_256_colors_and_taken_away_again() {
+        let (mut mouse, mut cpu, mut mem, picture) = page_of_dots(0x13);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // The middle of the driver's screen, 320 and 100, is dot 160
+        // of line 100. The tip is there.
+        assert_eq!(dots_at(&mem, picture, 159, 100), [5, 0, 5, 5]);
+        assert_eq!(dots_at(&mem, picture, 159, 103), [5, 0, 15, 15, 0, 5]);
+
+        act(&mut mouse, &mut cpu, &mut mem, [2, 0, 0, 0]);
+        let (width, height) = picture.size();
+        assert!(
+            (0..height as u16).all(|y| (0..width as u16).all(|x| picture.read(&mem, x, y) == 5))
+        );
+    }
+
+    #[test]
+    fn the_arrow_is_drawn_in_sixteen_colors() {
+        let (mut mouse, mut cpu, mut mem, picture) = page_of_dots(0x12);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // 640 by 480: the middle is dot 320 of line 240.
+        assert_eq!(dots_at(&mem, picture, 319, 243), [5, 0, 15, 15, 0, 5]);
+        moved(&mut mouse, &mut mem, 8, 0);
+        assert_eq!(dots_at(&mem, picture, 319, 243), [5; 6]);
+        assert_eq!(dots_at(&mem, picture, 327, 243), [5, 0, 15, 15, 0, 5]);
+    }
+
+    #[test]
+    fn the_arrow_is_drawn_in_four_colors() {
+        let (mut mouse, mut cpu, mut mem, picture) = page_of_dots(0x04);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // Color 5 is color 1 where a dot has two bits, and white is
+        // color 3.
+        assert_eq!(dots_at(&mem, picture, 159, 103), [1, 0, 3, 3, 0, 1]);
+    }
+
+    #[test]
+    fn a_program_chooses_the_shape_and_where_it_points() {
+        let (mut mouse, mut cpu, mut mem, picture) = page_of_dots(0x13);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // Keep everything and flip all of it: a square that turns
+        // color 5 into color 10, around the dot the mouse is on.
+        for word in 0..32 {
+            mem.write_u16(0x20000 + word * 2, 0xFFFF);
+        }
+        cpu.regs.set_seg(SegReg::ES, 0x2000);
+        act(&mut mouse, &mut cpu, &mut mem, [9, 8, 8, 0]);
+        assert_eq!(dots_at(&mem, picture, 151, 100), [5, 10, 10]);
+        assert_eq!(dots_at(&mem, picture, 166, 100), [10, 10, 5]);
+        assert_eq!(dots_at(&mem, picture, 160, 91), [5]);
+        assert_eq!(dots_at(&mem, picture, 160, 92), [10]);
+        assert_eq!(dots_at(&mem, picture, 160, 107), [10]);
+        assert_eq!(dots_at(&mem, picture, 160, 108), [5]);
+    }
+
+    #[test]
+    fn a_shape_that_hangs_off_the_picture_is_cut_at_the_edge() {
+        let (mut mouse, mut cpu, mut mem, picture) = page_of_dots(0x13);
+        for word in 0..32 {
+            mem.write_u16(0x20000 + word * 2, 0xFFFF);
+        }
+        cpu.regs.set_seg(SegReg::ES, 0x2000);
+        act(&mut mouse, &mut cpu, &mut mem, [9, 8, 8, 0]);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        // Top left, then bottom right.
+        act(&mut mouse, &mut cpu, &mut mem, [4, 0, 0, 0]);
+        assert_eq!(dots_at(&mem, picture, 0, 0), [10; 8]);
+        assert_eq!(dots_at(&mem, picture, 8, 0), [5]);
+        assert_eq!(dots_at(&mem, picture, 0, 8), [5]);
+        act(&mut mouse, &mut cpu, &mut mem, [4, 0, 639, 199]);
+        assert_eq!(dots_at(&mem, picture, 0, 0), [5; 8]);
+        assert_eq!(dots_at(&mem, picture, 310, 199), [5, 10, 10]);
+        assert_eq!(dots_at(&mem, picture, 319, 190), [5]);
+        assert_eq!(dots_at(&mem, picture, 319, 191), [10]);
+    }
+
+    #[test]
+    fn dots_a_program_drew_over_the_arrow_are_left_alone() {
+        let (mut mouse, mut cpu, mut mem, picture) = page_of_dots(0x13);
+        act(&mut mouse, &mut cpu, &mut mem, [1, 0, 0, 0]);
+        picture.write(&mut mem, 161, 103, 9);
+        act(&mut mouse, &mut cpu, &mut mem, [2, 0, 0, 0]);
+        assert_eq!(dots_at(&mem, picture, 159, 103), [5, 5, 9, 5, 5, 5]);
     }
 
     #[test]

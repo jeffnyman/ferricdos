@@ -222,6 +222,51 @@ pub(crate) mod console {
 /// A real DOS reads and sets the BIOS's count of ticks through
 /// interrupt 1Ah. As with the console, DOS here calls the code behind
 /// that interrupt directly.
+/// The dots of the picture in a graphics mode, for the mouse driver
+/// to draw its cursor with.
+///
+/// A real driver works the adapter's registers itself to reach video
+/// memory. This one is Rust code beside the BIOS, which already knows
+/// where every mode keeps its dots, so it borrows that. As with the
+/// BIOS's own drawing, the adapter's registers are left alone.
+pub(crate) mod dots {
+    use super::{data_area, graphics};
+    use crate::memory::Memory;
+
+    /// The page of the picture that is being shown.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Picture(graphics::Screen);
+
+    /// The picture, or nothing in a text mode.
+    pub(crate) fn picture(mem: &Memory) -> Option<Picture> {
+        let page = mem.read_u8(data_area::address(data_area::ACTIVE_PAGE));
+        graphics::Screen::of(mem, page).map(Picture)
+    }
+
+    impl Picture {
+        /// How many dots there are across and down.
+        pub(crate) fn size(&self) -> (i32, i32) {
+            let (width, height) = self.0.size();
+            (width as i32, height as i32)
+        }
+
+        /// How many bits of video memory make up one dot.
+        pub(crate) fn depth(&self) -> u8 {
+            self.0.depth()
+        }
+
+        /// The color of a dot.
+        pub(crate) fn read(&self, mem: &Memory, x: u16, y: u16) -> u8 {
+            self.0.read_dot(mem, x, y)
+        }
+
+        /// Sets the color of a dot.
+        pub(crate) fn write(&self, mem: &mut Memory, x: u16, y: u16, color: u8) {
+            self.0.write_dot(mem, x, y, color);
+        }
+    }
+}
+
 pub(crate) mod clock {
     use super::timer;
     use crate::memory::Memory;
