@@ -33,6 +33,12 @@ impl Cpu {
     pub(super) fn decimal_adjust_after_subtract(&mut self) {
         let (low, high) = self.decimal_corrections();
         let al = self.regs.get8(Reg8::AL);
+        // On the 80286, taking 6 from a low digit that has less than
+        // 6 borrows from beyond AL, and that sets the carry flag too,
+        // as Intel's description of the instruction has it.
+        if self.has_exceptions() && low != 0 && al < 6 {
+            self.flags.insert(Flags::CF);
+        }
         let result = self.adjust_al(AluOp::Sub, al, low | high);
         self.regs.set8(Reg8::AL, result);
     }
@@ -49,7 +55,12 @@ impl Cpu {
         let low = al & 0x0F > 9 || half_carry;
         // Intel gives 99h as the most the high digit test lets through.
         // On the 8088 it is 9Fh when the auxiliary carry flag came in set.
-        let limit = if half_carry { 0x9F } else { 0x99 };
+        // The 80286 does as Intel says.
+        let limit = if half_carry && !self.has_exceptions() {
+            0x9F
+        } else {
+            0x99
+        };
         let high = al > limit || self.flags.contains(Flags::CF);
         self.flags.set(Flags::AF, low);
         self.flags.set(Flags::CF, high);
@@ -92,9 +103,15 @@ impl Cpu {
         let correction = if adjust { 6 } else { 0 };
         let result = self.adjust_al(op, al, correction);
         if adjust {
+            // The 8088 corrects AL and AH apart. The 80286 corrects
+            // AX as one number, so a carry or borrow out of AL
+            // reaches AH as well. Its recorded tests show this.
+            let carried = u8::from(self.has_exceptions());
             let ah = match op {
-                AluOp::Add => ah.wrapping_add(1),
-                _ => ah.wrapping_sub(1),
+                AluOp::Add => ah
+                    .wrapping_add(1)
+                    .wrapping_add(carried & u8::from(al > 0xF9)),
+                _ => ah.wrapping_sub(1).wrapping_sub(carried & u8::from(al < 6)),
             };
             self.regs.set8(Reg8::AH, ah);
         }

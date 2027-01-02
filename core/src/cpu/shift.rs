@@ -74,7 +74,7 @@ impl Cpu {
     pub(super) fn shift(&mut self, op: ShiftOp, width: Width, value: u16, count: u8) -> u16 {
         let count = match self.model {
             CpuModel::Intel8088 => count,
-            CpuModel::Intel80186 => count & 0x1F,
+            CpuModel::Intel80186 | CpuModel::Intel80286 => count & 0x1F,
         };
 
         let mut value = u32::from(value) & width.mask();

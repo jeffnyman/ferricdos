@@ -101,7 +101,9 @@ impl Cpu {
     /// zero or the quotient does not fit in the low half. For a signed
     /// division the quotient has to fit with room for its sign, and the
     /// 8088 also refuses the most negative value: a byte quotient runs
-    /// from -127 to 127.
+    /// from -127 to 127. The 80286 allows it, and goes about signed
+    /// division differently enough to have [its own
+    /// routine](Cpu::divide_signed_80286).
     ///
     /// `negate_quotient` flips the sign of a signed quotient, which is
     /// what a repeat prefix in front of `IDIV` does on the 8088.
@@ -120,6 +122,10 @@ impl Cpu {
         signed: bool,
         negate_quotient: bool,
     ) -> Result<(), DivideError> {
+        if signed && self.has_exceptions() {
+            return self.divide_signed_80286(width, value);
+        }
+
         let bits = width.bits();
         let radix = u64::from(width.mask()) + 1;
         let sign = u64::from(width.sign_bit());
@@ -143,6 +149,9 @@ impl Cpu {
         let mut remainder = dividend >> bits;
         let mut compared = remainder;
         if remainder >= divisor {
+            if self.has_exceptions() {
+                compared = Self::abandoned_80286(width, dividend, divisor);
+            }
             self.alu(AluOp::Sub, width, compared as u16, divisor as u16);
             return Err(DivideError);
         }
@@ -182,6 +191,88 @@ impl Cpu {
 
         self.set_halves(width, quotient as u16, remainder as u16);
         Ok(())
+    }
+
+    /// What the 80286 last compared with the divisor in an unsigned
+    /// division it then gave up on. The flags it leaves, and pushes
+    /// for the divide error's routine, are those of that comparison.
+    ///
+    /// The 80286 does not stop as soon as it could know the quotient
+    /// will not fit. It runs the division through, less the last
+    /// step: for each bit of the low half but the lowest, it takes the
+    /// divisor from the running remainder if it can and shifts the
+    /// bit in, keeping one bit more than the width. This is from the
+    /// notes on division that come with the SingleStepTests 80286
+    /// suite, which were worked out from the chip. The `AAM` tests in
+    /// that suite bear it out: dividing by zero leaves the flags
+    /// describing AL shifted right by one.
+    fn abandoned_80286(width: Width, dividend: u64, divisor: u64) -> u64 {
+        let bits = width.bits();
+        let radix = u64::from(width.mask()) + 1;
+        let mut remainder = dividend >> bits;
+        for bit in (1..bits).rev() {
+            if remainder >= divisor {
+                remainder -= divisor;
+            }
+            remainder = (remainder << 1 | (dividend >> bit) & 1) % (radix * 2);
+        }
+        remainder % radix
+    }
+
+    /// Divides the double-width accumulator by a signed value as the
+    /// 80286 does.
+    ///
+    /// Two things set it apart from the 8088. The most negative
+    /// quotient, -128 or -32768, is allowed. And there is a flaw: some
+    /// divisions whose quotient is far too large to fit do not raise
+    /// the divide error, and instead leave the most negative quotient
+    /// and a remainder that belongs to no real division. It happens
+    /// when the operands' signs differ and the size of the dividend
+    /// is 4000h (for bytes) plus 128 times the size of the divisor,
+    /// plus something less than the divisor. A negative dividend
+    /// needs that last part to be at least 1.
+    ///
+    /// Both are from the notes on division that come with the
+    /// SingleStepTests 80286 suite, where four recorded byte
+    /// divisions show the flaw. The word case is those notes'
+    /// prediction, not something recorded.
+    ///
+    /// The flags are another matter. Intel calls them undefined, the
+    /// suite does not compare them, and this leaves them alone.
+    fn divide_signed_80286(&mut self, width: Width, value: u16) -> Result<(), DivideError> {
+        let (dividend, divisor, limit) = match width {
+            Width::Byte => (
+                i64::from(self.double(width) as u16 as i16),
+                i64::from(value as u8 as i8),
+                1i64 << 7,
+            ),
+            Width::Word => (
+                i64::from(self.double(width) as i32),
+                i64::from(value as i16),
+                1i64 << 15,
+            ),
+        };
+        if divisor == 0 {
+            return Err(DivideError);
+        }
+
+        // Rust's division rounds toward zero, as the processor's does.
+        let quotient = dividend / divisor;
+        if (-limit..limit).contains(&quotient) {
+            let remainder = dividend - quotient * divisor;
+            self.set_halves(width, quotient as u16, remainder as u16);
+            return Ok(());
+        }
+
+        let size = divisor.abs();
+        let left_over = dividend.abs() - (limit * limit + limit * size);
+        let least = i64::from(dividend < 0);
+        if (dividend < 0) != (divisor < 0) && (least..size).contains(&left_over) {
+            let remainder = if dividend < 0 { -left_over } else { left_over };
+            self.set_halves(width, (-limit) as u16, remainder as u16);
+            return Ok(());
+        }
+        Err(DivideError)
     }
 
     /// The double-width operand of a division: AX for bytes, or DX and AX

@@ -131,7 +131,12 @@ impl Emulator {
     /// Builds a machine as [`new`](Self::new) does, with the drives and
     /// the clock in `host`.
     pub fn with_host(config: Config, host: Host) -> Self {
-        let mut mem = Memory::new();
+        // The 80286 has the address lines for sixteen megabytes. The
+        // older processors have them for one.
+        let mut mem = match config.cpu_model {
+            CpuModel::Intel8088 | CpuModel::Intel80186 => Memory::new(),
+            CpuModel::Intel80286 => Memory::with_megabytes(16),
+        };
         if config.firmware != Firmware::None {
             bios::install(&mut mem);
         }

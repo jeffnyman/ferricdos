@@ -10,6 +10,13 @@
 //! `INS` fills memory from the port named in DX and `OUTS` sends memory to
 //! it. This follows the descriptions of the string instructions and the
 //! repeat prefixes in Intel's iAPX 86/88, 186/188 User's Manual.
+//!
+//! On the 80286 a word at offset `FFFF` cannot be read or written, and
+//! a string instruction that comes to one raises an exception. By then
+//! the processor has done part of the step, and it leaves that part
+//! done. Intel's manual does not go into it. What is here was read off
+//! the tests recorded from a real 80286, and is set out at
+//! [`Cpu::string_fault`].
 
 use super::alu::AluOp;
 use super::modrm::Width;
@@ -102,7 +109,9 @@ impl Cpu {
         repeat: Option<Repeat>,
     ) -> StringOutcome {
         let Some(repeat) = repeat else {
-            self.string_once(mem, io, op, width, source_segment);
+            if self.string_fault(io, op, width).is_none() {
+                self.string_once(mem, io, op, width, source_segment);
+            }
             return StringOutcome::Finished;
         };
 
@@ -112,6 +121,16 @@ impl Cpu {
                 return StringOutcome::Finished;
             }
 
+            if let Some(counted) = self.string_fault(io, op, width) {
+                // The count goes down for as many steps as the
+                // processor had counted before it gave up. With one
+                // step left and two counted, it goes past zero and
+                // comes around to FFFF.
+                let count = count.wrapping_sub(counted);
+                self.regs.set16(Reg16::CX, count);
+                self.settle();
+                return StringOutcome::Finished;
+            }
             self.string_once(mem, io, op, width, source_segment);
             // Counting down does not affect the flags, so a comparison's
             // result survives it.
@@ -130,6 +149,79 @@ impl Cpu {
             if self.interrupt_is_waiting(io) {
                 return StringOutcome::Interrupted;
             }
+        }
+    }
+
+    /// Deals with a step that the 80286 cannot finish because a word
+    /// it needs is at offset `FFFF`. If this is such a step, the
+    /// exception is noted, the registers are left as the processor
+    /// leaves them, and the answer is how many steps a repeat has
+    /// counted off by then.
+    ///
+    /// The processor moves an index register on as it uses it,
+    /// whether or not the word there could be reached, and then
+    /// stops. So a step that fails on its first word has moved one
+    /// register, and one that fails on its second has moved both:
+    ///
+    /// - `MOVS` reads the source first. Failing there, only SI moves.
+    ///   Failing at the destination, both do.
+    /// - `CMPS` reads the destination first. Failing there, only DI
+    ///   moves. Failing at the source, both do.
+    /// - The rest use one register, and it moves.
+    ///
+    /// Nothing is copied, the accumulator and the flags are not
+    /// touched, and nothing goes out to a port.
+    ///
+    /// A repeat counts the failed step as done, with two oddities. A
+    /// `CMPS` that fails on its first word has not counted it yet. And
+    /// a step that fails on a write, in `MOVS`, `STOS` or `INS`, is
+    /// found out late, after the processor has counted the step that
+    /// would have come next as well.
+    fn string_fault(&mut self, io: &mut impl IoBus, op: StringOp, width: Width) -> Option<u16> {
+        if !self.has_exceptions() || width != Width::Word {
+            return None;
+        }
+        let at_end = |register| self.regs.get16(register) == 0xFFFF;
+        let (source, destination) = (at_end(Reg16::SI), at_end(Reg16::DI));
+
+        // Which registers move, and how many steps have been counted.
+        let (moves_si, moves_di, counted) = match op {
+            StringOp::Movs if source => (true, false, 1),
+            StringOp::Movs if destination => (true, true, 2),
+            StringOp::Cmps if destination => (false, true, 0),
+            StringOp::Cmps if source => (true, true, 1),
+            StringOp::Lods | StringOp::Outs if source => (true, false, 1),
+            StringOp::Scas if destination => (false, true, 1),
+            StringOp::Stos | StringOp::Ins if destination => (false, true, 2),
+            _ => return None,
+        };
+
+        // The port is read before the write that fails.
+        if op == StringOp::Ins {
+            io.read_u16(self.regs.get16(Reg16::DX));
+        }
+        let step = self.string_step(width);
+        if moves_si {
+            let si = self.regs.get16(Reg16::SI);
+            self.regs.set16(Reg16::SI, si.wrapping_add(step));
+        }
+        if moves_di {
+            let di = self.regs.get16(Reg16::DI);
+            self.regs.set16(Reg16::DI, di.wrapping_add(step));
+        }
+        self.settle();
+        self.fault(super::interrupt::GENERAL_PROTECTION);
+        Some(counted)
+    }
+
+    /// How far a step moves an index register: the size of an
+    /// element, in the direction the direction flag says.
+    fn string_step(&self, width: Width) -> u16 {
+        let size = (width.bits() / 8) as u16;
+        if self.flags.contains(Flags::DF) {
+            size.wrapping_neg()
+        } else {
+            size
         }
     }
 
@@ -194,14 +286,7 @@ impl Cpu {
             }
         };
 
-        // Move on by the size of an element, in the direction the
-        // direction flag says.
-        let size = (width.bits() / 8) as u16;
-        let step = if self.flags.contains(Flags::DF) {
-            size.wrapping_neg()
-        } else {
-            size
-        };
+        let step = self.string_step(width);
         if uses_si {
             self.regs.set16(Reg16::SI, si.wrapping_add(step));
         }
