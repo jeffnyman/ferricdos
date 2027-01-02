@@ -4,6 +4,7 @@
 //! main loop of its own. A frontend drives it one step at a time and reads
 //! back the video and audio it produces.
 
+pub mod a20;
 pub mod cpu;
 pub mod host;
 pub mod io;

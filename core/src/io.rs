@@ -7,8 +7,12 @@
 //! of the I/O space in Intel's iAPX 86/88, 186/188 User's Manual.
 //!
 //! Where each device sits among the ports follows the I/O address map in
-//! IBM's Technical Reference for the Personal Computer.
+//! IBM's Technical Reference for the Personal Computer. The two ports
+//! that belong to a later machine, the PC AT's keyboard controller
+//! command port and the PS/2's system control port A, are where
+//! IBM's references for those machines put them.
 
+use crate::a20::Gate;
 use crate::keyboard::Keyboard;
 use crate::memory::Memory;
 use crate::pic::Pic;
@@ -86,6 +90,17 @@ const CYCLES_PER_TIMER_PULSE: u64 = 4;
 /// The first of the peripheral interface's four ports.
 const PPI_BASE: u16 = 0x0060;
 
+/// The port of the peripheral interface that reads the keyboard's
+/// byte. On a PC AT it is the keyboard controller's data port.
+const KEYBOARD_DATA: u16 = 0x0060;
+
+/// The PC AT's keyboard controller: commands when written, status
+/// when read.
+const KEYBOARD_CONTROLLER: u16 = 0x0064;
+
+/// The PS/2's system control port A.
+const SYSTEM_CONTROL_A: u16 = 0x0092;
+
 /// The video adapter's ports. It does not answer on all of them, and
 /// which it does answer on depends on how it has been set.
 const VGA_BASE: u16 = 0x03B0;
@@ -121,6 +136,9 @@ pub struct Ports {
     /// Not behind a port of its own either: it listens to the timer's
     /// third counter and to one bit of the peripheral interface.
     speaker: Speaker,
+    /// The gate on address line 20, on a machine whose processor has
+    /// such a line. See [`with_gate`](Self::with_gate).
+    gate: Option<Gate>,
     /// Cycles that have gone by without yet adding up to a timer pulse.
     spare_cycles: u64,
 }
@@ -138,6 +156,39 @@ impl Ports {
         Self {
             speaker: Speaker::new(sample_rate),
             ..Self::default()
+        }
+    }
+
+    /// Adds the gate on address line 20 that a PC AT has, and the
+    /// ports a program works it through: the keyboard controller's
+    /// at 60h and 64h, and port 92h. Without it those two ports are
+    /// unconnected, as they are on a PC XT.
+    ///
+    /// The rest of the machine stays a PC XT's. The keyboard still
+    /// comes in through the peripheral interface.
+    pub fn with_gate(mut self) -> Self {
+        self.gate = Some(Gate::new());
+        self
+    }
+
+    /// Whether the gate on address line 20 is open, or `None` on a
+    /// machine with no such gate.
+    ///
+    /// The gate is behind the ports and what it gates is in memory,
+    /// so the machine carries this across after every step.
+    pub(crate) fn line_20(&self) -> Option<bool> {
+        self.gate.as_ref().map(Gate::open)
+    }
+
+    /// Opens or closes the gate on address line 20, for the BIOS.
+    /// Returns whether there is a gate.
+    pub(crate) fn set_line_20(&mut self, open: bool) -> bool {
+        match &mut self.gate {
+            Some(gate) => {
+                gate.set_open(open);
+                true
+            }
+            None => false,
         }
     }
 
@@ -274,7 +325,19 @@ impl IoBus for Ports {
         match port {
             PIC_BASE..=0x0021 => self.pic.read((port - PIC_BASE) as u8),
             PIT_BASE..=0x0043 => self.pit.read((port - PIT_BASE) as u8),
+            KEYBOARD_CONTROLLER | SYSTEM_CONTROL_A => match &self.gate {
+                Some(gate) if port == KEYBOARD_CONTROLLER => gate.read_status(),
+                Some(gate) => gate.read_fast(),
+                None => UNCONNECTED,
+            },
             PPI_BASE..=0x0063 => {
+                // A byte the keyboard controller was asked for comes
+                // before anything from the keyboard.
+                if port == KEYBOARD_DATA
+                    && let Some(answer) = self.gate.as_mut().and_then(Gate::read_data)
+                {
+                    return answer;
+                }
                 let timer_output = self.pit.output(SPEAKER_COUNTER);
                 self.ppi.read((port - PPI_BASE) as u8, timer_output)
             }
@@ -287,7 +350,28 @@ impl IoBus for Ports {
         match port {
             PIC_BASE..=0x0021 => self.pic.write((port - PIC_BASE) as u8, value),
             PIT_BASE..=0x0043 => self.pit.write((port - PIT_BASE) as u8, value),
-            PPI_BASE..=0x0063 => self.write_ppi((port - PPI_BASE) as u8, value),
+            KEYBOARD_CONTROLLER => {
+                if let Some(gate) = &mut self.gate {
+                    gate.write_command(value);
+                }
+            }
+            SYSTEM_CONTROL_A => {
+                if let Some(gate) = &mut self.gate {
+                    gate.write_fast(value);
+                }
+            }
+            PPI_BASE..=0x0063 => {
+                // The keyboard controller gets the first look at a
+                // byte on its data port.
+                let taken = port == KEYBOARD_DATA
+                    && self
+                        .gate
+                        .as_mut()
+                        .is_some_and(|gate| gate.write_data(value));
+                if !taken {
+                    self.write_ppi((port - PPI_BASE) as u8, value);
+                }
+            }
             VGA_BASE..=VGA_LAST => self.vga.write(port, value),
             _ => {}
         }
@@ -356,6 +440,80 @@ mod tests {
         fn write_u8(&mut self, port: u16, value: u8) {
             self.writes.push((port, value));
         }
+    }
+
+    #[test]
+    fn a_machine_with_no_gate_has_nothing_on_its_ports() {
+        let mut ports = Ports::new();
+        assert_eq!(ports.line_20(), None);
+
+        ports.write_u8(0x0092, 0x02);
+        ports.write_u8(0x0064, 0xD1);
+        ports.write_u8(0x0060, 0xDF);
+
+        assert_eq!(ports.read_u8(0x0092), UNCONNECTED);
+        assert_eq!(ports.read_u8(0x0064), UNCONNECTED);
+        assert_eq!(ports.line_20(), None);
+        assert!(!ports.set_line_20(true));
+        assert_eq!(ports, Ports::new());
+    }
+
+    #[test]
+    fn port_92h_works_the_gate() {
+        let mut ports = Ports::new().with_gate();
+        assert_eq!(ports.line_20(), Some(false));
+
+        ports.write_u8(0x0092, 0x02);
+        assert_eq!(ports.line_20(), Some(true));
+        assert_eq!(ports.read_u8(0x0092), 0x02);
+
+        ports.write_u8(0x0092, 0x00);
+        assert_eq!(ports.line_20(), Some(false));
+    }
+
+    #[test]
+    fn the_keyboard_controller_works_the_gate() {
+        let mut ports = Ports::new().with_gate();
+
+        // The way a program does it: wait until the controller is
+        // not busy, send the command, wait, send the byte.
+        assert_eq!(ports.read_u8(0x0064) & 0x02, 0x00);
+        ports.write_u8(0x0064, 0xD1);
+        assert_eq!(ports.read_u8(0x0064) & 0x02, 0x00);
+        ports.write_u8(0x0060, 0xDF);
+        assert_eq!(ports.line_20(), Some(true));
+
+        ports.write_u8(0x0064, 0xD1);
+        ports.write_u8(0x0060, 0xDD);
+        assert_eq!(ports.line_20(), Some(false));
+    }
+
+    #[test]
+    fn the_output_port_is_read_ahead_of_the_keyboard() {
+        let mut ports = Ports::new().with_gate();
+        // Letting go of the keyboard's clock resets the keyboard,
+        // and it answers AAh.
+        ports.write_u8(0x0061, 0x40);
+        ports.advance(4);
+        assert_eq!(ports.read_u8(0x0060), 0xAA);
+
+        ports.write_u8(0x0064, 0xD0);
+
+        assert_eq!(ports.read_u8(0x0064) & 0x01, 0x01);
+        assert_eq!(ports.read_u8(0x0060), 0x01);
+        // Read once, it is out of the way of the keyboard's byte.
+        assert_eq!(ports.read_u8(0x0064) & 0x01, 0x00);
+        assert_eq!(ports.read_u8(0x0060), 0xAA);
+    }
+
+    #[test]
+    fn the_bios_can_work_the_gate_directly() {
+        let mut ports = Ports::new().with_gate();
+
+        assert!(ports.set_line_20(true));
+        assert_eq!(ports.line_20(), Some(true));
+        assert!(ports.set_line_20(false));
+        assert_eq!(ports.line_20(), Some(false));
     }
 
     #[test]
