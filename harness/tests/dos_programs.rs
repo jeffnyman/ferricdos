@@ -2076,3 +2076,61 @@ fn the_bios_tells_a_program_how_much_extended_memory_there_is() {
         Some(0xFF)
     );
 }
+
+/// Reads the hours, the minutes and the year from the clock chip of
+/// a PC AT, and ends with their sum as a return code. The three are
+/// kept as decimal digits, so on the afternoon in the test the sum
+/// is 14h + 30h + 91h.
+///
+/// Before each read it waits until the chip says it is not in the
+/// middle of moving the time on, as a careful program does.
+const READS_THE_CLOCK_CHIP: [u8; 42] = [
+    0x30, 0xDB, //       0100: XOR BL, BL
+    0xB4, 0x04, //       0102: MOV AH, 04h      ; hours
+    0xE8, 0x10, 0x00, // 0104: CALL 0117h
+    0xB4, 0x02, //       0107: MOV AH, 02h      ; minutes
+    0xE8, 0x0B, 0x00, // 0109: CALL 0117h
+    0xB4, 0x09, //       010C: MOV AH, 09h      ; year
+    0xE8, 0x06, 0x00, // 010E: CALL 0117h
+    0x88, 0xD8, //       0111: MOV AL, BL
+    0xB4, 0x4C, //       0113: MOV AH, 4Ch
+    0xCD, 0x21, //       0115: INT 21h
+    0xB0, 0x0A, //       0117: MOV AL, 0Ah      ; status register A
+    0xE6, 0x70, //       0119: OUT 70h, AL
+    0xE4, 0x71, //       011B: IN AL, 71h
+    0xA8, 0x80, //       011D: TEST AL, 80h     ; update in progress?
+    0x75, 0xF6, //       011F: JNZ 0117h
+    0x88, 0xE0, //       0121: MOV AL, AH
+    0xE6, 0x70, //       0123: OUT 70h, AL
+    0xE4, 0x71, //       0125: IN AL, 71h
+    0x00, 0xC3, //       0127: ADD BL, AL
+    0xC3, //             0129: RET
+];
+
+#[test]
+fn a_program_reads_the_time_from_the_clock_chip() {
+    let afternoon = DateTime {
+        year: 1991,
+        month: 6,
+        day: 9,
+        hour: 14,
+        minute: 30,
+        second: 22,
+        hundredths: 0,
+    };
+    let run = |cpu_model| {
+        let config = Config {
+            cpu_model,
+            ..Config::default()
+        };
+        let files: &[(&str, &[u8])] = &[("TEST.COM", &READS_THE_CLOCK_CHIP)];
+        let mut guest = Guest::with_config(config, afternoon, files);
+        guest.run_for("C:\\TEST.COM", "", 30).unwrap()
+    };
+
+    assert_eq!(run(CpuModel::Intel80286), Some(0x14 + 0x30 + 0x91));
+    // An 8088 has no such chip. Every read gives FFh, which has the
+    // update flag set, so the program waits for as long as it is
+    // let. What the machine reports is that it never ended.
+    assert_eq!(run(CpuModel::Intel8088), None);
+}
