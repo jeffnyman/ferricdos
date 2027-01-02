@@ -16,6 +16,12 @@
 //! megabyte as they always had. The gate is described in IBM's
 //! Technical Reference for the Personal Computer AT.
 //!
+//! Address lines say how far a processor can reach, not how much
+//! memory was bought. An AT has 640 KB of the first megabyte and
+//! then whatever was installed above it, which IBM called extended
+//! memory. Where there is no memory, nothing drives the data lines
+//! and a read gives ones.
+//!
 //! Not all of that megabyte is memory a program can change. On a PC the
 //! top of it holds ROM, the chips with the machine's built-in software.
 //! The processor reads ROM like any other memory, and writing to it does
@@ -39,6 +45,13 @@ const ADDRESS_MASK: u32 = (1 << 20) - 1;
 /// Address line 20, the one the PC AT's gate holds low.
 const LINE_20: u32 = 1 << 20;
 
+/// The most extended memory there can be, in kilobytes: what fits
+/// between one megabyte and the sixteen that 24 address lines reach.
+pub const MOST_EXTENDED_KILOBYTES: u32 = 15 * 1024;
+
+/// What a read gives where there is no memory.
+const NOTHING_THERE: u8 = 0xFF;
+
 /// Turns a segment and an offset into a physical address in the first
 /// megabyte, wrapping at the top of it as an 8088 does.
 pub fn physical_address(segment: u16, offset: u16) -> u32 {
@@ -56,11 +69,15 @@ pub fn linear_address(segment: u16, offset: u16) -> u32 {
 /// The machine's memory.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Memory {
+    /// The memory there is. It can be shorter than what the address
+    /// lines reach.
     ram: Vec<u8>,
     /// Which bits of an address count. Every bit above the last
     /// address line is clear, and bit 20 is clear while the gate on
     /// that line is closed.
     address_mask: u32,
+    /// Whether there is an address line 20 at all, and so a gate.
+    gated: bool,
     /// Where ROM starts. From here to the top of the first megabyte,
     /// writes are ignored. With no ROM this is one megabyte, past
     /// every address that could be ROM.
@@ -91,16 +108,43 @@ impl Memory {
         Self {
             ram: vec![0; size],
             address_mask: (size as u32 - 1) & !LINE_20 | ADDRESS_MASK,
+            gated: size > ADDRESS_SPACE,
             rom_start: ADDRESS_SPACE,
             video: VideoMemory::new(),
         }
+    }
+
+    /// Creates the memory of a PC AT: 24 address lines, the first
+    /// megabyte, and `kilobytes` of extended memory above it, filled
+    /// with zeros. There can be at most
+    /// [`MOST_EXTENDED_KILOBYTES`] of it. From the end of it to
+    /// sixteen megabytes there is nothing: reads give ones and writes
+    /// are lost.
+    ///
+    /// The gate on address line 20 is there however little memory
+    /// is, and starts out closed.
+    pub fn with_extended(kilobytes: u32) -> Self {
+        let extended = kilobytes.min(MOST_EXTENDED_KILOBYTES) as usize * 1024;
+        Self {
+            ram: vec![0; ADDRESS_SPACE + extended],
+            address_mask: ((1 << 24) - 1) & !LINE_20,
+            gated: true,
+            rom_start: ADDRESS_SPACE,
+            video: VideoMemory::new(),
+        }
+    }
+
+    /// How much memory there is above the first megabyte, in
+    /// kilobytes.
+    pub fn extended_kilobytes(&self) -> u32 {
+        ((self.ram.len() - ADDRESS_SPACE) / 1024) as u32
     }
 
     /// Opens or closes the gate on address line 20. Closed, every
     /// address has that bit taken as zero. A machine with one
     /// megabyte has no such line and nothing changes.
     pub fn set_line_20(&mut self, open: bool) {
-        if self.ram.len() <= ADDRESS_SPACE {
+        if !self.gated {
             return;
         }
         if open {
@@ -160,7 +204,10 @@ impl Memory {
         if self.video.claims(address) {
             return self.video.read(address);
         }
-        self.ram[address as usize]
+        self.ram
+            .get(address as usize)
+            .copied()
+            .unwrap_or(NOTHING_THERE)
     }
 
     /// Writes the byte at a physical address. Addresses wrap as for
@@ -174,8 +221,10 @@ impl Memory {
             return self.video.write(address, value);
         }
         let index = address as usize;
-        if !(self.rom_start..ADDRESS_SPACE).contains(&index) {
-            self.ram[index] = value;
+        if !(self.rom_start..ADDRESS_SPACE).contains(&index)
+            && let Some(byte) = self.ram.get_mut(index)
+        {
+            *byte = value;
         }
     }
 
@@ -200,7 +249,9 @@ impl Memory {
     pub fn load(&mut self, address: u32, bytes: &[u8]) {
         let mut address = address;
         for &byte in bytes {
-            self.ram[(address & self.address_mask) as usize] = byte;
+            if let Some(place) = self.ram.get_mut((address & self.address_mask) as usize) {
+                *place = byte;
+            }
             address = address.wrapping_add(1);
         }
     }
@@ -458,6 +509,47 @@ mod tests {
         assert_eq!(mem.read_u8(0x3FFFFF), 0x42);
         mem.write_u8(0x400000, 0x43);
         assert_eq!(mem.read_u8(0x000000), 0x43);
+    }
+
+    #[test]
+    fn extended_memory_ends_where_it_was_said_to() {
+        let mut mem = Memory::with_extended(384);
+        assert_eq!(mem.extended_kilobytes(), 384);
+        mem.set_line_20(true);
+
+        // The last byte there is.
+        mem.write_u8(0x15FFFF, 0x42);
+        assert_eq!(mem.read_u8(0x15FFFF), 0x42);
+        // Past it there is nothing to hold a byte.
+        mem.write_u8(0x160000, 0x42);
+        assert_eq!(mem.read_u8(0x160000), 0xFF);
+        assert_eq!(mem.read_u8(0xFFFFFF), 0xFF);
+        // All 24 lines count, so nothing above wraps to the bottom.
+        assert_eq!(mem.read_u8(0x000000), 0x00);
+        // A 25th would be ignored.
+        mem.write_u8(0x1000000, 0x43);
+        assert_eq!(mem.read_u8(0x000000), 0x43);
+    }
+
+    #[test]
+    fn a_machine_with_no_extended_memory_still_has_the_gate() {
+        let mut mem = Memory::with_extended(0);
+        assert_eq!(mem.extended_kilobytes(), 0);
+
+        // Closed, the address wraps to the first megabyte.
+        mem.write_u8(0x100000, 0x42);
+        assert_eq!(mem.read_u8(0x000000), 0x42);
+        // Open, it goes to where memory would be.
+        mem.set_line_20(true);
+        assert!(mem.line_20());
+        assert_eq!(mem.read_u8(0x100000), 0xFF);
+    }
+
+    #[test]
+    fn extended_memory_stops_at_sixteen_megabytes() {
+        let mem = Memory::with_extended(u32::MAX);
+        assert_eq!(mem.extended_kilobytes(), MOST_EXTENDED_KILOBYTES);
+        assert_eq!(Memory::new().extended_kilobytes(), 0);
     }
 
     #[test]

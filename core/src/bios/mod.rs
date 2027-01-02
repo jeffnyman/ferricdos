@@ -72,7 +72,8 @@ pub(crate) enum Service {
     TimerTick,
     /// Interrupt 1Ah: reading and setting the time of day.
     TimeOfDay,
-    /// Interrupt 15h: system services, none of which an XT has.
+    /// Interrupt 15h: system services. An XT has none, and a machine
+    /// with memory past one megabyte has the ones for reaching it.
     SystemServices,
 }
 
@@ -110,7 +111,7 @@ pub(crate) fn run(service: Service, cpu: &mut Cpu, mem: &mut Memory, ports: &mut
         Service::Video => video::video_service(cpu, mem, ports),
         Service::Equipment => system::equipment(cpu, mem),
         Service::MemorySize => system::memory_size(cpu, mem),
-        Service::SystemServices => system::system_services(cpu, mem),
+        Service::SystemServices => system::system_services(cpu, mem, ports),
         Service::TimerTick => timer::tick(mem),
         Service::TimeOfDay => timer::time_of_day(cpu, mem),
     }

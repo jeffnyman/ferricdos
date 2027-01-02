@@ -1937,6 +1937,11 @@ fn run_on(cpu_model: CpuModel, image: &[u8]) -> Option<u8> {
         cpu_model,
         ..Config::default()
     };
+    run_with(config, image)
+}
+
+/// Runs a program on a machine of the test's choosing.
+fn run_with(config: Config, image: &[u8]) -> Option<u8> {
     let mut guest = Guest::with_config(config, DateTime::EARLIEST, &[("TEST.COM", image)]);
     guest.run("C:\\TEST.COM", "").unwrap()
 }
@@ -1966,4 +1971,108 @@ fn an_80286_sends_a_program_that_runs_off_its_segment_to_interrupt_13() {
     ];
     assert_eq!(run_on(CpuModel::Intel8088, &image), Some(0));
     assert_eq!(run_on(CpuModel::Intel80286, &image), Some(13));
+}
+
+/// Tries five times whether memory wraps around at one megabyte, and
+/// ends with the answers as a return code, one bit each, the first
+/// try in bit 4 and the last in bit 0. A set bit means it wrapped.
+///
+/// The tries are: as the machine starts; with the gate on address
+/// line 20 opened through port 92h; with it closed the same way;
+/// with it opened through the keyboard controller; and after asking
+/// the BIOS to close it.
+///
+/// A try writes 55h at 0000:0600 and AAh at FFFF:0610, which is the
+/// same byte when addresses wrap and the byte a megabyte above it
+/// when they do not, and then looks at which one 0000:0600 holds.
+const PROBES_LINE_20: [u8; 83] = [
+    0x30, 0xF6, //                         0100: XOR DH, DH
+    0xE8, 0x27, 0x00, //                   0102: CALL 012Ch
+    0xB0, 0x02, //                         0105: MOV AL, 02h
+    0xE6, 0x92, //                         0107: OUT 92h, AL
+    0xE8, 0x20, 0x00, //                   0109: CALL 012Ch
+    0xB0, 0x00, //                         010C: MOV AL, 00h
+    0xE6, 0x92, //                         010E: OUT 92h, AL
+    0xE8, 0x19, 0x00, //                   0110: CALL 012Ch
+    0xB0, 0xD1, //                         0113: MOV AL, D1h
+    0xE6, 0x64, //                         0115: OUT 64h, AL   ; output port next
+    0xB0, 0xDF, //                         0117: MOV AL, DFh
+    0xE6, 0x60, //                         0119: OUT 60h, AL   ; with bit 1 set
+    0xE8, 0x0E, 0x00, //                   011B: CALL 012Ch
+    0xB8, 0x00, 0x24, //                   011E: MOV AX, 2400h
+    0xCD, 0x15, //                         0121: INT 15h       ; close the gate
+    0xE8, 0x06, 0x00, //                   0123: CALL 012Ch
+    0x88, 0xF0, //                         0126: MOV AL, DH
+    0xB4, 0x4C, //                         0128: MOV AH, 4Ch
+    0xCD, 0x21, //                         012A: INT 21h
+    0xD0, 0xE6, //                         012C: SHL DH, 1
+    0x31, 0xC0, //                         012E: XOR AX, AX
+    0x8E, 0xC0, //                         0130: MOV ES, AX
+    0x26, 0xC6, 0x06, 0x00, 0x06, 0x55, // 0132: MOV BYTE ES:[0600h], 55h
+    0xB8, 0xFF, 0xFF, //                   0138: MOV AX, FFFFh
+    0x8E, 0xC0, //                         013B: MOV ES, AX
+    0x26, 0xC6, 0x06, 0x10, 0x06, 0xAA, // 013D: MOV BYTE ES:[0610h], AAh
+    0x31, 0xC0, //                         0143: XOR AX, AX
+    0x8E, 0xC0, //                         0145: MOV ES, AX
+    0x26, 0x80, 0x3E, 0x00, 0x06, 0xAA, // 0147: CMP BYTE ES:[0600h], AAh
+    0x75, 0x03, //                         014D: JNE 0152h
+    0x80, 0xCE, 0x01, //                   014F: OR DH, 01h
+    0xC3, //                               0152: RET
+];
+
+#[test]
+fn a_program_opens_and_closes_the_gate_on_address_line_20() {
+    // An 8088 has no such line. Nothing the program does changes
+    // anything, and memory wraps every time.
+    assert_eq!(run_on(CpuModel::Intel8088, &PROBES_LINE_20), Some(0b11111));
+    // An 80286 wraps until the gate is opened, either way, and again
+    // once it is closed, either way.
+    assert_eq!(run_on(CpuModel::Intel80286, &PROBES_LINE_20), Some(0b10101));
+}
+
+#[test]
+fn the_gate_is_there_with_no_memory_behind_it() {
+    // With the gate open the byte a megabyte up goes nowhere, which
+    // to the program looks the same as going somewhere else.
+    let config = Config {
+        cpu_model: CpuModel::Intel80286,
+        extended_memory_kb: 0,
+        ..Config::default()
+    };
+    assert_eq!(run_with(config, &PROBES_LINE_20), Some(0b10101));
+}
+
+/// Asks the BIOS how much extended memory there is and ends with
+/// the high byte of the answer, which is the count of quarter
+/// megabytes, or with FFh if the BIOS has no such service.
+const ASKS_FOR_EXTENDED_MEMORY: [u8; 17] = [
+    0xB4, 0x88, //       0100: MOV AH, 88h
+    0xCD, 0x15, //       0102: INT 15h
+    0x72, 0x06, //       0104: JC 010Ch
+    0x88, 0xE0, //       0106: MOV AL, AH
+    0xB4, 0x4C, //       0108: MOV AH, 4Ch
+    0xCD, 0x21, //       010A: INT 21h
+    0xB8, 0xFF, 0x4C, // 010C: MOV AX, 4CFFh
+    0xCD, 0x21, //       010F: INT 21h
+];
+
+#[test]
+fn the_bios_tells_a_program_how_much_extended_memory_there_is() {
+    let with = |extended_memory_kb| Config {
+        cpu_model: CpuModel::Intel80286,
+        extended_memory_kb,
+        ..Config::default()
+    };
+    assert_eq!(run_with(with(1024), &ASKS_FOR_EXTENDED_MEMORY), Some(4));
+    assert_eq!(run_with(with(0), &ASKS_FOR_EXTENDED_MEMORY), Some(0));
+    // The default is all an 80286 can reach: 15 MB, or 3C00h KB.
+    assert_eq!(
+        run_on(CpuModel::Intel80286, &ASKS_FOR_EXTENDED_MEMORY),
+        Some(0x3C)
+    );
+    // An 8088 has none to tell of, and its BIOS says so.
+    assert_eq!(
+        run_on(CpuModel::Intel8088, &ASKS_FOR_EXTENDED_MEMORY),
+        Some(0xFF)
+    );
 }

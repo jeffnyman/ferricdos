@@ -50,6 +50,8 @@ Options, which come before the directory:
   --calls <count>    list this many of the program's last interrupt
                      calls (default 16)
   --cpu <model>      8088 (the default), 80186 or 80286
+  --extended <kb>    how much memory an 80286 has above the first
+                     megabyte, in kilobytes (default 15360, the most)
   --no-ansi          run without the ANSI console driver, as on a PC
                      that has not loaded ANSI.SYS
   --no-mouse         run without a mouse or its driver
@@ -78,6 +80,7 @@ struct Request {
     arguments: String,
     options: Options,
     cpu_model: CpuModel,
+    extended_memory_kb: u32,
     read_only: bool,
     ansi: bool,
     mouse: bool,
@@ -90,6 +93,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
     let mut arguments = arguments.into_iter();
     let mut options = Options::default();
     let mut cpu_model = CpuModel::default();
+    let mut extended_memory_kb = Config::default().extended_memory_kb;
     let mut read_only = false;
     let mut ansi = true;
     let mut mouse = true;
@@ -119,6 +123,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
                     other => return Err(format!("{other} is not a processor I have")),
                 }
             }
+            "--extended" => extended_memory_kb = number(&argument, &value("a size")?)?,
             "--read-only" => read_only = true,
             "--no-ansi" => ansi = false,
             "--no-mouse" => mouse = false,
@@ -141,6 +146,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
         arguments: arguments.join(" "),
         options,
         cpu_model,
+        extended_memory_kb,
         read_only,
         ansi,
         mouse,
@@ -187,6 +193,7 @@ fn run(request: &Request) -> Result<Outcome, String> {
 
     let config = Config {
         cpu_model: request.cpu_model,
+        extended_memory_kb: request.extended_memory_kb,
         ansi: request.ansi,
         mouse: request.mouse,
         ..Config::default()
@@ -327,6 +334,10 @@ mod tests {
             let request = parsed(&["--cpu", name, "games", "A.COM"]).unwrap().unwrap();
             assert_eq!(request.cpu_model, CpuModel::Intel80286);
         }
+        let request = parsed(&["--extended", "384", "games", "A.COM"]);
+        assert_eq!(request.unwrap().unwrap().extended_memory_kb, 384);
+        let request = parsed(&["games", "A.COM"]).unwrap().unwrap();
+        assert_eq!(request.extended_memory_kb, 15_360);
         assert!(
             parsed(&["--cpu", "386", "games", "A.COM"])
                 .unwrap_err()
