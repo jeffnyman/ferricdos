@@ -49,7 +49,7 @@ Options, which come before the directory:
   --pace <frames>    frames from one keystroke to the next (default 4)
   --calls <count>    list this many of the program's last interrupt
                      calls (default 16)
-  --cpu <model>      8088 (the default) or 80186
+  --cpu <model>      8088 (the default), 80186 or 80286
   --no-ansi          run without the ANSI console driver, as on a PC
                      that has not loaded ANSI.SYS
   --no-mouse         run without a mouse or its driver
@@ -115,6 +115,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Option<Request>,
                 cpu_model = match value("a model")?.as_str() {
                     "8088" => CpuModel::Intel8088,
                     "80186" | "186" => CpuModel::Intel80186,
+                    "80286" | "286" => CpuModel::Intel80286,
                     other => return Err(format!("{other} is not a processor I have")),
                 }
             }
@@ -322,6 +323,10 @@ mod tests {
                 .unwrap_err()
                 .contains("not an option")
         );
+        for name in ["80286", "286"] {
+            let request = parsed(&["--cpu", name, "games", "A.COM"]).unwrap().unwrap();
+            assert_eq!(request.cpu_model, CpuModel::Intel80286);
+        }
         assert!(
             parsed(&["--cpu", "386", "games", "A.COM"])
                 .unwrap_err()
