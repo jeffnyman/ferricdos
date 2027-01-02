@@ -43,6 +43,7 @@ mod testing;
 mod timer;
 mod video;
 
+pub(crate) use post::MEMORY_KILOBYTES as BASE_MEMORY_KILOBYTES;
 pub(crate) use rom::{SEGMENT, install};
 
 use crate::cpu::{Cpu, Flags, Reg16, SegReg};

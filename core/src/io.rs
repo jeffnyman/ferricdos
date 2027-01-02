@@ -10,15 +10,17 @@
 //! IBM's Technical Reference for the Personal Computer. The two ports
 //! that belong to a later machine, the PC AT's keyboard controller
 //! command port and the PS/2's system control port A, are where
-//! IBM's references for those machines put them. So is the PC AT's
-//! second interrupt controller.
+//! IBM's references for those machines put them. So are the PC AT's
+//! second interrupt controller and its real-time clock.
 
 use crate::a20::Gate;
+use crate::host::DateTime;
 use crate::keyboard::Keyboard;
 use crate::memory::Memory;
 use crate::pic::Pic;
 use crate::pit::Pit;
 use crate::ppi::Ppi;
+use crate::rtc::Rtc;
 use crate::speaker::Speaker;
 use crate::vga::Vga;
 use crate::vga::planes::Access;
@@ -77,6 +79,9 @@ pub const UNCONNECTED: u8 = 0xFF;
 /// The first of the interrupt controller's two ports. The second is the
 /// one after it.
 const PIC_BASE: u16 = 0x0020;
+
+/// The first of the two ports of the PC AT's real-time clock.
+const RTC_BASE: u16 = 0x0070;
 
 /// The first of the two ports of the PC AT's second interrupt
 /// controller.
@@ -152,6 +157,8 @@ pub struct Ports {
     /// Its request lines are numbered 8 to 15, and its output is
     /// wired to line 2 of the first.
     second_pic: Option<Pic>,
+    /// The real-time clock, on the same kind of machine.
+    rtc: Option<Rtc>,
     /// Cycles that have gone by without yet adding up to a timer pulse.
     spare_cycles: u64,
 }
@@ -180,6 +187,10 @@ impl Ports {
     ///   port 92h.
     /// - A second interrupt controller at ports A0h and A1h, with
     ///   request lines 8 to 15.
+    /// - A real-time clock at ports 70h and 71h. It starts at the
+    ///   beginning of 1980 and says the machine has 640 KB of
+    ///   memory and no more; [`with_clock`](Self::with_clock) puts
+    ///   in one that knows better.
     ///
     /// Without this those ports are unconnected, as they are on a PC
     /// XT. The rest of the machine stays a PC XT's either way. The
@@ -187,6 +198,18 @@ impl Ports {
     pub fn at_class(mut self) -> Self {
         self.gate = Some(Gate::new());
         self.second_pic = Some(Pic::new());
+        self.rtc = Some(Rtc::new(DateTime::EARLIEST, 640, 0));
+        self
+    }
+
+    /// Replaces the real-time clock of a machine made with
+    /// [`at_class`](Self::at_class) with one set to the time, and
+    /// told of the memory, that the machine really has. A machine
+    /// with no clock stays without one.
+    pub fn with_clock(mut self, rtc: Rtc) -> Self {
+        if self.rtc.is_some() {
+            self.rtc = Some(rtc);
+        }
         self
     }
 
@@ -251,6 +274,9 @@ impl Ports {
                 .tick(self.pit.output(SPEAKER_COUNTER), self.ppi.speaker_enabled());
         }
 
+        if let Some(rtc) = &mut self.rtc {
+            rtc.advance(cycles);
+        }
         self.poll_keyboard();
         self.vga.advance(cycles);
     }
@@ -370,6 +396,10 @@ impl IoBus for Ports {
                 Some(second) => second.read((port - SECOND_PIC_BASE) as u8),
                 None => UNCONNECTED,
             },
+            RTC_BASE..=0x0071 => match &mut self.rtc {
+                Some(rtc) => rtc.read((port - RTC_BASE) as u8),
+                None => UNCONNECTED,
+            },
             KEYBOARD_CONTROLLER | SYSTEM_CONTROL_A => match &self.gate {
                 Some(gate) if port == KEYBOARD_CONTROLLER => gate.read_status(),
                 Some(gate) => gate.read_fast(),
@@ -401,6 +431,11 @@ impl IoBus for Ports {
                     // A new mask or an end of interrupt can raise or
                     // drop its output.
                     self.carry_cascade();
+                }
+            }
+            RTC_BASE..=0x0071 => {
+                if let Some(rtc) = &mut self.rtc {
+                    rtc.write((port - RTC_BASE) as u8, value);
                 }
             }
             KEYBOARD_CONTROLLER => {
@@ -695,6 +730,69 @@ mod tests {
 
         assert!(ports.interrupt_pending());
         assert_eq!(ports.acknowledge(), UNCONNECTED);
+    }
+
+    #[test]
+    fn a_machine_with_no_clock_has_nothing_at_port_70h() {
+        let mut ports = Ports::new();
+
+        ports.write_u8(0x70, 0x0D);
+        assert_eq!(ports.read_u8(0x71), UNCONNECTED);
+
+        // And it cannot be given one without the rest of what an AT
+        // has.
+        let later = Rtc::new(DateTime::LATEST, 640, 0);
+        assert_eq!(Ports::new().with_clock(later), Ports::new());
+    }
+
+    #[test]
+    fn the_clock_is_at_ports_70h_and_71h() {
+        let mut ports = Ports::new().at_class();
+
+        // Status register D says the battery is good.
+        ports.write_u8(0x70, 0x0D);
+        assert_eq!(ports.read_u8(0x71), 0x80);
+        // The year, until the machine is told otherwise, is 1980.
+        ports.write_u8(0x70, 0x09);
+        assert_eq!(ports.read_u8(0x71), 0x80);
+        ports.write_u8(0x70, 0x32);
+        assert_eq!(ports.read_u8(0x71), 0x19);
+        // A byte of the memory keeps what is written to it.
+        ports.write_u8(0x70, 0x3F);
+        ports.write_u8(0x71, 0x5A);
+        assert_eq!(ports.read_u8(0x71), 0x5A);
+    }
+
+    #[test]
+    fn the_clock_moves_as_the_machine_runs() {
+        let mut ports = Ports::new().at_class();
+        ports.write_u8(0x70, 0x00);
+        assert_eq!(ports.read_u8(0x71), 0x00);
+
+        // Ten million cycles at 4.77 MHz are a little over two
+        // seconds.
+        ports.advance(10_000_000);
+
+        assert_eq!(ports.read_u8(0x71), 0x02);
+    }
+
+    #[test]
+    fn a_machine_can_be_given_a_clock_that_knows_the_time() {
+        let now = DateTime {
+            year: 1991,
+            month: 6,
+            day: 9,
+            hour: 14,
+            minute: 30,
+            second: 22,
+            hundredths: 0,
+        };
+        let mut ports = Ports::new().at_class().with_clock(Rtc::new(now, 640, 1024));
+
+        ports.write_u8(0x70, 0x04);
+        assert_eq!(ports.read_u8(0x71), 0x14);
+        ports.write_u8(0x70, 0x18);
+        assert_eq!(ports.read_u8(0x71), 0x04);
     }
 
     #[test]
