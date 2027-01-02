@@ -1251,6 +1251,24 @@ fn a_program_that_asks_for_a_mouse_on_a_machine_without_one_is_told_so() {
     assert_eq!(guest.run("C:\\TEST.COM", "").unwrap(), Some(7));
 }
 
+#[test]
+fn a_program_that_asks_for_a_vga_finds_one() {
+    // The way one game asks: function 1Bh of interrupt 10h fills a
+    // table and answers 1Bh in AL, and nothing older than a VGA has
+    // the function. The program ends with what came back in AL, plus
+    // the number of colors the table gives for the mode.
+    let (_, code) = run(&[
+        0xB8, 0x00, 0x1B, // MOV AX, 1B00h
+        0x31, 0xDB, //       XOR BX, BX
+        0xBF, 0x00, 0x02, // MOV DI, 0200h     ; ES is ours
+        0xCD, 0x10, //       INT 10h
+        0x02, 0x06, 0x27, 0x02, // ADD AL, [0227h]
+        0xB4, 0x4C, //       MOV AH, 4Ch
+        0xCD, 0x21, //       INT 21h
+    ]);
+    assert_eq!(code, Some(0x1B + 16));
+}
+
 // --- The mouse -------------------------------------------------------------
 
 #[test]
