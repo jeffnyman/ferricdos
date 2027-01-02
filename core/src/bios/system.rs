@@ -223,7 +223,7 @@ mod tests {
         let mut mem = Memory::with_extended(2048);
         let mut cpu = in_service(&mut mem, Flags::IF | Flags::CF);
         cpu.regs.set16(Reg16::AX, ax);
-        (cpu, mem, Ports::new().with_gate())
+        (cpu, mem, Ports::new().at_class())
     }
 
     /// Whether the carry flag the caller gets back is set.

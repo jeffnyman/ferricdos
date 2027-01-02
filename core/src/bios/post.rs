@@ -44,9 +44,13 @@ const STACK_TOP: u16 = 0x0100;
 
 /// Sets the machine up as the BIOS leaves it for an operating system.
 pub(super) fn power_on(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
-    set_up_vectors(mem);
+    set_up_vectors(mem, ports.has_second_interrupt_controller());
     set_up_data_area(mem);
-    set_up_interrupt_controller(ports);
+    if ports.has_second_interrupt_controller() {
+        set_up_both_interrupt_controllers(ports);
+    } else {
+        set_up_interrupt_controller(ports);
+    }
     set_up_timer(ports);
     set_up_keyboard(ports);
     video::set_mode(mem, ports, VIDEO_MODE);
@@ -57,11 +61,17 @@ pub(super) fn power_on(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) {
 }
 
 /// Clears the interrupt vector table, then points the vectors the BIOS
-/// owns at their routines in the ROM.
-fn set_up_vectors(mem: &mut Memory) {
+/// owns at their routines in the ROM. On a machine with a second
+/// interrupt controller, the BIOS owns that controller's interrupts
+/// too.
+fn set_up_vectors(mem: &mut Memory, second_controller: bool) {
     for interrupt in 0..VECTOR_COUNT {
         let vector = interrupt * 4;
-        let routine = rom::routine(interrupt as u8);
+        let routine = rom::routine(interrupt as u8).or_else(|| {
+            second_controller
+                .then(|| rom::second_controller_routine(interrupt as u8))
+                .flatten()
+        });
         mem.write_u16(vector, routine.unwrap_or(0));
         mem.write_u16(vector + 2, routine.map_or(0, |_| rom::SEGMENT));
     }
@@ -99,6 +109,30 @@ fn set_up_interrupt_controller(ports: &mut Ports) {
     ports.write_u8(0x21, 0x08);
     ports.write_u8(0x21, 0x09);
     ports.write_u8(0x21, 0xFC);
+}
+
+/// Programs the two interrupt controllers of a PC AT, as the
+/// interrupt section of IBM's Technical Reference for that machine
+/// describes them: the first with request lines 0 to 7 leading to
+/// interrupts 8 to 15 and the second controller behind line 2, and
+/// the second with lines 8 to 15 leading to interrupts 70h to 77h.
+///
+/// On the first, lines 0 and 1 are unmasked as on a PC, and so is
+/// line 2, or nothing on the second controller could get through.
+/// On the second every line stays masked. Nothing is wired to them
+/// yet, and a program that puts something there unmasks its line.
+fn set_up_both_interrupt_controllers(ports: &mut Ports) {
+    ports.write_u8(0x20, 0x11);
+    ports.write_u8(0x21, 0x08);
+    ports.write_u8(0x21, 0x04);
+    ports.write_u8(0x21, 0x01);
+    ports.write_u8(0x21, 0xF8);
+
+    ports.write_u8(0xA0, 0x11);
+    ports.write_u8(0xA1, 0x70);
+    ports.write_u8(0xA1, 0x02);
+    ports.write_u8(0xA1, 0x01);
+    ports.write_u8(0xA1, 0xFF);
 }
 
 /// Starts the timer's first counter as the system clock: a square wave
@@ -242,6 +276,46 @@ mod tests {
         ports.pic_mut().set_line(2, true);
         assert!(ports.interrupt_pending());
         assert_eq!(ports.acknowledge(), 0x0A);
+    }
+
+    /// The parts of a machine with two interrupt controllers just
+    /// after the BIOS has set them up.
+    fn set_up_at_class() -> (Cpu, Memory, Ports) {
+        let mut cpu = Cpu::new(CpuModel::Intel80286);
+        let mut mem = Memory::with_extended(0);
+        let mut ports = Ports::new().at_class();
+        bios::install(&mut mem);
+        power_on(&mut cpu, &mut mem, &mut ports);
+        (cpu, mem, ports)
+    }
+
+    #[test]
+    fn a_machine_with_one_controller_has_no_vectors_at_70h() {
+        let (_, mem, _) = set_up();
+
+        for interrupt in 0x70..=0x77 {
+            assert_eq!(vector(&mem, interrupt), (0, 0));
+        }
+    }
+
+    #[test]
+    fn the_second_controller_has_its_vectors_and_stays_masked() {
+        let (_, mem, mut ports) = set_up_at_class();
+
+        assert_eq!(vector(&mem, 0x70), (0xF000, 0xE010));
+        assert_eq!(vector(&mem, 0x71), (0xF000, 0xE020));
+        assert_eq!(vector(&mem, 0x77), (0xF000, 0xE010));
+        assert_eq!(vector(&mem, 0x78), (0, 0));
+        // The timer and the keyboard as before, and the line the
+        // second controller is behind.
+        assert_eq!(ports.read_u8(0x21), 0xF8);
+        assert_eq!(ports.read_u8(0xA1), 0xFF);
+
+        // Unmasked, line 8 leads to interrupt 70h.
+        ports.write_u8(0xA1, 0xFE);
+        ports.request_interrupt(8, true);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x70);
     }
 
     #[test]

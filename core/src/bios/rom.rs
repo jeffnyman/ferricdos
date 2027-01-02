@@ -58,6 +58,14 @@ pub(super) const NO_ALTERNATES: u16 = 0xA600;
 /// function 1Bh of interrupt 10h points a program at.
 pub(super) const FUNCTIONALITY: u16 = 0xA610;
 
+/// The routine for a request on the second interrupt controller that
+/// nothing else handles. Not a fixed entry point.
+const SECOND_CONTROLLER_DUMMY: u16 = 0xE010;
+
+/// The routine for interrupt 71h, request line 9. Not a fixed entry
+/// point.
+const LINE_9: u16 = 0xE020;
+
 /// Where setting the machine up begins.
 pub(super) const POWER_ON: u16 = 0xE05B;
 
@@ -142,6 +150,13 @@ const PUSH_AX: u8 = 0x50;
 const POP_AX: u8 = 0x58;
 const MOV_AL: u8 = 0xB0;
 const OUT_AL: u8 = 0xE6;
+
+/// The command port of the first interrupt controller, the command
+/// port of the second, and the command that tells either one the
+/// routine for its most urgent request is finished.
+const PIC_COMMAND: u8 = 0x20;
+const SECOND_PIC_COMMAND: u8 = 0xA0;
+const END_OF_INTERRUPT: u8 = 0x20;
 const JMP_SHORT: u8 = 0xEB;
 const JMP_NEAR: u8 = 0xE9;
 const JMP_FAR: u8 = 0xEA;
@@ -157,6 +172,47 @@ pub(crate) fn install(mem: &mut Memory) {
     put(mem, POWER_ON + 3, &jump_near(POWER_ON + 3, IDLE));
 
     put(mem, NON_MASKABLE, &[IRET]);
+
+    // A request that came through the second interrupt controller is
+    // in service on both, and both have to be told it is over. The
+    // routine for one that nothing handles does only that.
+    put(
+        mem,
+        SECOND_CONTROLLER_DUMMY,
+        &[
+            PUSH_AX,
+            MOV_AL,
+            END_OF_INTERRUPT,
+            OUT_AL,
+            SECOND_PIC_COMMAND,
+            OUT_AL,
+            PIC_COMMAND,
+            POP_AX,
+            IRET,
+        ],
+    );
+
+    // Request line 9 is where the PC AT put the pin of the expansion
+    // slot that used to be line 2, since line 2 itself went to the
+    // second controller. A card that used line 2 on a PC comes in
+    // here, so this ends the interrupt on the second controller and
+    // hands over to interrupt 0Ah, where that card's routine is and
+    // where it will end the interrupt on the first.
+    put(
+        mem,
+        LINE_9,
+        &[
+            PUSH_AX,
+            MOV_AL,
+            END_OF_INTERRUPT,
+            OUT_AL,
+            SECOND_PIC_COMMAND,
+            POP_AX,
+            INT,
+            0x0A,
+            IRET,
+        ],
+    );
 
     // The entry point, where DOS takes over if the machine has it. If
     // it does not, there is nothing to start, and starting an
@@ -245,6 +301,21 @@ pub(super) fn routine(interrupt: u8) -> Option<u16> {
         0x1A => Some(TIME_OF_DAY),
         0x1F => Some(SMALL_FONT_HIGH),
         0x00..=0x1C => Some(DUMMY),
+        _ => None,
+    }
+}
+
+/// Where in the ROM the routine for an interrupt of the second
+/// interrupt controller is. Its eight request lines, 8 to 15, lead
+/// to interrupts 70h to 77h.
+///
+/// These are apart from [`routine`] because a machine with one
+/// controller has nothing on these interrupts, and leaves their
+/// vectors alone.
+pub(super) fn second_controller_routine(interrupt: u8) -> Option<u16> {
+    match interrupt {
+        0x71 => Some(LINE_9),
+        0x70..=0x77 => Some(SECOND_CONTROLLER_DUMMY),
         _ => None,
     }
 }

@@ -11,10 +11,22 @@
 //! initialization command words (ICW1 to ICW4), and the operation command
 //! words (OCW1 to OCW3).
 //!
+//! Eight lines ran out quickly, and the chip was built to be extended:
+//! up to eight more controllers can each take the place of one device,
+//! with their outputs wired to the first one's request lines. The PC AT
+//! has one such second controller, on line 2. When the processor
+//! acknowledges a request that came through it, the first controller
+//! names the line on three wires the two chips share, and the second
+//! one answers with the interrupt number. The datasheet calls this
+//! cascading. Each chip is told how it is wired in by ICW3: the first
+//! gets a bit for every line with a controller behind it, and the
+//! second gets the number of the line it is on. The wiring itself is
+//! not in the chip, so what is here are the pieces, and the
+//! [ports](crate::io) put them together.
+//!
 //! Some of the chip is left out for now: special mask mode, the poll
-//! command, level-triggered mode, special fully nested mode, and
-//! cascading to a second controller. A program can write the bits that
-//! ask for them, and nothing happens.
+//! command, level-triggered mode, and special fully nested mode. A
+//! program can write the bits that ask for them, and nothing happens.
 
 /// How far the program has got in setting the controller up.
 ///
@@ -57,6 +69,11 @@ pub struct Pic {
     init: InitState,
     /// Whether ICW1 said there is no second controller, and so no ICW3.
     single: bool,
+    /// What ICW3 said. To a controller the processor listens to, it
+    /// is a bit for every line that has another controller behind it.
+    /// To one behind such a line, the low three bits are the line's
+    /// number.
+    cascade: u8,
     /// Whether ICW1 said an ICW4 will follow.
     needs_icw4: bool,
     /// Whether a request counts as finished the moment it is
@@ -97,6 +114,7 @@ impl Pic {
             vector_base: 0,
             init: InitState::Uninitialized,
             single: true,
+            cascade: 0,
             needs_icw4: false,
             auto_eoi: false,
             rotate_on_auto_eoi: false,
@@ -143,9 +161,22 @@ impl Pic {
     /// controller answers with the number for line 7 and marks nothing as
     /// in service.
     pub fn acknowledge(&mut self) -> u8 {
-        let Some(line) = self.deliverable() else {
-            return self.vector_base | SPURIOUS_LINE;
-        };
+        match self.acknowledge_line() {
+            Some(line) => self.vector(line),
+            None => self.vector(SPURIOUS_LINE),
+        }
+    }
+
+    /// Takes the processor's acknowledge as
+    /// [`acknowledge`](Self::acknowledge) does, and returns the line
+    /// whose request was delivered, or `None` if there was none to
+    /// deliver.
+    ///
+    /// This is for a machine with a second controller, which has to
+    /// look at the line before it knows which chip gives the
+    /// interrupt number.
+    pub fn acknowledge_line(&mut self) -> Option<u8> {
+        let line = self.deliverable()?;
 
         let bit = 1 << line;
         self.irr &= !bit;
@@ -157,7 +188,26 @@ impl Pic {
             self.isr |= bit;
         }
 
-        self.vector_base | line
+        Some(line)
+    }
+
+    /// The interrupt number this controller gives for a line.
+    pub fn vector(&self, line: u8) -> u8 {
+        self.vector_base | (line % LINES)
+    }
+
+    /// Whether this controller was told that one of its lines has a
+    /// second controller behind it. When a request on such a line is
+    /// acknowledged, the interrupt number comes from the other chip.
+    pub fn has_controller_on(&self, line: u8) -> bool {
+        !self.single && self.cascade & (1 << (line % LINES)) != 0
+    }
+
+    /// Whether this controller was told that it sits behind a line of
+    /// another one, and that this is the line. It answers an
+    /// acknowledge only when the first controller names its line.
+    pub fn answers_on(&self, line: u8) -> bool {
+        !self.single && self.cascade & 0x07 == line
     }
 
     /// Reads one of the controller's two ports.
@@ -201,9 +251,9 @@ impl Pic {
                     InitState::Ready
                 };
             }
-            // ICW3 describes how a second controller is wired in. There
-            // is none, so there is nothing to keep.
+            // ICW3 describes how a second controller is wired in.
             InitState::AwaitingIcw3 => {
+                self.cascade = value;
                 self.init = if self.needs_icw4 {
                     InitState::AwaitingIcw4
                 } else {
@@ -230,6 +280,7 @@ impl Pic {
     fn write_icw1(&mut self, value: u8) {
         self.needs_icw4 = value & 0x01 != 0;
         self.single = value & 0x02 != 0;
+        self.cascade = 0;
 
         self.irr = 0;
         self.imr = 0;
@@ -399,6 +450,72 @@ mod tests {
 
         pic.write(DATA, 0x01);
         assert!(pic.interrupt_pending());
+    }
+
+    /// A controller set up as the first of an AT's two: interrupts
+    /// from 08h, a second controller behind line 2.
+    fn first_of_two() -> Pic {
+        let mut pic = Pic::new();
+        pic.write(0, 0x11);
+        pic.write(1, 0x08);
+        pic.write(1, 0x04);
+        pic.write(1, 0x01);
+        pic
+    }
+
+    #[test]
+    fn icw3_tells_the_first_controller_which_lines_lead_to_another() {
+        let pic = first_of_two();
+
+        assert!(pic.has_controller_on(2));
+        assert!(!pic.has_controller_on(1));
+        assert!(!pic.has_controller_on(3));
+    }
+
+    #[test]
+    fn icw3_tells_the_second_controller_which_line_it_is_on() {
+        let mut pic = Pic::new();
+        pic.write(0, 0x11);
+        pic.write(1, 0x70);
+        pic.write(1, 0x02);
+        pic.write(1, 0x01);
+
+        assert!(pic.answers_on(2));
+        assert!(!pic.answers_on(4));
+        assert_eq!(pic.vector(0), 0x70);
+        assert_eq!(pic.vector(7), 0x77);
+    }
+
+    #[test]
+    fn a_controller_set_up_on_its_own_has_no_other() {
+        let pic = ready();
+
+        assert!(!pic.has_controller_on(2));
+        assert!(!pic.answers_on(0));
+    }
+
+    #[test]
+    fn setting_up_again_on_its_own_forgets_the_other_controller() {
+        let mut pic = first_of_two();
+
+        pic.write(0, 0x13);
+        pic.write(1, 0x08);
+        pic.write(1, 0x09);
+
+        assert!(!pic.has_controller_on(2));
+    }
+
+    #[test]
+    fn an_acknowledge_can_give_the_line_and_leave_the_number_for_later() {
+        let mut pic = first_of_two();
+        request(&mut pic, 2);
+
+        assert_eq!(pic.acknowledge_line(), Some(2));
+        // The line is in service all the same.
+        pic.write(0, 0x0B);
+        assert_eq!(pic.read(0), 0x04);
+        // And with nothing waiting there is no line to give.
+        assert_eq!(pic.acknowledge_line(), None);
     }
 
     #[test]
