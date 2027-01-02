@@ -13,6 +13,7 @@ pub mod memory;
 pub mod pic;
 pub mod pit;
 pub mod ppi;
+pub mod rtc;
 pub mod speaker;
 pub mod vga;
 
