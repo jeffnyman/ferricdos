@@ -36,6 +36,7 @@ mod keys;
 mod palette;
 mod post;
 mod rom;
+mod state;
 mod system;
 #[cfg(test)]
 mod testing;

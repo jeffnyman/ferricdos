@@ -47,7 +47,7 @@
 //! page size of each mode are from Video Seven's table alone.
 
 use super::graphics::Screen;
-use super::{data_area, fonts, palette, rom};
+use super::{data_area, fonts, palette, rom, state};
 use crate::cpu::{Cpu, Reg8, Reg16, SegReg};
 use crate::io::{IoBus, Ports};
 use crate::memory::{Memory, physical_address};
@@ -477,9 +477,6 @@ const ATTRIBUTE_PALETTE_IN_USE: u8 = 0x20;
 /// memory, which is in use.
 const ADAPTER_INFO: u8 = 0x60;
 
-/// The answer to "what display is there": a VGA with a color monitor.
-const DISPLAY_VGA_COLOR: u8 = 0x08;
-
 /// Interrupt 10h: the video services.
 ///
 /// A function this does not have returns with nothing changed.
@@ -547,6 +544,7 @@ pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
         }
         0x10 => palette::palette_service(cpu, mem, ports),
         0x11 => fonts::font_service(cpu, mem),
+        0x12 if bl == 0x10 => state::report_memory(cpu),
         0x13 => {
             let string = (cpu.regs.seg(SegReg::ES), cpu.regs.get16(Reg16::BP));
             write_string(mem, ports, al, bh, bl, cx, (dh, dl), string);
@@ -556,9 +554,10 @@ pub(super) fn video_service(cpu: &mut Cpu, mem: &mut Memory, ports: &mut Ports) 
         // program knows it has a VGA at all.
         0x1A if al == 0x00 => {
             cpu.regs.set8(Reg8::AL, 0x1A);
-            cpu.regs.set8(Reg8::BL, DISPLAY_VGA_COLOR);
+            cpu.regs.set8(Reg8::BL, state::VGA_WITH_COLOR_DISPLAY);
             cpu.regs.set8(Reg8::BH, 0x00);
         }
+        0x1B => state::report_state(cpu, mem),
         _ => {}
     }
 }

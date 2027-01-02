@@ -54,6 +54,10 @@ pub(super) const SMALL_FONT_HIGH: u16 = SMALL_FONT + 128 * 8;
 /// characters, so both lists are this one: its end marker alone.
 pub(super) const NO_ALTERNATES: u16 = 0xA600;
 
+/// The table of what this BIOS's video functions can do, which
+/// function 1Bh of interrupt 10h points a program at.
+pub(super) const FUNCTIONALITY: u16 = 0xA610;
+
 /// Where setting the machine up begins.
 pub(super) const POWER_ON: u16 = 0xE05B;
 
@@ -206,6 +210,7 @@ pub(crate) fn install(mem: &mut Memory) {
         font::SMALL_GLYPHS[..128].as_flattened(),
     );
     put(mem, NO_ALTERNATES, &[0x00]);
+    put(mem, FUNCTIONALITY, &super::state::FUNCTIONALITY);
 
     let [low, high] = POWER_ON.to_le_bytes();
     let [segment_low, segment_high] = SEGMENT.to_le_bytes();
