@@ -7,6 +7,7 @@ use crate::host::{DosError, Host};
 use crate::io::Ports;
 use crate::memory::{MOST_EXTENDED_KILOBYTES, Memory};
 use crate::mouse::{self, Mouse, MouseButton};
+use crate::rtc::Rtc;
 
 /// What software a machine has built in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,10 +154,18 @@ impl Emulator {
         let ports = Ports::with_sample_rate(config.sample_rate);
         let (mut mem, ports) = match config.cpu_model {
             CpuModel::Intel8088 | CpuModel::Intel80186 => (Memory::new(), ports),
-            CpuModel::Intel80286 => (
-                Memory::with_extended(config.extended_memory_kb),
-                ports.at_class(),
-            ),
+            CpuModel::Intel80286 => {
+                let mem = Memory::with_extended(config.extended_memory_kb);
+                // The clock chip gets the time once, here. From now
+                // on it keeps its own, by the machine's clock. Its
+                // memory says what the machine is made of.
+                let rtc = Rtc::new(
+                    host.now(),
+                    bios::BASE_MEMORY_KILOBYTES,
+                    mem.extended_kilobytes() as u16,
+                );
+                (mem, ports.at_class().with_clock(rtc))
+            }
         };
         if config.firmware != Firmware::None {
             bios::install(&mut mem);
@@ -1318,6 +1327,52 @@ mod tests {
         assert!(emu.mem().line_20());
         assert_eq!(emu.mem().read_u8(0x100000), 0x42);
         assert_eq!(emu.mem().read_u8(0x000000), 0x00);
+    }
+
+    #[test]
+    fn an_80286_has_a_clock_set_from_the_host_that_then_keeps_its_own_time() {
+        use crate::host::{DateTime, FixedClock};
+        let now = DateTime {
+            year: 1991,
+            month: 6,
+            day: 9,
+            hour: 14,
+            minute: 30,
+            second: 58,
+            hundredths: 0,
+        };
+        let config = Config {
+            cpu_model: CpuModel::Intel80286,
+            extended_memory_kb: 2048,
+            ..bare()
+        };
+        let mut emu = Emulator::with_host(config, Host::new(Box::new(FixedClock(now))));
+        let read = |emu: &mut Emulator, location| {
+            emu.ports.write_u8(0x70, location);
+            emu.ports.read_u8(0x71)
+        };
+
+        assert_eq!(read(&mut emu, 0x00), 0x58);
+        assert_eq!(read(&mut emu, 0x09), 0x91);
+        // The chip's memory has the extended memory the machine was
+        // given: 2,048 KB is 0800h.
+        assert_eq!(read(&mut emu, 0x18), 0x08);
+
+        // The host's clock is stopped, and the machine's is not:
+        // ten million cycles are a little over two seconds.
+        emu.step_cycles(10_000_000).unwrap();
+
+        assert_eq!(read(&mut emu, 0x00), 0x00);
+        assert_eq!(read(&mut emu, 0x02), 0x31);
+    }
+
+    #[test]
+    fn an_8088_has_no_clock_chip() {
+        let mut emu = Emulator::new(bare());
+
+        emu.ports.write_u8(0x70, 0x0D);
+
+        assert_eq!(emu.ports.read_u8(0x71), 0xFF);
     }
 
     #[test]

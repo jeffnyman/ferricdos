@@ -30,7 +30,7 @@ const EQUIPMENT: u16 = 0x002C;
 
 /// How much memory the machine has, in kilobytes. This is all a PC can
 /// have below the space set aside for video and ROM.
-const MEMORY_KILOBYTES: u16 = 640;
+pub(crate) const MEMORY_KILOBYTES: u16 = 640;
 
 /// The video mode the machine starts in: 80 columns by 25 rows of
 /// color text.
