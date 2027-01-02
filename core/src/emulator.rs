@@ -1006,6 +1006,84 @@ mod tests {
         emu
     }
 
+    /// A machine with an 80286 and the BIOS and no DOS, set up and
+    /// waiting in the BIOS, with the timer's interrupt masked so that
+    /// the only interrupts are the test's.
+    fn at_class_waiting() -> Emulator {
+        let mut emu = Emulator::new(Config {
+            cpu_model: CpuModel::Intel80286,
+            extended_memory_kb: 0,
+            ..bios_only()
+        });
+        emu.step_cycles(1_000).unwrap();
+        assert!(emu.cpu().is_halted());
+        emu.ports.write_u8(0x21, 0xF9);
+        emu
+    }
+
+    /// What a controller has in service.
+    fn in_service(emu: &mut Emulator, command_port: u16) -> u8 {
+        emu.ports.write_u8(command_port, 0x0B);
+        emu.ports.read_u8(command_port)
+    }
+
+    #[test]
+    fn a_request_on_line_9_reaches_the_routine_for_interrupt_0ah() {
+        let mut emu = at_class_waiting();
+        // A routine for interrupt 0Ah as a program for a PC would
+        // have it: it counts in BX and ends the interrupt on the
+        // only controller it knows of.
+        emu.mem_mut().load(
+            0x10000,
+            &[
+                0x43, //       INC BX
+                0xB0, 0x20, // MOV AL, 20h
+                0xE6, 0x20, // OUT 20h, AL
+                0xCF, //       IRET
+            ],
+        );
+        emu.mem_mut().write_u16(0x0A * 4, 0x0000);
+        emu.mem_mut().write_u16(0x0A * 4 + 2, 0x1000);
+        emu.cpu_mut().regs.set16(Reg16::BX, 0);
+        // Line 9 unmasked on the second controller.
+        emu.ports.write_u8(0xA1, 0xFD);
+
+        emu.ports.request_interrupt(9, true);
+        emu.step_cycles(1_000).unwrap();
+
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 1);
+        // The BIOS ended it on the second controller and the routine
+        // on the first, so the next one gets through as well.
+        assert_eq!(in_service(&mut emu, 0xA0), 0x00);
+        assert_eq!(in_service(&mut emu, 0x20), 0x00);
+        emu.ports.request_interrupt(9, false);
+        emu.ports.request_interrupt(9, true);
+        emu.step_cycles(1_000).unwrap();
+        assert_eq!(emu.cpu().regs.get16(Reg16::BX), 2);
+    }
+
+    #[test]
+    fn a_request_nothing_handles_is_ended_on_both_controllers() {
+        let mut emu = at_class_waiting();
+        emu.ports.write_u8(0xA1, 0x00);
+        let ax = emu.cpu().regs.get16(Reg16::AX);
+
+        emu.ports.request_interrupt(12, true);
+        emu.step_instruction().unwrap();
+        // The processor has taken interrupt 74h, and both
+        // controllers have a line in service.
+        assert_eq!(emu.cpu().ip, 0xE010);
+        assert_eq!(in_service(&mut emu, 0xA0), 0x10);
+        assert_eq!(in_service(&mut emu, 0x20), 0x04);
+
+        emu.step_cycles(1_000).unwrap();
+
+        assert!(emu.cpu().is_halted());
+        assert_eq!(in_service(&mut emu, 0xA0), 0x00);
+        assert_eq!(in_service(&mut emu, 0x20), 0x00);
+        assert_eq!(emu.cpu().regs.get16(Reg16::AX), ax);
+    }
+
     /// The BIOS's count of timer ticks since midnight.
     fn tick_count(emu: &Emulator) -> u32 {
         u32::from(emu.mem().read_u16(0x0046C)) | u32::from(emu.mem().read_u16(0x0046E)) << 16
