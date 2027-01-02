@@ -5,7 +5,7 @@ use crate::cpu::{Cpu, CpuModel, SegReg, StepError};
 use crate::dos::{self, Dos};
 use crate::host::{DosError, Host};
 use crate::io::Ports;
-use crate::memory::Memory;
+use crate::memory::{MOST_EXTENDED_KILOBYTES, Memory};
 use crate::mouse::{self, Mouse, MouseButton};
 
 /// What software a machine has built in.
@@ -76,6 +76,20 @@ pub struct Config {
     /// cursor for it, and still works from the keyboard. A few
     /// programs will not run without one.
     pub mouse: bool,
+    /// How much memory the machine has above the first megabyte, in
+    /// kilobytes. IBM called this extended memory. Only a machine
+    /// with an 80286 can have any, since the older processors have
+    /// no way to address it, and for them this is ignored.
+    ///
+    /// The default is 15,360, which with the first megabyte makes
+    /// the sixteen megabytes an 80286 can reach. That is also the
+    /// most there can be, and a larger number is taken as that.
+    ///
+    /// A machine with an 80286 has the gate on address line 20 that
+    /// a PC AT has, even with no extended memory. The gate starts
+    /// closed, so a program sees memory wrap at one megabyte as it
+    /// does on a PC until it opens the gate.
+    pub extended_memory_kb: u32,
 }
 
 impl Default for Config {
@@ -87,6 +101,7 @@ impl Default for Config {
             ansi: true,
             sample_rate: 48_000,
             mouse: true,
+            extended_memory_kb: MOST_EXTENDED_KILOBYTES,
         }
     }
 }
@@ -131,11 +146,17 @@ impl Emulator {
     /// Builds a machine as [`new`](Self::new) does, with the drives and
     /// the clock in `host`.
     pub fn with_host(config: Config, host: Host) -> Self {
-        // The 80286 has the address lines for sixteen megabytes. The
-        // older processors have them for one.
-        let mut mem = match config.cpu_model {
-            CpuModel::Intel8088 | CpuModel::Intel80186 => Memory::new(),
-            CpuModel::Intel80286 => Memory::with_megabytes(16),
+        // The 80286 has the address lines for sixteen megabytes, and
+        // a machine built around one has a gate on the first line
+        // the older processors lacked. Those have lines for one
+        // megabyte and no gate.
+        let ports = Ports::with_sample_rate(config.sample_rate);
+        let (mut mem, ports) = match config.cpu_model {
+            CpuModel::Intel8088 | CpuModel::Intel80186 => (Memory::new(), ports),
+            CpuModel::Intel80286 => (
+                Memory::with_extended(config.extended_memory_kb),
+                ports.with_gate(),
+            ),
         };
         if config.firmware != Firmware::None {
             bios::install(&mut mem);
@@ -156,7 +177,7 @@ impl Emulator {
         Self {
             cpu: Cpu::new(config.cpu_model),
             mem,
-            ports: Ports::with_sample_rate(config.sample_rate),
+            ports,
             dos,
             mouse,
             host,
@@ -266,6 +287,10 @@ impl Emulator {
         // hear of it before the next one.
         if let Some(access) = self.ports.take_video_access() {
             self.mem.set_video_access(access);
+        }
+        // The same goes for the gate on address line 20.
+        if let Some(open) = self.ports.line_20() {
+            self.mem.set_line_20(open);
         }
         self.cycles += self.cycles_per_step;
 
@@ -1184,6 +1209,51 @@ mod tests {
         emu.mem_mut().load(0x10000, code);
         emu.cpu_mut().regs.set_seg(SegReg::CS, 0x1000);
         emu.cpu_mut().ip = 0;
+    }
+
+    /// Opens the gate on address line 20 through port 92h and stores
+    /// 42h at FFFF:0010, the first byte past one megabyte.
+    const WRITES_PAST_A_MEGABYTE: [u8; 15] = [
+        0xB0, 0x02, //                   MOV AL, 02h
+        0xE6, 0x92, //                   OUT 92h, AL
+        0xB8, 0xFF, 0xFF, //             MOV AX, FFFFh
+        0x8E, 0xD8, //                   MOV DS, AX
+        0xC6, 0x06, 0x10, 0x00, 0x42, // MOV BYTE [0010h], 42h
+        0xF4, //                         HLT
+    ];
+
+    #[test]
+    fn an_80286_reaches_past_a_megabyte_once_the_gate_is_open() {
+        let mut emu = Emulator::new(Config {
+            cpu_model: CpuModel::Intel80286,
+            extended_memory_kb: 64,
+            ..bare()
+        });
+        assert!(!emu.mem().line_20());
+        assert_eq!(emu.mem().extended_kilobytes(), 64);
+        run_from_ram(&mut emu, &WRITES_PAST_A_MEGABYTE);
+
+        for _ in 0..6 {
+            emu.step_instruction().unwrap();
+        }
+
+        assert!(emu.mem().line_20());
+        assert_eq!(emu.mem().read_u8(0x100000), 0x42);
+        assert_eq!(emu.mem().read_u8(0x000000), 0x00);
+    }
+
+    #[test]
+    fn an_8088_has_no_gate_and_wraps_whatever_a_program_does() {
+        let mut emu = Emulator::new(bare());
+        assert_eq!(emu.mem().extended_kilobytes(), 0);
+        run_from_ram(&mut emu, &WRITES_PAST_A_MEGABYTE);
+
+        for _ in 0..6 {
+            emu.step_instruction().unwrap();
+        }
+
+        assert!(!emu.mem().line_20());
+        assert_eq!(emu.mem().read_u8(0x000000), 0x42);
     }
 
     #[test]
