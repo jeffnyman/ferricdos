@@ -122,8 +122,21 @@ pub struct Test {
     pub final_masks: RegisterValues,
     /// The memory the instruction changed, with its new values.
     pub final_ram: Vec<RamEntry>,
+    /// The exception the instruction ended in, if it did.
+    pub exception: Option<Exception>,
     /// A SHA-1 hash that identifies the test across the whole suite.
     pub hash: [u8; 20],
+}
+
+/// An exception an instruction ended in, which the later suites note
+/// so that a reader does not have to work it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exception {
+    /// The number of the exception, which is also its interrupt.
+    pub number: u8,
+    /// Where in memory the processor pushed the flags. Flags an
+    /// instruction leaves undefined are undefined there too.
+    pub flags_address: u32,
 }
 
 impl Test {
@@ -262,6 +275,12 @@ fn test(payload: &mut Reader<'_>) -> Result<Test, MooError> {
                 test.final_ram = state.ram;
             }
             b"HASH" => test.hash.copy_from_slice(chunk.bytes(20)?),
+            b"EXCP" => {
+                test.exception = Some(Exception {
+                    number: chunk.u8()?,
+                    flags_address: chunk.u32()?,
+                });
+            }
             _ => {}
         }
     }
@@ -486,6 +505,39 @@ mod tests {
         assert_eq!(test.final_masks.get(Register::Flags), Some(0xF7FF));
         assert_eq!(test.final_ram, [(0x00400, 0xAB)]);
         assert_eq!(test.hash, [0xAB; 20]);
+    }
+
+    #[test]
+    fn an_exception_is_read_with_where_its_flags_went() {
+        // The test chunk again, with an EXCP chunk on the end: the
+        // exception's number, then the address of the pushed flags.
+        let test = nop_test();
+        let mut payload = test[8..].to_vec();
+        let mut exception = vec![13];
+        exception.extend_from_slice(&0x0004_2B1Du32.to_le_bytes());
+        payload.extend(chunk(b"EXCP", &exception));
+
+        let mut data = header(1, 1);
+        data.extend(chunk(b"META", &[0; 31]));
+        data.extend(chunk(b"TEST", &payload));
+        let file = parse(&data).unwrap();
+
+        assert_eq!(
+            file.tests[0].exception,
+            Some(Exception {
+                number: 13,
+                flags_address: 0x42B1D
+            })
+        );
+    }
+
+    #[test]
+    fn a_test_with_no_exception_says_so() {
+        let mut data = header(1, 1);
+        data.extend(chunk(b"META", &[0; 31]));
+        data.extend(nop_test());
+
+        assert_eq!(parse(&data).unwrap().tests[0].exception, None);
     }
 
     #[test]
