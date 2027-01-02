@@ -6,6 +6,16 @@
 //! Manual. With only 20 address lines, anything carried past bit 19 is lost
 //! and the address wraps around to the bottom of memory.
 //!
+//! The 80286 has 24 address lines and reaches sixteen megabytes. In
+//! real mode it forms an address the same way, but nothing is lost:
+//! a segment of `FFFF` and a large offset reach almost 64 KB past the
+//! first megabyte. Programs written for the older processors had come
+//! to count on the wrap, so the PC AT put a gate on address line 20
+//! (counting from zero), the first one the 8088 did not have. With
+//! the gate closed, line 20 is held low and addresses wrap at one
+//! megabyte as they always had. The gate is described in IBM's
+//! Technical Reference for the Personal Computer AT.
+//!
 //! Not all of that megabyte is memory a program can change. On a PC the
 //! top of it holds ROM, the chips with the machine's built-in software.
 //! The processor reads ROM like any other memory, and writing to it does
@@ -26,17 +36,34 @@ pub const ADDRESS_SPACE: usize = 1 << 20;
 
 const ADDRESS_MASK: u32 = (1 << 20) - 1;
 
-/// Turns a segment and an offset into a physical address.
+/// Address line 20, the one the PC AT's gate holds low.
+const LINE_20: u32 = 1 << 20;
+
+/// Turns a segment and an offset into a physical address in the first
+/// megabyte, wrapping at the top of it as an 8088 does.
 pub fn physical_address(segment: u16, offset: u16) -> u32 {
-    ((u32::from(segment) << 4) + u32::from(offset)) & ADDRESS_MASK
+    linear_address(segment, offset) & ADDRESS_MASK
 }
 
-/// The first megabyte of memory.
+/// Turns a segment and an offset into an address without wrapping at
+/// one megabyte. This is what the processor puts on its address
+/// lines. Whether there are enough lines to carry it, and whether
+/// line 20 is let through, is up to [`Memory`].
+pub fn linear_address(segment: u16, offset: u16) -> u32 {
+    (u32::from(segment) << 4) + u32::from(offset)
+}
+
+/// The machine's memory.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Memory {
     ram: Vec<u8>,
-    /// Where ROM starts. From here to the top, writes are ignored. With
-    /// no ROM this is the size of the address space, past every address.
+    /// Which bits of an address count. Every bit above the last
+    /// address line is clear, and bit 20 is clear while the gate on
+    /// that line is closed.
+    address_mask: u32,
+    /// Where ROM starts. From here to the top of the first megabyte,
+    /// writes are ignored. With no ROM this is one megabyte, past
+    /// every address that could be ROM.
     rom_start: usize,
     /// The video adapter's own memory, which takes the place of part
     /// of the address space while the adapter is in one of the EGA's
@@ -45,13 +72,47 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// Creates a megabyte of memory, filled with zeros.
+    /// Creates a megabyte of memory, filled with zeros, on twenty
+    /// address lines: the memory of an 8088.
     pub fn new() -> Self {
+        Self::with_megabytes(1)
+    }
+
+    /// Creates memory of a size in megabytes, filled with zeros, on
+    /// as many address lines as it takes to reach all of it. The size
+    /// is rounded up to a power of two, and is at least one megabyte
+    /// and at most sixteen.
+    ///
+    /// With more than one megabyte there is a gate on address line
+    /// 20, and it starts out closed: addresses wrap at one megabyte
+    /// until [`set_line_20`](Self::set_line_20) opens it.
+    pub fn with_megabytes(megabytes: usize) -> Self {
+        let size = megabytes.clamp(1, 16).next_power_of_two() * ADDRESS_SPACE;
         Self {
-            ram: vec![0; ADDRESS_SPACE],
+            ram: vec![0; size],
+            address_mask: (size as u32 - 1) & !LINE_20 | ADDRESS_MASK,
             rom_start: ADDRESS_SPACE,
             video: VideoMemory::new(),
         }
+    }
+
+    /// Opens or closes the gate on address line 20. Closed, every
+    /// address has that bit taken as zero. A machine with one
+    /// megabyte has no such line and nothing changes.
+    pub fn set_line_20(&mut self, open: bool) {
+        if self.ram.len() <= ADDRESS_SPACE {
+            return;
+        }
+        if open {
+            self.address_mask |= LINE_20;
+        } else {
+            self.address_mask &= !LINE_20;
+        }
+    }
+
+    /// Whether the gate on address line 20 is open.
+    pub fn line_20(&self) -> bool {
+        self.address_mask & LINE_20 != 0
     }
 
     /// Tells video memory how the adapter's registers are set. The
@@ -85,33 +146,35 @@ impl Memory {
     /// [`write_u16`](Self::write_u16) leave those bytes alone. Only
     /// [`load`](Self::load) still changes them.
     pub fn set_rom_start(&mut self, address: u32) {
-        self.rom_start = Self::index(address);
+        self.rom_start = (address & ADDRESS_MASK) as usize;
     }
 
-    /// Reads the byte at a physical address. Addresses wrap at one megabyte.
+    /// Reads the byte at a physical address. Addresses wrap at the
+    /// top of what the address lines reach.
     ///
     /// While the video adapter is in a graphics mode that uses its
     /// planes, an address in its window reads from those, by the
     /// adapter's rules.
     pub fn read_u8(&self, address: u32) -> u8 {
-        let address = address & ADDRESS_MASK;
+        let address = address & self.address_mask;
         if self.video.claims(address) {
             return self.video.read(address);
         }
         self.ram[address as usize]
     }
 
-    /// Writes the byte at a physical address. Addresses wrap at one megabyte.
+    /// Writes the byte at a physical address. Addresses wrap as for
+    /// a read.
     ///
     /// A write to ROM is ignored, which is what the hardware does with
     /// one.
     pub fn write_u8(&mut self, address: u32, value: u8) {
-        let address = address & ADDRESS_MASK;
+        let address = address & self.address_mask;
         if self.video.claims(address) {
             return self.video.write(address, value);
         }
         let index = address as usize;
-        if index < self.rom_start {
+        if !(self.rom_start..ADDRESS_SPACE).contains(&index) {
             self.ram[index] = value;
         }
     }
@@ -137,13 +200,9 @@ impl Memory {
     pub fn load(&mut self, address: u32, bytes: &[u8]) {
         let mut address = address;
         for &byte in bytes {
-            self.ram[Self::index(address)] = byte;
+            self.ram[(address & self.address_mask) as usize] = byte;
             address = address.wrapping_add(1);
         }
-    }
-
-    fn index(address: u32) -> usize {
-        (address & ADDRESS_MASK) as usize
     }
 }
 
@@ -337,6 +396,90 @@ mod tests {
         assert_eq!(mem.read_u16(0xA0002), 0xBEEF);
         assert_eq!(mem.video().plane(2)[0], 0xEF);
         assert_eq!(mem.video().plane(3)[0], 0xBE);
+    }
+
+    #[test]
+    fn a_linear_address_is_not_wrapped() {
+        assert_eq!(linear_address(0x1234, 0x0005), 0x12345);
+        assert_eq!(linear_address(0xFFFF, 0x0010), 0x100000);
+        assert_eq!(linear_address(0xFFFF, 0xFFFF), 0x10FFEF);
+    }
+
+    #[test]
+    fn one_megabyte_has_no_line_20_to_open() {
+        let mut mem = Memory::new();
+        mem.set_line_20(true);
+        assert!(!mem.line_20());
+
+        mem.write_u8(0x100000, 0x42);
+        assert_eq!(mem.read_u8(0x000000), 0x42);
+    }
+
+    #[test]
+    fn more_memory_starts_with_line_20_closed() {
+        let mut mem = Memory::with_megabytes(16);
+        assert!(!mem.line_20());
+
+        // The megabyte above the first is the first one over again.
+        mem.write_u8(0x100000, 0x42);
+        assert_eq!(mem.read_u8(0x000000), 0x42);
+        // Only that one line is held. The megabyte after is its own.
+        mem.write_u8(0x200000, 0x43);
+        assert_eq!(mem.read_u8(0x000000), 0x42);
+        assert_eq!(mem.read_u8(0x300000), 0x43);
+    }
+
+    #[test]
+    fn opening_line_20_reaches_the_memory_above_a_megabyte() {
+        let mut mem = Memory::with_megabytes(16);
+        mem.set_line_20(true);
+        assert!(mem.line_20());
+
+        mem.write_u8(0x100000, 0x42);
+        assert_eq!(mem.read_u8(0x100000), 0x42);
+        assert_eq!(mem.read_u8(0x000000), 0x00);
+        mem.write_u16(0xFFFFFF, 0xBEEF);
+        assert_eq!(mem.read_u8(0xFFFFFF), 0xEF);
+        assert_eq!(mem.read_u8(0x000000), 0xBE);
+
+        // Closing it again hides that memory without losing it.
+        mem.set_line_20(false);
+        assert_eq!(mem.read_u8(0x100000), 0xBE);
+        mem.set_line_20(true);
+        assert_eq!(mem.read_u8(0x100000), 0x42);
+    }
+
+    #[test]
+    fn a_size_is_rounded_up_to_what_address_lines_can_reach() {
+        // Three megabytes take the lines of four.
+        let mut mem = Memory::with_megabytes(3);
+        mem.set_line_20(true);
+        mem.write_u8(0x3FFFFF, 0x42);
+        assert_eq!(mem.read_u8(0x3FFFFF), 0x42);
+        mem.write_u8(0x400000, 0x43);
+        assert_eq!(mem.read_u8(0x000000), 0x43);
+    }
+
+    #[test]
+    fn rom_is_only_in_the_first_megabyte() {
+        let mut mem = Memory::with_megabytes(2);
+        mem.set_line_20(true);
+        mem.set_rom_start(0xF0000);
+
+        mem.write_u8(0x0F0000, 0x42);
+        assert_eq!(mem.read_u8(0x0F0000), 0x00);
+        mem.write_u8(0x1F0000, 0x42);
+        assert_eq!(mem.read_u8(0x1F0000), 0x42);
+    }
+
+    #[test]
+    fn the_video_window_is_only_in_the_first_megabyte() {
+        let mut mem = Memory::with_megabytes(2);
+        mem.set_line_20(true);
+        mem.set_video_access(planar());
+        mem.write_u8(0x1A_0000, 0x42);
+        assert_eq!(mem.read_u8(0x1A_0000), 0x42);
+        assert!(mem.video().plane(0).iter().all(|&byte| byte == 0));
     }
 
     #[test]
