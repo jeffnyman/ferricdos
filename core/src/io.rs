@@ -10,7 +10,8 @@
 //! IBM's Technical Reference for the Personal Computer. The two ports
 //! that belong to a later machine, the PC AT's keyboard controller
 //! command port and the PS/2's system control port A, are where
-//! IBM's references for those machines put them.
+//! IBM's references for those machines put them. So is the PC AT's
+//! second interrupt controller.
 
 use crate::a20::Gate;
 use crate::keyboard::Keyboard;
@@ -77,6 +78,14 @@ pub const UNCONNECTED: u8 = 0xFF;
 /// one after it.
 const PIC_BASE: u16 = 0x0020;
 
+/// The first of the two ports of the PC AT's second interrupt
+/// controller.
+const SECOND_PIC_BASE: u16 = 0x00A0;
+
+/// The request line of the first interrupt controller that the
+/// second one's output is wired to.
+const CASCADE_LINE: u8 = 2;
+
 /// The first of the timer's four ports.
 const PIT_BASE: u16 = 0x0040;
 
@@ -137,8 +146,12 @@ pub struct Ports {
     /// third counter and to one bit of the peripheral interface.
     speaker: Speaker,
     /// The gate on address line 20, on a machine whose processor has
-    /// such a line. See [`with_gate`](Self::with_gate).
+    /// such a line. See [`at_class`](Self::at_class).
     gate: Option<Gate>,
+    /// The second interrupt controller, on the same kind of machine.
+    /// Its request lines are numbered 8 to 15, and its output is
+    /// wired to line 2 of the first.
+    second_pic: Option<Pic>,
     /// Cycles that have gone by without yet adding up to a timer pulse.
     spare_cycles: u64,
 }
@@ -159,16 +172,36 @@ impl Ports {
         }
     }
 
-    /// Adds the gate on address line 20 that a PC AT has, and the
-    /// ports a program works it through: the keyboard controller's
-    /// at 60h and 64h, and port 92h. Without it those two ports are
-    /// unconnected, as they are on a PC XT.
+    /// Adds what a PC AT has that a PC XT does not, as far as it has
+    /// been built:
     ///
-    /// The rest of the machine stays a PC XT's. The keyboard still
-    /// comes in through the peripheral interface.
-    pub fn with_gate(mut self) -> Self {
+    /// - The gate on address line 20, and the ports a program works
+    ///   it through: the keyboard controller's at 60h and 64h, and
+    ///   port 92h.
+    /// - A second interrupt controller at ports A0h and A1h, with
+    ///   request lines 8 to 15.
+    ///
+    /// Without this those ports are unconnected, as they are on a PC
+    /// XT. The rest of the machine stays a PC XT's either way. The
+    /// keyboard still comes in through the peripheral interface.
+    pub fn at_class(mut self) -> Self {
         self.gate = Some(Gate::new());
+        self.second_pic = Some(Pic::new());
         self
+    }
+
+    /// Whether the machine has a second interrupt controller.
+    pub(crate) fn has_second_interrupt_controller(&self) -> bool {
+        self.second_pic.is_some()
+    }
+
+    /// Carries the second interrupt controller's output to the line
+    /// of the first that it is wired to. This has to follow anything
+    /// that could change that output.
+    fn carry_cascade(&mut self) {
+        if let Some(second) = &self.second_pic {
+            self.pic.set_line(CASCADE_LINE, second.interrupt_pending());
+        }
     }
 
     /// Whether the gate on address line 20 is open, or `None` on a
@@ -243,8 +276,16 @@ impl Ports {
     /// Raises or lowers an interrupt request line, for a device that
     /// is not one of the machine's own: the mouse driver stands in
     /// for a mouse this way.
+    ///
+    /// Lines 8 to 15 are the second controller's. On a machine with
+    /// only one controller they lead nowhere.
     pub(crate) fn request_interrupt(&mut self, line: u8, high: bool) {
-        self.pic.set_line(line, high);
+        if line < 8 {
+            self.pic.set_line(line, high);
+        } else if let Some(second) = &mut self.second_pic {
+            second.set_line(line - 8, high);
+            self.carry_cascade();
+        }
     }
 
     pub(crate) fn frames(&self) -> u64 {
@@ -325,6 +366,10 @@ impl IoBus for Ports {
         match port {
             PIC_BASE..=0x0021 => self.pic.read((port - PIC_BASE) as u8),
             PIT_BASE..=0x0043 => self.pit.read((port - PIT_BASE) as u8),
+            SECOND_PIC_BASE..=0x00A1 => match &mut self.second_pic {
+                Some(second) => second.read((port - SECOND_PIC_BASE) as u8),
+                None => UNCONNECTED,
+            },
             KEYBOARD_CONTROLLER | SYSTEM_CONTROL_A => match &self.gate {
                 Some(gate) if port == KEYBOARD_CONTROLLER => gate.read_status(),
                 Some(gate) => gate.read_fast(),
@@ -350,6 +395,14 @@ impl IoBus for Ports {
         match port {
             PIC_BASE..=0x0021 => self.pic.write((port - PIC_BASE) as u8, value),
             PIT_BASE..=0x0043 => self.pit.write((port - PIT_BASE) as u8, value),
+            SECOND_PIC_BASE..=0x00A1 => {
+                if let Some(second) = &mut self.second_pic {
+                    second.write((port - SECOND_PIC_BASE) as u8, value);
+                    // A new mask or an end of interrupt can raise or
+                    // drop its output.
+                    self.carry_cascade();
+                }
+            }
             KEYBOARD_CONTROLLER => {
                 if let Some(gate) = &mut self.gate {
                     gate.write_command(value);
@@ -384,8 +437,36 @@ impl InterruptLine for Ports {
         self.pic.interrupt_pending()
     }
 
+    /// With one controller, the controller answers. With two, the
+    /// first says which line the request came in on, and if that is
+    /// a line it was told has a controller behind it, that controller
+    /// gives the interrupt number.
     fn acknowledge(&mut self) -> u8 {
-        self.pic.acknowledge()
+        let Some(second) = &mut self.second_pic else {
+            return self.pic.acknowledge();
+        };
+        let Some(line) = self.pic.acknowledge_line() else {
+            // Nothing to deliver: the controller's own answer for
+            // that.
+            return self.pic.acknowledge();
+        };
+        if !self.pic.has_controller_on(line) {
+            return self.pic.vector(line);
+        }
+        // Only line 2 has a controller wired to it, and that
+        // controller answers only to the line it was told it is on.
+        // If the two were set up to disagree, nothing drives the
+        // data lines.
+        if line != CASCADE_LINE || !second.answers_on(line) {
+            return UNCONNECTED;
+        }
+        let number = second.acknowledge();
+        // Its output drops as it answers, and comes back up if it
+        // has another request to deliver, which the first controller
+        // sees as a new one.
+        self.pic.set_line(CASCADE_LINE, false);
+        self.carry_cascade();
+        number
     }
 }
 
@@ -458,9 +539,167 @@ mod tests {
         assert_eq!(ports, Ports::new());
     }
 
+    /// The ports of a machine with two interrupt controllers, set up
+    /// as an AT's BIOS does it: interrupts 08h to 0Fh from the first
+    /// and 70h to 77h from the second, which is behind line 2, and
+    /// nothing masked.
+    fn ports_with_two_controllers() -> Ports {
+        let mut ports = Ports::new().at_class();
+        for (port, value) in [
+            (0x20, 0x11),
+            (0x21, 0x08),
+            (0x21, 0x04),
+            (0x21, 0x01),
+            (0x21, 0x00),
+            (0xA0, 0x11),
+            (0xA1, 0x70),
+            (0xA1, 0x02),
+            (0xA1, 0x01),
+            (0xA1, 0x00),
+        ] {
+            ports.write_u8(port, value);
+        }
+        ports
+    }
+
+    #[test]
+    fn a_machine_with_one_controller_has_nothing_at_port_a0h() {
+        let mut ports = Ports::new();
+        set_up_interrupt_controller(&mut ports);
+
+        ports.write_u8(0xA0, 0x11);
+        assert_eq!(ports.read_u8(0xA0), UNCONNECTED);
+        assert_eq!(ports.read_u8(0xA1), UNCONNECTED);
+
+        // And lines 8 to 15 lead nowhere.
+        ports.request_interrupt(8, true);
+        assert!(!ports.interrupt_pending());
+        assert!(!ports.has_second_interrupt_controller());
+    }
+
+    #[test]
+    fn a_request_on_the_second_controller_gets_its_interrupt_number() {
+        let mut ports = ports_with_two_controllers();
+        assert!(ports.has_second_interrupt_controller());
+
+        ports.request_interrupt(8, true);
+
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x70);
+        // Both controllers have it in service: the second its line
+        // 0, the first the line the second is behind.
+        ports.write_u8(0xA0, 0x0B);
+        assert_eq!(ports.read_u8(0xA0), 0x01);
+        ports.write_u8(0x20, 0x0B);
+        assert_eq!(ports.read_u8(0x20), 0x04);
+    }
+
+    #[test]
+    fn the_second_controller_ranks_between_lines_1_and_3() {
+        let mut ports = ports_with_two_controllers();
+
+        ports.request_interrupt(3, true);
+        ports.request_interrupt(15, true);
+        ports.request_interrupt(1, true);
+
+        assert_eq!(ports.acknowledge(), 0x09);
+        ports.write_u8(0x20, 0x20);
+        assert_eq!(ports.acknowledge(), 0x77);
+        ports.write_u8(0xA0, 0x20);
+        ports.write_u8(0x20, 0x20);
+        assert_eq!(ports.acknowledge(), 0x0B);
+    }
+
+    #[test]
+    fn both_controllers_have_to_be_told_an_interrupt_is_over() {
+        let mut ports = ports_with_two_controllers();
+        ports.request_interrupt(8, true);
+        assert_eq!(ports.acknowledge(), 0x70);
+        ports.request_interrupt(8, false);
+
+        // Ended on the first only, the second still has line 8 in
+        // service and will not deliver it again.
+        ports.write_u8(0x20, 0x20);
+        ports.request_interrupt(8, true);
+        assert!(!ports.interrupt_pending());
+
+        // Ended on the second as well, the request comes through.
+        ports.write_u8(0xA0, 0x20);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x70);
+    }
+
+    #[test]
+    fn a_second_request_waiting_on_the_second_controller_is_not_lost() {
+        let mut ports = ports_with_two_controllers();
+        ports.request_interrupt(9, true);
+        ports.request_interrupt(12, true);
+
+        assert_eq!(ports.acknowledge(), 0x71);
+        ports.write_u8(0xA0, 0x20);
+        ports.write_u8(0x20, 0x20);
+
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x74);
+    }
+
+    #[test]
+    fn masking_on_the_second_controller_holds_a_request_back() {
+        let mut ports = ports_with_two_controllers();
+        ports.write_u8(0xA1, 0x01);
+        assert_eq!(ports.read_u8(0xA1), 0x01);
+
+        ports.request_interrupt(8, true);
+        assert!(!ports.interrupt_pending());
+
+        ports.write_u8(0xA1, 0x00);
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x70);
+    }
+
+    #[test]
+    fn masking_line_2_holds_the_whole_second_controller_back() {
+        let mut ports = ports_with_two_controllers();
+        ports.write_u8(0x21, 0x04);
+
+        ports.request_interrupt(8, true);
+        assert!(!ports.interrupt_pending());
+
+        ports.write_u8(0x21, 0x00);
+        assert!(ports.interrupt_pending());
+    }
+
+    #[test]
+    fn a_first_controller_set_up_on_its_own_sees_the_second_as_line_2() {
+        // A program written for a PC XT sets the first controller up
+        // the old way. To it the second controller is a device.
+        let mut ports = ports_with_two_controllers();
+        set_up_interrupt_controller(&mut ports);
+
+        ports.request_interrupt(8, true);
+
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), 0x0A);
+    }
+
+    #[test]
+    fn controllers_that_disagree_about_the_line_give_no_number() {
+        let mut ports = ports_with_two_controllers();
+        // The second is told it is on line 5.
+        ports.write_u8(0xA0, 0x11);
+        for value in [0x70, 0x05, 0x01, 0x00] {
+            ports.write_u8(0xA1, value);
+        }
+
+        ports.request_interrupt(8, true);
+
+        assert!(ports.interrupt_pending());
+        assert_eq!(ports.acknowledge(), UNCONNECTED);
+    }
+
     #[test]
     fn port_92h_works_the_gate() {
-        let mut ports = Ports::new().with_gate();
+        let mut ports = Ports::new().at_class();
         assert_eq!(ports.line_20(), Some(false));
 
         ports.write_u8(0x0092, 0x02);
@@ -473,7 +712,7 @@ mod tests {
 
     #[test]
     fn the_keyboard_controller_works_the_gate() {
-        let mut ports = Ports::new().with_gate();
+        let mut ports = Ports::new().at_class();
 
         // The way a program does it: wait until the controller is
         // not busy, send the command, wait, send the byte.
@@ -490,7 +729,7 @@ mod tests {
 
     #[test]
     fn the_output_port_is_read_ahead_of_the_keyboard() {
-        let mut ports = Ports::new().with_gate();
+        let mut ports = Ports::new().at_class();
         // Letting go of the keyboard's clock resets the keyboard,
         // and it answers AAh.
         ports.write_u8(0x0061, 0x40);
@@ -508,7 +747,7 @@ mod tests {
 
     #[test]
     fn the_bios_can_work_the_gate_directly() {
-        let mut ports = Ports::new().with_gate();
+        let mut ports = Ports::new().at_class();
 
         assert!(ports.set_line_20(true));
         assert_eq!(ports.line_20(), Some(true));

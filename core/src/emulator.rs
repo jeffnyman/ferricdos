@@ -155,7 +155,7 @@ impl Emulator {
             CpuModel::Intel8088 | CpuModel::Intel80186 => (Memory::new(), ports),
             CpuModel::Intel80286 => (
                 Memory::with_extended(config.extended_memory_kb),
-                ports.with_gate(),
+                ports.at_class(),
             ),
         };
         if config.firmware != Firmware::None {
