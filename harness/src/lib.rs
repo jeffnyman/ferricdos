@@ -12,5 +12,6 @@ pub mod moo;
 pub mod screen;
 pub mod session;
 pub mod single_step;
+pub mod suite;
 pub mod trace;
 pub mod wav;

@@ -6,6 +6,7 @@
 //! then looks at what a person would see, which is the program's
 //! return code and the screen.
 
+use ferricdos::cpu::CpuModel;
 use ferricdos::host::{DateTime, DosError};
 use ferricdos::{Config, MouseButton};
 use ferricdos_harness::guest::{F1, Guest};
@@ -1899,4 +1900,70 @@ fn a_program_plays_a_note_on_the_speaker_and_stops_it() {
     guest.type_text("x");
     guest.step_frame();
     assert_eq!(guest.emulator().exit_code(), Some(0));
+}
+
+// --- The processor ---------------------------------------------------------
+
+/// A program that works out what processor it is on, the way Intel's
+/// application note AP-485 says to: it tries to clear the top four
+/// bits of the flags and looks at whether they stayed set. Its return
+/// code has bit 0 set if they cleared, and bit 1 set if `PUSH SP`
+/// stored the stack pointer from before the push. An 80286 does both.
+const NAMES_ITS_PROCESSOR: [u8; 33] = [
+    0x9C, //             0100: PUSHF
+    0x58, //             0101: POP AX
+    0x25, 0xFF, 0x0F, // 0102: AND AX, 0FFFh
+    0x50, //             0105: PUSH AX
+    0x9D, //             0106: POPF
+    0x9C, //             0107: PUSHF
+    0x58, //             0108: POP AX
+    0x25, 0x00, 0xF0, // 0109: AND AX, F000h
+    0x3D, 0x00, 0xF0, // 010C: CMP AX, F000h
+    0xB0, 0x00, //       010F: MOV AL, 0
+    0x74, 0x02, //       0111: JE stack       ; still set: an 8088
+    0xB0, 0x01, //       0113: MOV AL, 1
+    0x54, //             0115: stack: PUSH SP
+    0x5B, //             0116: POP BX
+    0x39, 0xE3, //       0117: CMP BX, SP
+    0x75, 0x02, //       0119: JNE done
+    0x0C, 0x02, //       011B: OR AL, 2
+    0xB4, 0x4C, //       011D: done: MOV AH, 4Ch
+    0xCD, 0x21, //       011F: INT 21h
+];
+
+/// Runs a program on a machine with a processor of the test's choosing.
+fn run_on(cpu_model: CpuModel, image: &[u8]) -> Option<u8> {
+    let config = Config {
+        cpu_model,
+        ..Config::default()
+    };
+    let mut guest = Guest::with_config(config, DateTime::EARLIEST, &[("TEST.COM", image)]);
+    guest.run("C:\\TEST.COM", "").unwrap()
+}
+
+#[test]
+fn a_program_can_tell_an_80286_from_the_processors_before_it() {
+    assert_eq!(run_on(CpuModel::Intel8088, &NAMES_ITS_PROCESSOR), Some(0));
+    assert_eq!(run_on(CpuModel::Intel80186, &NAMES_ITS_PROCESSOR), Some(0));
+    assert_eq!(run_on(CpuModel::Intel80286, &NAMES_ITS_PROCESSOR), Some(3));
+}
+
+#[test]
+fn an_80286_sends_a_program_that_runs_off_its_segment_to_interrupt_13() {
+    // The program points interrupt 0Dh at its own routine, then reads
+    // a word at offset FFFFh. The routine ends the program with 13.
+    // On an 8088 the read wraps around and the program ends with 0.
+    let image = [
+        0xB8, 0x0D, 0x25, // 0100: MOV AX, 250Dh
+        0xBA, 0x12, 0x01, // 0103: MOV DX, 0112h
+        0xCD, 0x21, //       0106: INT 21h        ; set vector 0Dh
+        0xBB, 0xFF, 0xFF, // 0108: MOV BX, FFFFh
+        0x8B, 0x07, //       010B: MOV AX, [BX]
+        0xB8, 0x00, 0x4C, // 010D: MOV AX, 4C00h
+        0xCD, 0x21, //       0110: INT 21h
+        0xB8, 0x0D, 0x4C, // 0112: MOV AX, 4C0Dh
+        0xCD, 0x21, //       0115: INT 21h
+    ];
+    assert_eq!(run_on(CpuModel::Intel8088, &image), Some(0));
+    assert_eq!(run_on(CpuModel::Intel80286, &image), Some(13));
 }

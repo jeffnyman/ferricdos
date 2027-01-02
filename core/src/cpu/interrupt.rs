@@ -43,6 +43,19 @@ pub(super) const OVERFLOW: u8 = 4;
 /// outside its limits.
 pub(super) const BOUND_RANGE: u8 = 5;
 
+/// The exception the 80286 raises for an instruction it does not
+/// have.
+pub(super) const INVALID_OPCODE: u8 = 6;
+
+/// The exception the 80286 raises for a coprocessor instruction when
+/// it has been told there is no coprocessor.
+pub(super) const NO_COPROCESSOR: u8 = 7;
+
+/// The exception the 80286 raises when an access runs off the end of
+/// a segment, and for whatever else is not allowed and has no
+/// exception of its own.
+pub(super) const GENERAL_PROTECTION: u8 = 13;
+
 impl Cpu {
     /// Asks the processor for a non-maskable interrupt.
     ///
@@ -92,7 +105,9 @@ impl Cpu {
     ///
     /// The routine's address comes from the interrupt vector table, which
     /// starts at address 0 and holds a four-byte far pointer per interrupt:
-    /// an offset, then a segment.
+    /// an offset, then a segment. On the 80286 the table is wherever
+    /// `LIDT` last put it, which is still address 0 unless a program has
+    /// moved it. The table's limit is not checked.
     ///
     /// An interrupt is also the only thing short of a reset that gets a
     /// halted processor going again.
@@ -102,11 +117,11 @@ impl Cpu {
         // The processor reads the routine's address before it pushes
         // anything. The order only shows when the stack sits on top of the
         // table, so that the pushes overwrite the very entry being used.
-        let entry = u32::from(vector) * 4;
+        let entry = self.interrupts.base + u32::from(vector) * 4;
         let offset = mem.read_u16(entry);
         let segment = mem.read_u16(entry + 2);
 
-        self.push16(mem, self.flags.image());
+        self.push16(mem, self.flags_image());
         self.flags.remove(Flags::IF | Flags::TF);
         self.push16(mem, self.regs.seg(SegReg::CS));
         self.push16(mem, self.ip);

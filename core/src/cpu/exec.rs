@@ -10,9 +10,10 @@ use super::interrupt;
 use super::modrm::{Operand, Width};
 use super::shift::ShiftOp;
 use super::string::{Repeat, StringOp, StringOutcome};
+use super::system::status;
 use super::{Cpu, CpuModel, Flags, Reg8, Reg16, SegReg};
 use crate::io::{InterruptLine, IoBus};
-use crate::memory::{Memory, physical_address};
+use crate::memory::{Memory, linear_address};
 
 /// Why the processor could not execute an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,9 @@ pub enum StepError {
     /// processor in this state hangs. The processor is left exactly as it
     /// was.
     EndlessPrefixes,
+    /// The program asked an 80286 to enter protected mode, which is not
+    /// built. The processor is left exactly as it was.
+    ProtectedMode,
 }
 
 impl fmt::Display for StepError {
@@ -36,6 +40,9 @@ impl fmt::Display for StepError {
             Self::EndlessPrefixes => {
                 write!(f, "the code segment holds nothing but prefixes")
             }
+            Self::ProtectedMode => {
+                write!(f, "the program tried to enter protected mode")
+            }
         }
     }
 }
@@ -45,6 +52,10 @@ impl std::error::Error for StepError {}
 /// The number of bytes in a segment, which is as far as `IP` can go before
 /// it is back where it started.
 const CODE_SEGMENT_SIZE: u32 = 0x1_0000;
+
+/// The most bytes an instruction can have on the 80286, prefixes
+/// included. A longer one raises an exception.
+const LONGEST_INSTRUCTION: u16 = 10;
 
 impl Cpu {
     /// Executes the instruction at `CS:IP`.
@@ -59,7 +70,7 @@ impl Cpu {
     ///
     /// If the instruction cannot be executed, the processor is left as it
     /// was, with `IP` back at the start of the instruction.
-    pub(crate) fn step_instruction(
+    pub fn step_instruction(
         &mut self,
         mem: &mut Memory,
         io: &mut (impl IoBus + InterruptLine),
@@ -79,9 +90,23 @@ impl Cpu {
         // exactly one instruction of the program it is stepping.
         let trap = self.flags.contains(Flags::TF);
         let start_ip = self.ip;
+        // What an exception has to put back. See `fault`.
+        self.settle();
 
         match self.execute(mem, io) {
             Ok(()) => {
+                if let Some(exception) = self.work.fault.take() {
+                    // The instruction could not be carried out. The
+                    // registers go back to what they were, and the
+                    // exception's routine is handed the address of the
+                    // instruction itself, so that returning from the
+                    // routine tries it again.
+                    (self.regs, self.flags) = self.work.undo;
+                    self.ip = start_ip;
+                    self.hold_off = false;
+                    self.interrupt(mem, exception);
+                    return Ok(());
+                }
                 if trap && !self.hold_off {
                     self.interrupt(mem, interrupt::SINGLE_STEP);
                 }
@@ -92,8 +117,62 @@ impl Cpu {
                 // and decoding changes nothing but IP.
                 self.ip = start_ip;
                 self.hold_off = held_off;
+                self.work.fault.set(None);
                 Err(error)
             }
+        }
+    }
+
+    /// Notes that the instruction being executed has run into an
+    /// exception, on a processor that has them.
+    ///
+    /// The 80286 checks what an instruction is about to do, and when
+    /// it cannot be done the processor abandons the instruction and
+    /// raises an exception: an interrupt whose return address is the
+    /// instruction itself. Intel's iAPX 286 Programmer's Reference
+    /// Manual lists them with the interrupts, and says for each
+    /// instruction which it can raise.
+    ///
+    /// Here the instruction is not stopped in its tracks. It runs to
+    /// its end with nothing more written to memory, and then
+    /// [`step_instruction`](Self::step_instruction) puts the registers
+    /// back as they were and raises the exception. The first
+    /// exception an instruction runs into is the one that counts.
+    pub(super) fn fault(&self, exception: u8) {
+        if self.work.fault.get().is_none() {
+            self.work.fault.set(Some(exception));
+        }
+    }
+
+    /// Makes what the instruction has done to the registers and
+    /// flags so far stay done, even if it runs into an exception
+    /// later.
+    ///
+    /// An exception puts the registers back as they were when the
+    /// instruction started, with a few exceptions of its own: the
+    /// 80286 does some things before it finds out that an instruction
+    /// cannot finish, and leaves them done. A `POP` into memory has
+    /// already moved SP when the write turns out to be impossible,
+    /// for one. Its recorded tests show which.
+    pub(super) fn settle(&mut self) {
+        self.work.undo = (self.regs, self.flags);
+    }
+
+    /// Whether the instruction being executed has run into an
+    /// exception and is only running out.
+    pub(super) fn faulted(&self) -> bool {
+        self.work.fault.get().is_some()
+    }
+
+    /// Raises the exception for an instruction the processor does not
+    /// have, or refuses the instruction on a processor with no such
+    /// exception.
+    fn invalid_opcode(&self, opcode: u8) -> Result<(), StepError> {
+        if self.has_exceptions() {
+            self.fault(interrupt::INVALID_OPCODE);
+            Ok(())
+        } else {
+            Err(StepError::UnimplementedOpcode(opcode))
         }
     }
 
@@ -114,6 +193,7 @@ impl Cpu {
         // Prefixes come first, in any number and any order. If more than one
         // segment override is given, the last one is the one that counts.
         let start_ip = self.ip;
+        self.work.fetched = 0;
         let mut segment_override = None;
         let mut repeat = None;
         let mut prefixes = 0u32;
@@ -147,6 +227,39 @@ impl Cpu {
         // Where a memory operand lives when the instruction's default is DS.
         let data_segment = segment_override.unwrap_or(SegReg::DS);
 
+        let outcome = self.execute_opcode(
+            mem,
+            io,
+            opcode,
+            start_ip,
+            segment_override,
+            data_segment,
+            repeat,
+        );
+        // The 80286 will not execute an instruction longer than ten
+        // bytes, which takes a pile of prefixes to write. Reading the
+        // eleventh byte stopped anything from being written, and this
+        // exception takes the place of any other the instruction ran
+        // into on the way.
+        if self.has_exceptions() && self.work.fetched > LONGEST_INSTRUCTION {
+            self.work.fault.set(Some(interrupt::GENERAL_PROTECTION));
+        }
+        outcome
+    }
+
+    /// Executes the instruction that starts with `opcode`, whose
+    /// prefixes have been read.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_opcode(
+        &mut self,
+        mem: &mut Memory,
+        io: &mut (impl IoBus + InterruptLine),
+        opcode: u8,
+        start_ip: u16,
+        segment_override: Option<SegReg>,
+        data_segment: SegReg,
+        repeat: Option<Repeat>,
+    ) -> Result<(), StepError> {
         match opcode {
             // ADD, OR, ADC, SBB, AND, SUB, XOR, and CMP share one layout.
             // Bits 3-5 of the opcode pick the operation and the low three
@@ -208,6 +321,12 @@ impl Cpu {
                 self.hold_off_interrupts();
             }
 
+            // On the 80286 it begins the instructions that look after
+            // protected mode.
+            0x0F if self.has_exceptions() => {
+                return self.system_instruction(mem, segment_override);
+            }
+
             // The adjustments that repair AL after decimal arithmetic. They
             // sit in the gaps the arithmetic block leaves.
             0x27 => self.decimal_adjust_after_add(),
@@ -230,7 +349,7 @@ impl Cpu {
             // PUSH and POP a 16-bit register, named by the low three bits.
             0x50..=0x57 => {
                 let register = Reg16::from_encoding(opcode);
-                let value = if register == Reg16::SP {
+                let value = if register == Reg16::SP && !self.has_exceptions() {
                     // PUSH SP stores the value SP has after the push has
                     // lowered it. The 80286 changed this to the value before.
                     self.regs.get16(Reg16::SP).wrapping_sub(2)
@@ -270,15 +389,19 @@ impl Cpu {
             0x62 => {
                 let modrm = self.fetch_modrm(mem, segment_override);
                 let Operand::Memory { segment, offset } = modrm.operand else {
-                    return Err(StepError::UnimplementedOpcode(opcode));
+                    return self.invalid_opcode(opcode);
                 };
                 let index = self.regs.get16(Reg16::from_encoding(modrm.reg)) as i16;
                 let lower = self.read_mem16(mem, segment, offset) as i16;
                 let upper = self.read_mem16(mem, segment, offset.wrapping_add(2)) as i16;
 
                 if index < lower || index > upper {
-                    self.ip = start_ip;
-                    self.interrupt(mem, interrupt::BOUND_RANGE);
+                    if self.has_exceptions() {
+                        self.fault(interrupt::BOUND_RANGE);
+                    } else {
+                        self.ip = start_ip;
+                        self.interrupt(mem, interrupt::BOUND_RANGE);
+                    }
                 }
             }
 
@@ -389,11 +512,19 @@ impl Cpu {
             // segment registers; the 8088 ignores the top bit.
             0x8C => {
                 let modrm = self.fetch_modrm(mem, segment_override);
+                if self.has_exceptions() && modrm.reg >= 4 {
+                    return self.invalid_opcode(opcode);
+                }
                 let value = self.regs.seg(SegReg::from_encoding(modrm.reg));
                 self.write_operand16(mem, modrm.operand, value);
             }
             0x8E => {
                 let modrm = self.fetch_modrm(mem, segment_override);
+                // The 80286 has only the four segment registers, and
+                // will not load CS this way.
+                if self.has_exceptions() && (modrm.reg >= 4 || modrm.reg == 1) {
+                    return self.invalid_opcode(opcode);
+                }
                 let value = self.read_operand16(mem, modrm.operand);
                 self.regs.set_seg(SegReg::from_encoding(modrm.reg), value);
                 self.hold_off_interrupts();
@@ -405,7 +536,7 @@ impl Cpu {
             0x8D => {
                 let modrm = self.fetch_modrm(mem, segment_override);
                 let Operand::Memory { offset, .. } = modrm.operand else {
-                    return Err(StepError::UnimplementedOpcode(opcode));
+                    return self.invalid_opcode(opcode);
                 };
                 self.regs.set16(Reg16::from_encoding(modrm.reg), offset);
             }
@@ -414,9 +545,14 @@ impl Cpu {
             0x8F => {
                 let modrm = self.fetch_modrm(mem, segment_override);
                 if modrm.reg != 0 {
-                    return Err(StepError::UnimplementedOpcode(opcode));
+                    return self.invalid_opcode(opcode);
                 }
                 let value = self.pop16(mem);
+                // If the write cannot be done, the 80286 leaves the
+                // word popped all the same.
+                if !self.faulted() {
+                    self.settle();
+                }
                 self.write_operand16(mem, modrm.operand, value);
             }
 
@@ -454,8 +590,18 @@ impl Cpu {
                 self.call_far(mem, segment, offset);
             }
 
+            // WAIT holds the processor until a coprocessor says it is
+            // done. With no coprocessor there is nothing to wait for.
+            // On the 80286 an operating system can ask to be told of
+            // a WAIT after it has switched tasks.
+            0x9B => {
+                if self.status_has(status::MONITOR) && self.status_has(status::TASK_SWITCHED) {
+                    self.fault(interrupt::NO_COPROCESSOR);
+                }
+            }
+
             // PUSHF and POPF move the flags to and from the stack.
-            0x9C => self.push16(mem, self.flags.image()),
+            0x9C => self.push16(mem, self.flags_image()),
             0x9D => {
                 let image = self.pop16(mem);
                 self.flags = Flags::from_image(image);
@@ -524,7 +670,7 @@ impl Cpu {
             0xC4 | 0xC5 => {
                 let modrm = self.fetch_modrm(mem, segment_override);
                 let Operand::Memory { segment, offset } = modrm.operand else {
-                    return Err(StepError::UnimplementedOpcode(opcode));
+                    return self.invalid_opcode(opcode);
                 };
                 let pointer_offset = self.read_mem16(mem, segment, offset);
                 let pointer_segment = self.read_mem16(mem, segment, offset.wrapping_add(2));
@@ -544,11 +690,19 @@ impl Cpu {
             // not care what it holds.
             0xC6 => {
                 let modrm = self.fetch_modrm(mem, segment_override);
+                // The reg field means nothing here and the 8088
+                // ignores it. The 80286 accepts only zero.
+                if self.has_exceptions() && modrm.reg != 0 {
+                    return self.invalid_opcode(opcode);
+                }
                 let value = self.fetch_u8(mem);
                 self.write_operand8(mem, modrm.operand, value);
             }
             0xC7 => {
                 let modrm = self.fetch_modrm(mem, segment_override);
+                if self.has_exceptions() && modrm.reg != 0 {
+                    return self.invalid_opcode(opcode);
+                }
                 let value = self.fetch_u16(mem);
                 self.write_operand16(mem, modrm.operand, value);
             }
@@ -600,12 +754,18 @@ impl Cpu {
             0xC0 | 0xC1 | 0xD0..=0xD3 => {
                 let width = Width::from_opcode(opcode);
                 let modrm = self.fetch_modrm(mem, segment_override);
-                let op = ShiftOp::from_encoding(modrm.reg);
-                // The undocumented member of the group is known for the
-                // 8088 only.
-                if op == ShiftOp::Setmo && self.model != CpuModel::Intel8088 {
-                    return Err(StepError::UnimplementedOpcode(opcode));
-                }
+                // The group has seven documented members and an
+                // eighth that is not. On the 8088 the eighth sets
+                // every bit. On the 80286 it shifts left, as the
+                // member before it but one does, which its recorded
+                // tests show. For the 80186 I have nothing to go on.
+                let op = match (ShiftOp::from_encoding(modrm.reg), self.model) {
+                    (ShiftOp::Setmo, CpuModel::Intel80286) => ShiftOp::Shl,
+                    (ShiftOp::Setmo, CpuModel::Intel80186) => {
+                        return Err(StepError::UnimplementedOpcode(opcode));
+                    }
+                    (op, _) => op,
+                };
                 let count = match opcode {
                     0xC0 | 0xC1 => self.fetch_u8(mem),
                     0xD0 | 0xD1 => 1,
@@ -639,7 +799,7 @@ impl Cpu {
                     self.alu(AluOp::Or, Width::Byte, u16::from(remainder), 0);
                 } else {
                     self.regs.set16(Reg16::AX, ax);
-                    self.interrupt(mem, interrupt::DIVIDE_ERROR);
+                    self.divide_error(mem);
                 }
             }
             // AAD is the reverse: two digits into one binary number.
@@ -649,8 +809,8 @@ impl Cpu {
             }
             // D6 is not documented. On the 8088 it fills AL with the carry
             // flag: FF if it is set, 00 if not. It has picked up the name
-            // SALC.
-            0xD6 if self.model == CpuModel::Intel8088 => {
+            // SALC. The 80286 has it too, as its recorded tests show.
+            0xD6 if self.model != CpuModel::Intel80186 => {
                 let carry = self.flags.contains(Flags::CF);
                 self.regs.set8(Reg8::AL, if carry { 0xFF } else { 0x00 });
             }
@@ -666,7 +826,17 @@ impl Cpu {
             // only part is to work out the operand's address. With no
             // coprocessor fitted, nothing else happens.
             0xD8..=0xDF => {
-                self.fetch_modrm(mem, segment_override);
+                let modrm = self.fetch_modrm(mem, segment_override);
+                // The 80286 can be told to raise an exception instead,
+                // so that software can stand in for the coprocessor.
+                if self.status_has(status::EMULATE) || self.status_has(status::TASK_SWITCHED) {
+                    self.fault(interrupt::NO_COPROCESSOR);
+                }
+                // The 80286 checks the operand as a word even though
+                // nothing reads it, its recorded tests show.
+                if let Operand::Memory { offset, .. } = modrm.operand {
+                    self.runs_off_segment(offset);
+                }
             }
 
             // LOOPNE, LOOPE, and LOOP count CX down and jump while it is not
@@ -763,9 +933,15 @@ impl Cpu {
                     // address of the instruction after the division.
                     _ => {
                         let signed = modrm.reg == 7;
-                        let outcome = self.divide(width, value, signed, repeat.is_some());
+                        // A repeat prefix turning the quotient's sign
+                        // around is an accident of the 8088. Nothing
+                        // I have says the 80286 does it, and its
+                        // tests have no such case, so there it is
+                        // taken not to.
+                        let negate = repeat.is_some() && !self.has_exceptions();
+                        let outcome = self.divide(width, value, signed, negate);
                         if outcome.is_err() {
-                            self.interrupt(mem, interrupt::DIVIDE_ERROR);
+                            self.divide_error(mem);
                         }
                     }
                 }
@@ -798,7 +974,7 @@ impl Cpu {
                 let result = match modrm.reg {
                     0 => self.increment(Width::Byte, value),
                     1 => self.decrement(Width::Byte, value),
-                    _ => return Err(StepError::UnimplementedOpcode(opcode)),
+                    _ => return self.invalid_opcode(opcode),
                 };
                 self.write_operand(mem, Width::Byte, modrm.operand, result);
             }
@@ -828,7 +1004,7 @@ impl Cpu {
                     // CALL the far address held in memory.
                     3 => {
                         let Operand::Memory { segment, offset } = modrm.operand else {
-                            return Err(StepError::UnimplementedOpcode(opcode));
+                            return self.invalid_opcode(opcode);
                         };
                         let target_ip = self.read_mem16(mem, segment, offset);
                         let target_cs = self.read_mem16(mem, segment, offset.wrapping_add(2));
@@ -840,18 +1016,25 @@ impl Cpu {
                     // then a segment. A register cannot hold one.
                     5 => {
                         let Operand::Memory { segment, offset } = modrm.operand else {
-                            return Err(StepError::UnimplementedOpcode(opcode));
+                            return self.invalid_opcode(opcode);
                         };
                         let target_ip = self.read_mem16(mem, segment, offset);
                         let target_cs = self.read_mem16(mem, segment, offset.wrapping_add(2));
                         self.regs.set_seg(SegReg::CS, target_cs);
                         self.ip = target_ip;
                     }
+                    // The 80286 has nothing in the last slot. Its recorded
+                    // tests leave the slot out, and Intel's rule for what
+                    // is not defined is the invalid opcode exception.
+                    7 if self.has_exceptions() => return self.invalid_opcode(opcode),
                     // PUSH. Only 6 is documented; the 8088 treats 7 the same.
                     _ => {
-                        let value = if modrm.operand == Operand::Register(Reg16::SP as u8) {
+                        let value = if modrm.operand == Operand::Register(Reg16::SP as u8)
+                            && !self.has_exceptions()
+                        {
                             // As with the one-byte PUSH SP, what gets stored
-                            // is SP after the push has lowered it.
+                            // is SP after the push has lowered it, until
+                            // the 80286.
                             self.regs.get16(Reg16::SP).wrapping_sub(2)
                         } else {
                             self.read_operand16(mem, modrm.operand)
@@ -860,6 +1043,10 @@ impl Cpu {
                     }
                 }
             }
+
+            // 63 is ARPL, which works on selectors and is not to be
+            // had in real mode. 64 to 67 mean nothing on the 80286.
+            0x63..=0x67 if self.has_exceptions() => return self.invalid_opcode(opcode),
 
             _ => return Err(StepError::UnimplementedOpcode(opcode)),
         }
@@ -893,7 +1080,7 @@ impl Cpu {
                 // more, the earlier ones are forgotten, and the
                 // instruction resumes without them.
                 CpuModel::Intel8088 => self.ip.wrapping_sub(2),
-                CpuModel::Intel80186 => start_ip,
+                CpuModel::Intel80186 | CpuModel::Intel80286 => start_ip,
             };
         }
         Ok(())
@@ -973,26 +1160,76 @@ impl Cpu {
 
     /// Reads a byte from a segment.
     pub(super) fn read_mem8(&self, mem: &Memory, segment: SegReg, offset: u16) -> u8 {
-        mem.read_u8(physical_address(self.regs.seg(segment), offset))
+        mem.read_u8(linear_address(self.regs.seg(segment), offset))
+    }
+
+    /// Raises the divide error. On the 8088 it is an interrupt like
+    /// any other, and its routine is handed the address of the next
+    /// instruction. From the 80286 on it is an exception.
+    fn divide_error(&mut self, mem: &mut Memory) {
+        if self.has_exceptions() {
+            // The flags the division got as far as setting stay set,
+            // and are what the exception pushes.
+            if !self.faulted() {
+                self.work.undo.1 = self.flags;
+            }
+            self.fault(interrupt::DIVIDE_ERROR);
+        } else {
+            self.interrupt(mem, interrupt::DIVIDE_ERROR);
+        }
+    }
+
+    /// Whether a word at an offset would run off the end of its
+    /// segment, on a processor that minds. If so, the exception is
+    /// noted.
+    ///
+    /// The older processors wrap around to the start of the segment.
+    /// The 80286 checks every access against the segment's limit,
+    /// which in real mode is always `FFFF`, and a word at `FFFF` has
+    /// its second byte past that.
+    ///
+    /// Intel's manual gives the stack segment an exception of its
+    /// own, number 12. The tests recorded from a real 80286 show the
+    /// general one, number 13, for every segment in real mode, the
+    /// stack's included, so that is what this raises.
+    pub(super) fn runs_off_segment(&self, offset: u16) -> bool {
+        if !self.has_exceptions() || offset != 0xFFFF {
+            return false;
+        }
+        self.fault(interrupt::GENERAL_PROTECTION);
+        true
     }
 
     /// Reads a word from a segment.
     ///
-    /// The offset of the second byte wraps within the segment, so a word at
-    /// offset `FFFF` has its high byte at offset `0000` of the same segment.
+    /// On the 8088 the offset of the second byte wraps within the
+    /// segment, so a word at offset `FFFF` has its high byte at offset
+    /// `0000` of the same segment. The 80286 raises an exception.
     pub(super) fn read_mem16(&self, mem: &Memory, segment: SegReg, offset: u16) -> u16 {
+        if self.runs_off_segment(offset) {
+            return 0;
+        }
         let low = self.read_mem8(mem, segment, offset);
         let high = self.read_mem8(mem, segment, offset.wrapping_add(1));
         u16::from_le_bytes([low, high])
     }
 
     /// Writes a byte to a segment.
+    ///
+    /// Nothing is written once the instruction has run into an
+    /// exception.
     pub(super) fn write_mem8(&self, mem: &mut Memory, segment: SegReg, offset: u16, value: u8) {
-        mem.write_u8(physical_address(self.regs.seg(segment), offset), value);
+        if self.faulted() {
+            return;
+        }
+        mem.write_u8(linear_address(self.regs.seg(segment), offset), value);
     }
 
     /// Writes a word to a segment, wrapping within it as a read does.
     pub(super) fn write_mem16(&self, mem: &mut Memory, segment: SegReg, offset: u16, value: u16) {
+        if self.runs_off_segment(offset) {
+            return;
+        }
         let [low, high] = value.to_le_bytes();
         self.write_mem8(mem, segment, offset, low);
         self.write_mem8(mem, segment, offset.wrapping_add(1), high);
@@ -1002,8 +1239,14 @@ impl Cpu {
     ///
     /// `IP` wraps within the code segment: after offset `FFFF` comes `0000`.
     pub(super) fn fetch_u8(&mut self, mem: &Memory) -> u8 {
-        let address = physical_address(self.regs.seg(SegReg::CS), self.ip);
+        let address = linear_address(self.regs.seg(SegReg::CS), self.ip);
         self.ip = self.ip.wrapping_add(1);
+        self.work.fetched = self.work.fetched.saturating_add(1);
+        if self.work.fetched > LONGEST_INSTRUCTION && self.has_exceptions() {
+            // Too long for an 80286. See `execute`. Noting it here
+            // keeps the instruction from writing anything.
+            self.fault(interrupt::GENERAL_PROTECTION);
+        }
         mem.read_u8(address)
     }
 }
